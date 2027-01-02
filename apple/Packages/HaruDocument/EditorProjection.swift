@@ -8,10 +8,29 @@
 /// replacement within a pending insertion (e.g. IME composition) can be
 /// represented by one splice. Unrelated mutations require a fresh snapshot.
 @MainActor final class EditorProjection {
-  private(set) var session = EditorSession(executor: { haruCommand(input: $0) })
+  private(set) var bindingID = UUID()
+  private(set) var session: EditorSession {
+    didSet { bindingID = UUID() }
+  }
+
+  init(extensions: ExtensionRegistry = .haruDefaults()) {
+    session = EditorSession(extensions: extensions, executor: { haruCommand(input: $0) })
+  }
   private(set) var recordID: UUID?
   var sharedLedger: EditorHistory.Ledger? { recordID == nil ? nil : session.document.history }
+  private let placements = NSMapTable<NSTextAttachment, Placement>(
+    keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
   private var blocks: SemanticBlocks?
+  private var pendingIdentity: (offset: Int, move: SemanticBlocks.IdentityChange)?
+
+  func stageIdentity(_ move: SemanticBlocks.IdentityChange?, at offset: Int, in storage: NSTextStorage) {
+    guard let move else { return }
+    // A host without a save callback may replay before the last move was published.
+    if pendingIdentity != nil || publicationEdit != nil || compound {
+      _ = publication(in: storage)
+    }
+    pendingIdentity = (offset, move)
+  }
   private var committedProjection: (blocks: SemanticBlocks, document: SemanticDocumentV3)?
   var onV3ConversionBlockCount: ((Int) -> Void)?
   private(set) var supportsEditing = true
@@ -22,7 +41,8 @@
       supportsEditing = true
       failureReason = nil
       if recordID != nil {
-        session = EditorSession(executor: { haruCommand(input: $0) })
+        placements.removeAllObjects()
+        session = EditorSession(extensions: session.extensions, executor: { haruCommand(input: $0) })
         recordID = nil
         blocks = nil
         committedProjection = nil
@@ -30,18 +50,24 @@
       return
     }
     bind(to: library.editorDocument(for: record), record: record)
-    guard let item = library.item(record) else { return }
+    guard let item = library.item(record), !item.trashed else {
+      supportsEditing = false
+      failureReason = "This document is unavailable."
+      return
+    }
     // A typed document may contain a node with no lossless native adapter.
     // It may be read and synced, but editing the flat fallback would destroy it.
     failureReason = nil
-    supportsEditing = item.richVersion != .v3 || losslesslyProjects(item)
-    if !supportsEditing {
+    supportsEditing = !library.isReadOnly(record) && (item.richVersion != .v3 || losslesslyProjects(item))
+    if library.isReadOnly(record) {
+      failureReason = "This document is read-only during recovery."
+    } else if !supportsEditing {
       failureReason = "The V3 document does not round-trip through the native block adapter."
     }
     do {
       try session.synchronizeRecord(id: record.uuidString, revision: Int64(item.revision), body: item.body,
         blocks: item.richBlocks, typed: item.richDocumentV3)
-      blocks = session.document.sourceBlocks
+      blocks = library.pendingEditorDraft(for: record)?.nativeBlocks ?? session.document.sourceBlocks
     } catch {
       // Keep the previously validated document intact if a remote payload is invalid.
       supportsEditing = false
@@ -63,9 +89,10 @@
 
   func bind(to document: EditorSession.DocumentState, record: UUID) {
     guard document !== session.document else { return }
+    placements.removeAllObjects()
     recordID = record
     committedProjection = nil
-    session = EditorSession(document: document, executor: { haruCommand(input: $0) })
+    session = EditorSession(document: document, extensions: session.extensions, executor: { haruCommand(input: $0) })
     blocks = document.sourceBlocks
     session.rebuildProjection()
   }
@@ -247,6 +274,7 @@
   func invalidateEmbeds() { cachedEmbeds = nil }
 
   func seed(_ runs: [RichRun], length: Int) {
+    pendingIdentity = nil
     publishedBody = nil
     cachedRuns = runs
     compound = false
@@ -366,7 +394,7 @@ extension EditorProjection {
   func externalSelection(for document: RichDocument, in storage: NSTextStorage,
     selection: NSRange) -> NSRange? {
     let current = HaruBlockSentinel.logicalString(of: storage)
-    if current == document.body {
+    if Writing.sameText(current, document.body) {
       return runs(in: storage) == document.runs ? nil : selection
     }
     return Writing.project(selection, from: current, to: document.body)
@@ -382,9 +410,8 @@ extension EditorProjection {
     let typed: SemanticDocumentV3?
     let nativeBlocks: SemanticBlocks
 
-    @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) {
-      library?.updateBodyAndEmbeds(body, embeds: embeds, for: record, runs: runs, edit: edit,
-        typed: typed, nativeBlocks: nativeBlocks, requireTyped: true)
+    @discardableResult @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) -> Bool {
+      library?.acceptEditorPublication(self, for: record) ?? false
     }
   }
 
@@ -405,8 +432,12 @@ extension EditorProjection {
     let currentRuns = runs(in: storage)
     let currentEmbeds = embeds(in: storage)
     let currentEdit = takeEdit()
-    let currentBlocks = SemanticBlocks(body: body, runs: currentRuns, embeds: currentEmbeds,
+    var currentBlocks = SemanticBlocks(body: body, runs: currentRuns, embeds: currentEmbeds,
       previous: blocks, edit: currentEdit)
+    if let pendingIdentity, let blocks {
+      currentBlocks.applyIdentity(pendingIdentity.move, at: pendingIdentity.offset, from: blocks)
+    }
+    pendingIdentity = nil
     let typed = try? SemanticDocumentV3.converting(currentBlocks,
       previous: committedProjection?.blocks, document: committedProjection?.document,
       onConvertedBlockCount: onV3ConversionBlockCount)
@@ -422,6 +453,59 @@ extension EditorProjection {
 }
 
 extension EditorProjection {
+  /// Weak, view-local bindings survive provider recreation without retaining
+  /// discarded mounts. Only an accepted projection may assign semantic IDs.
+  private final class Placement {
+    let id: AttachmentOccurrence
+    init(_ id: AttachmentOccurrence) { self.id = id }
+  }
+
+  func occurrence(of attachment: NSTextAttachment) -> AttachmentOccurrence {
+    if let known = placements.object(forKey: attachment) { return known.id }
+    let id = AttachmentOccurrence.native(UUID())
+    placements.setObject(Placement(id), forKey: attachment)
+    return id
+  }
+
+  var canResolveOccurrences: Bool {
+    supportsEditing && (session.documentJSON == nil || session.projectedRevision == session.revision)
+  }
+
+  func matches(_ occurrence: AttachmentOccurrence, attachment: NSTextAttachment) -> Bool {
+    placements.object(forKey: attachment)?.id == occurrence
+  }
+
+  func bindOccurrences(in storage: NSTextStorage) {
+    guard recordID != nil, let blocks, canResolveOccurrences,
+      blocks.length == HaruBlockSentinel.logicalLength(of: storage),
+      blocks.blocks.contains(where: { !$0.objects.isEmpty }),
+      Writing.sameText(blocks.blocks.map(\.text).joined(), HaruBlockSentinel.logicalString(of: storage))
+    else { return }
+    var start = 0
+    for block in blocks.blocks {
+      defer { start += block.text.utf16.count }
+      for object in block.objects {
+        let offset = start + object.offset
+        guard !object.id.isEmpty, let attachment = storage.attribute(.attachment, at: offset,
+          effectiveRange: nil) as? NSTextAttachment else { continue }
+        if let embed = attachment as? HaruEmbedAttachment {
+          guard object.kind == .media, object.attachment == embed.embedID else { continue }
+        } else {
+          #if os(macOS)
+            guard let table = attachment as? HaruTableAttachment,
+              object.kind == .table, object.table == table.table else { continue }
+          #else
+            continue
+          #endif
+        }
+        let occurrence = AttachmentOccurrence.object(object.id)
+        if !matches(occurrence, attachment: attachment) {
+          placements.setObject(Placement(occurrence), forKey: attachment)
+        }
+      }
+    }
+  }
+
   /// Reconcile metadata separately from text. An unchanged document can still
   /// gain a downloaded file, new transcript, or corrected image dimensions.
   func syncAttachments(_ embeds: [(Int, String)], in storage: NSTextStorage,
@@ -443,6 +527,7 @@ extension EditorProjection {
     }
     for (offset, id) in desired {
       guard offset >= 0, offset < text.length, text.character(at: offset) == 0xfffc else { continue }
+      var prior: Placement?
       var fresh: HaruEmbedAttachment?
       if let existing = storage.attribute(.attachment, at: offset, effectiveRange: nil) as? HaruEmbedAttachment,
         existing.embedID == id {
@@ -453,9 +538,11 @@ extension EditorProjection {
           fresh = make?(id)
           if fresh?.descriptor.matches(existing) != false { continue }
         }
+        prior = placements.object(forKey: existing)
         HaruEditorTrace.count("attachment.replaced")
       }
       if let attachment = fresh ?? make?(id) {
+        if let prior { placements.setObject(prior, forKey: attachment) }
         configure(attachment)
         let range = NSRange(location: offset, length: 1)
         storage.addAttribute(.attachment, value: attachment, range: range)
@@ -483,19 +570,119 @@ extension EditorProjection {
 extension EditorReplacement {
   @MainActor static func embed(_ attachment: HaruEmbedAttachment, in storage: NSAttributedString,
     selection: NSRange, attributes: [NSAttributedString.Key: Any]) -> EditorReplacement? {
+    embeds([attachment], in: storage, selection: selection, attributes: attributes)
+  }
+
+  @MainActor static func embeds(_ attachments: [HaruEmbedAttachment], in storage: NSAttributedString,
+    selection: NSRange, attributes: [NSAttributedString.Key: Any]) -> EditorReplacement? {
+    guard let first = attachments.first else { return nil }
     let ns = storage.string as NSString
     guard selection.location >= 0, selection.length >= 0, selection.location <= ns.length - selection.length else { return nil }
-    let inline = attachment.kindRaw == "entity"
+    let inline = first.kindRaw == "entity"
     let end = NSMaxRange(selection)
     let reuseBreak = !inline && end < ns.length && ns.character(at: end) == 10
     let content = NSMutableAttributedString(string: "")
     let newline = NSAttributedString(string: "\n", attributes: attributes)
     if !inline, selection.location > 0, ns.character(at: selection.location - 1) != 10 { content.append(newline) }
-    let glyph = NSMutableAttributedString(attachment: attachment)
-    glyph.addAttributes(attributes, range: NSRange(location: 0, length: glyph.length))
-    content.append(glyph)
+    for (index, attachment) in attachments.enumerated() {
+      if index > 0 { content.append(newline) }
+      let glyph = NSMutableAttributedString(attachment: attachment)
+      glyph.addAttributes(attributes, range: NSRange(location: 0, length: glyph.length))
+      content.append(glyph)
+    }
     if !inline && !reuseBreak { content.append(newline) }
     let caret = selection.location + content.length + (reuseBreak ? 1 : 0)
     return EditorReplacement(selection, content, selection: NSRange(location: caret, length: 0))
+  }
+}
+
+extension EditorProjection {
+  // Keep promised large copies lazy. Objects still require the resource-aware importer.
+  private func transferDraft(_ storage: NSTextStorage, _ range: NSRange) throws -> EditorSession {
+    guard supportsEditing, storage.length < 32_768,
+      session.projectedRevision == nil || session.projectedRevision == session.revision
+    else { throw CocoaError(.coderInvalidValue) }
+    let body = HaruBlockSentinel.logicalString(of: storage)
+    guard !body.contains("\u{fffc}") else { throw CocoaError(.coderInvalidValue) }
+    let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: [], previous: blocks, edit: nil)
+    let draft = session.draftForNativeInput()
+    draft.markerLengths = try transferMarkers(current, storage)
+    try draft.install(SemanticDocumentV3.converting(current).dictionary(), revision: session.revision)
+    guard draft.projection.totalUTF16Length == body.utf16.count else { throw CocoaError(.coderInvalidValue) }
+    try draft.adoptSelection(anchor: range.location, head: NSMaxRange(range))
+    return draft
+  }
+
+  private func transferMarkers(_ current: SemanticBlocks, _ storage: NSAttributedString) throws -> [String: Int] {
+    var markers: [String: Int] = [:]
+    var offset = 0
+    for block in current.blocks {
+      guard [.paragraph, .heading, .list].contains(block.kind), block.objects.isEmpty,
+        !block.text.contains("\u{fffc}") else { throw CocoaError(.coderInvalidValue) }
+      if block.kind == .list, let marker = ListProjection.at(offset, in: storage) {
+        markers[block.id + ":p"] = marker.preamble.length
+      }
+      offset += block.text.utf16.count
+    }
+    return markers
+  }
+
+  func copySlice(in storage: NSTextStorage, range: NSRange) -> Data? {
+    guard range.length > 0, let draft = try? transferDraft(storage, range),
+      let doc = draft.documentJSON, let selection = draft.selection,
+      let result = try? draft.callRust(op: "extractSlice", payload: ["doc": doc, "selection": selection]),
+      let slice = result["slice"] as? [String: Any], (slice["attachments"] as? [String])?.isEmpty == true,
+      let data = try? JSONSerialization.data(withJSONObject: ["version": 3, "slice": slice]),
+      data.count <= 1_048_576 else { return nil }
+    return data
+  }
+
+  func pasteSlice(_ data: Data, in storage: NSTextStorage, range: NSRange) -> EditorReplacement? {
+    guard data.count <= 1_048_576, let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      envelope["version"] as? Int == 3, let slice = envelope["slice"] as? [String: Any],
+      let draft = try? transferDraft(storage, range), let doc = draft.documentJSON,
+      let selection = draft.selection else { return nil }
+    let fields: [String: Any] = ["slice": slice, "allowedResources": [String](), "editable": true,
+      "singleLine": false, "requireNativeProjection": true]
+    // Preflight untrusted input and native representability before advancing the replica.
+    let preview = fields.merging(["doc": doc, "selection": selection]) { current, _ in current }
+    guard let result = try? draft.callRust(op: "replaceSlice", payload: preview),
+      let body = result["body"] as? String, let raw = result["blocks"] as? [[String: Any]],
+      let encoded = try? JSONSerialization.data(withJSONObject: raw),
+      let projected = try? JSONDecoder().decode(SemanticBlocks.self, from: encoded),
+      let head = (result["selection"] as? [String: Any])?["head"] as? [String: Any],
+      let id = head["node_id"] as? String, let offset = head["offset"] as? Int,
+      let next = result["doc"] as? [String: Any] else { return nil }
+    let content = RichDocument(body: body, runs: projected.runs, embeds: []).attributed()
+    let index = session.draftForNativeInput()
+    guard let markers = try? transferMarkers(projected, content) else { return nil }
+    index.markerLengths = markers
+    guard (try? index.install(next)) != nil, index.projection.totalUTF16Length == content.length,
+      let caret = index.projection.nativeOffset(for: SemanticTextPoint(nodeID: id, utf16Offset: offset))
+    else { return nil }
+    // Keep unrelated marks and history targets outside the splice. A structural
+    // fit may also change sibling markers or the containing paragraph.
+    let original = RichDocument(body: HaruBlockSentinel.logicalString(of: storage),
+      runs: runs(in: storage), embeds: []).attributed()
+    let inserted = content.length - (original.length - range.length)
+    let selectionAfter = NSRange(location: caret, length: 0)
+    var patch = EditorReplacement(NSRange(location: 0, length: original.length), content, selection: selectionAfter)
+    if inserted >= 0, range.location <= content.length - inserted {
+      let part = content.attributedSubstring(from: NSRange(location: range.location, length: inserted))
+      original.replaceCharacters(in: range, with: part)
+      if original.string.utf16.elementsEqual(content.string.utf16), original.isEqual(to: content) {
+        patch = EditorReplacement(range, part, selection: selectionAfter)
+      }
+    }
+    guard patch.valid(in: storage), let committed = try? draft.replaceSlice(fields),
+      let rows = committed["blocks"] as? [[String: Any]],
+      let bytes = try? JSONSerialization.data(withJSONObject: rows),
+      let actual = try? JSONDecoder().decode(SemanticBlocks.self, from: bytes),
+      let committedMarkers = try? transferMarkers(actual, content) else { return nil }
+    draft.markerLengths = committedMarkers
+    draft.rebuildProjection()
+    guard (try? session.publishNativeInput(draft)) != nil else { return nil }
+    blocks = actual
+    return patch
   }
 }

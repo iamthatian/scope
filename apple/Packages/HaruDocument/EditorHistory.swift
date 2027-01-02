@@ -13,6 +13,7 @@ struct TextReplacementOp {
   let range: NSRange
   let removed: NSAttributedString
   let inserted: NSAttributedString
+  var identityChange: SemanticBlocks.IdentityChange? = nil
 
   var insertedRange: NSRange {
     NSRange(location: range.location, length: inserted.length)
@@ -25,11 +26,11 @@ struct TextReplacementOp {
   }
 
   func mapped(through map: EditorPositionMap) -> TextReplacementOp {
-    let newLoc = map.map(range.location)
+    let newLoc = map.map(range.location, followInsertion: true)
     return TextReplacementOp(
       range: NSRange(location: newLoc, length: range.length),
       removed: removed,
-      inserted: inserted
+      inserted: inserted, identityChange: identityChange
     )
   }
 
@@ -76,10 +77,17 @@ struct AttributeChangeOp {
   }
 }
 
+/// The enclosing event supplies the document ID. Without a verified native
+/// projection an occurrence can only follow its original attachment.
+enum AttachmentOccurrence: Equatable, Sendable {
+  case object(String)
+  case native(UUID)
+}
+
 /// Semantic table edit referencing table identity + immutable payloads,
 /// never a live `HaruTableAttachment` or `HaruTableView` instance.
 struct TableHistoryChange: Equatable, Sendable {
-  let tableID: UUID
+  let occurrence: AttachmentOccurrence
   let offset: Int
   let before: HaruTableBlock
   let after: HaruTableBlock
@@ -91,7 +99,7 @@ struct TableHistoryChange: Equatable, Sendable {
 
   func mapped(through map: EditorPositionMap) -> TableHistoryChange {
     TableHistoryChange(
-      tableID: tableID,
+      occurrence: occurrence,
       offset: map.map(offset),
       before: before,
       after: after
@@ -103,6 +111,7 @@ struct TableHistoryChange: Equatable, Sendable {
 /// Stores the user-visible display fraction (relative to the container width),
 /// never pixels, decoded bitmaps, or a live attachment object.
 struct AttachmentResizeChange: Equatable, Sendable {
+  let occurrence: AttachmentOccurrence
   let attachmentID: String
   let kind: String
   let mediaKey: String
@@ -114,6 +123,7 @@ struct AttachmentResizeChange: Equatable, Sendable {
 
   func mapped(through map: EditorPositionMap) -> AttachmentResizeChange {
     AttachmentResizeChange(
+      occurrence: occurrence,
       attachmentID: attachmentID,
       kind: kind,
       mediaKey: mediaKey,
@@ -193,20 +203,23 @@ enum EditorOperation {
 /// Resolve the entire group before touching TextKit. The scratch string shares
 /// providers with storage, so stage their mutable values separately.
 @MainActor enum ReplayStep {
-  case replaceText(NSRange, NSAttributedString)
+  case replaceText(NSRange, NSAttributedString, SemanticBlocks.IdentityChange?)
   case setAttributes(AttributeChangeOp, [AttributeChangeOp.Span])
   case resize(HaruEmbedAttachment, Int, Double)
   #if os(macOS)
     case table(HaruTableAttachment, Int, HaruTableBlock)
   #endif
 
-  static func prepare(_ event: HistoryEvent, undo: Bool, in storage: NSTextStorage) -> [Self]? {
+  static func prepare(_ event: HistoryEvent, undo: Bool, in storage: NSTextStorage,
+    projection: EditorProjection
+  ) -> [Self]? {
+    guard projection.recordID == nil || projection.recordID == event.documentID else { return nil }
     var steps: [Self] = []
     var scratch: NSMutableAttributedString?
     var length = HaruBlockSentinel.logicalLength(of: storage)
     var fractions: [ObjectIdentifier: Double] = [:]
     #if os(macOS)
-      var tables: [UUID: HaruTableBlock] = [:]
+      var tables: [ObjectIdentifier: HaruTableBlock] = [:]
     #endif
 
     func valid(_ range: NSRange) -> Bool {
@@ -239,6 +252,7 @@ enum EditorOperation {
     }
     // Coalesced typing needs only the evolving logical length.
     let trackTargets = event.operations.contains(where: needsTargets)
+    if trackTargets && !projection.canResolveOccurrences { return nil }
     func visit(_ operations: [EditorOperation]) -> Bool {
       let ordered = undo ? Array(operations.reversed()) : operations
       for operation in ordered {
@@ -254,7 +268,7 @@ enum EditorOperation {
             scratch?.replaceCharacters(in: range, with: replacement)
           }
           length += replacement.length - range.length
-          steps.append(.replaceText(range, replacement))
+          steps.append(.replaceText(range, replacement, undo ? op.identityChange?.inverse : op.identityChange))
         case .setAttributes(let op):
           let spans = undo ? op.before : op.after
           guard valid(op.range), spans.allSatisfy({ valid($0.range) }),
@@ -263,9 +277,12 @@ enum EditorOperation {
           steps.append(.setAttributes(op, spans))
         case .resizeAttachment(let change):
           guard let (embed, offset) = unique({ value -> HaruEmbedAttachment? in
-            guard let embed = value as? HaruEmbedAttachment, embed.embedID == change.attachmentID else { return nil }
+            guard let embed = value as? HaruEmbedAttachment,
+              projection.matches(change.occurrence, attachment: embed) else { return nil }
             return embed
-          }), embed.kindRaw == change.kind, embed.mediaKey == change.mediaKey else { return false }
+          }), embed.embedID == change.attachmentID, embed.kindRaw == change.kind, embed.mediaKey == change.mediaKey,
+            (0.1...1).contains(change.previousFraction), (0.1...1).contains(change.updatedFraction)
+          else { return false }
           let key = ObjectIdentifier(embed)
           let expected = undo ? change.updatedFraction : change.previousFraction
           guard abs((fractions[key] ?? embed.displayFraction) - expected) < 0.000001 else { return false }
@@ -275,18 +292,20 @@ enum EditorOperation {
         case .updateTable(let change):
           #if os(macOS)
             guard let (attachment, offset) = unique({ value -> HaruTableAttachment? in
-              guard let table = value as? HaruTableAttachment, table.tableID == change.tableID else { return nil }
+              guard let table = value as? HaruTableAttachment,
+                projection.matches(change.occurrence, attachment: table) else { return nil }
               return table
             }) else { return false }
             let text: NSAttributedString = scratch ?? storage
+            let key = ObjectIdentifier(attachment)
             let expected = undo ? change.after : change.before
             let payload = text.attribute(RichRun.key("payload"), at: offset, effectiveRange: nil)
             guard text.attribute(RichRun.key("tableHeader"), at: offset, effectiveRange: nil) != nil,
-              (tables[change.tableID] ?? attachment.table) == expected,
-              (tables[change.tableID] ?? HaruTablePayload.table(in: payload)) == expected
+              (tables[key] ?? attachment.table) == expected,
+              (tables[key] ?? HaruTablePayload.table(in: payload)) == expected
             else { return false }
             let table = undo ? change.before : change.after
-            tables[change.tableID] = table
+            tables[key] = table
             steps.append(.table(attachment, offset, table))
           #else
             // UIKit's payload has no table UUID. An offset cannot establish identity.
@@ -460,6 +479,7 @@ final class NativeEditorReplica {
   let id = UUID().uuidString
   private lazy var bridge = EditorSession(executor: { haruCommand(input: $0) })
   private var revision: UInt64?
+  private var documentRevision: UInt64 = 0
 
   func openIfNeeded(documentID: UUID, document: [String: Any]?) throws {
     guard revision == nil else { return }
@@ -483,17 +503,27 @@ final class NativeEditorReplica {
 
   func dispatch(documentID: UUID, source: [String: Any], transaction: [String: Any],
                 needsInput: Bool) throws -> [String: Any] {
+    try dispatch(documentID: documentID, source: source, operation: "sessionDispatch",
+      fields: ["tx": transaction], needsInput: needsInput)
+  }
+
+  func dispatch(documentID: UUID, source: [String: Any], operation: String,
+                fields: [String: Any], needsInput: Bool) throws -> [String: Any] {
     let wasOpen = revision != nil
     try openIfNeeded(documentID: documentID, document: source)
     guard let revision, revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
     var payload: [String: Any] = [
-      "sessionId": id, "expectedRevision": revision, "tx": transaction
+      "sessionId": id, "expectedRevision": revision,
+      "operationId": UUID().uuidString, "expectedDocumentRevision": documentRevision
     ]
+    payload.merge(fields) { current, _ in current }
     if wasOpen && needsInput { payload["input"] = source }
-    let response = try bridge.callRust(op: "sessionDispatch", payload: payload)
-    guard let next = response["sessionRevision"] as? NSNumber, next.uint64Value == revision + 1
+    let response = try bridge.callRust(op: operation, payload: payload)
+    guard let next = response["sessionRevision"] as? NSNumber, next.uint64Value == revision + 1,
+      let committed = response["revision"] as? NSNumber
     else { throw CocoaError(.coderReadCorrupt) }
     self.revision = next.uint64Value
+    documentRevision = committed.uint64Value
     return response
   }
 
@@ -554,6 +584,10 @@ final class NativeEditorReplica {
   }
   var lastFailure: Error? { ledger.failure }
   func originatedHere(_ event: HistoryEvent) -> Bool { event.originatingView == viewID }
+  func detachResponder() {
+    ledger.endpoints.removeObject(forKey: viewID as NSUUID)
+  }
+
   var undoStack: [HistoryEvent] { order.0.compactMap { payloads[$0] } }
   var redoStack: [HistoryEvent] { order.1.compactMap { payloads[$0] } }
 
@@ -668,7 +702,7 @@ final class NativeEditorReplica {
     payloads[event.id] = event
     guard commit("historyRecord", ["txId": event.id.uuidString, "merge": merge]),
       order.0.last == event.id else {
-      if merge { payloads[event.id] = previous }
+      payloads[event.id] = merge ? previous : nil
       return false
     }
     if explicitGroupDepth > 0 { explicitGroupHasEvent = true }
@@ -721,38 +755,17 @@ final class NativeEditorReplica {
     return event
   }
 
-  /// Single contiguous replacement map between two UTF-16 strings, aligned to
-  /// composed character boundaries so external edits never split surrogate pairs.
-  static func positionMap(from old: String, to new: String) -> EditorPositionMap {
-    let oldNS = old as NSString
-    let newNS = new as NSString
-    let oldLength = oldNS.length
-    let newLength = newNS.length
-    let minimum = min(oldLength, newLength)
-    var prefix = 0
-    while prefix < minimum, oldNS.character(at: prefix) == newNS.character(at: prefix) {
-      prefix += 1
+  /// A second view may still display an older snapshot after another view
+  /// advanced the shared history. Always map from the ledger's coordinates.
+  func projectHistory(from current: String, to body: String) {
+    let shared = projection?.sharedLedger
+    let before = shared?.projectedBody ?? current
+    if canUndo || canRedo {
+      for map in Writing.positionMaps(from: before, to: body) {
+        mapThroughExternalEdit(map)
+      }
     }
-    var suffix = 0
-    while suffix < minimum - prefix,
-      oldNS.character(at: oldLength - 1 - suffix) == newNS.character(at: newLength - 1 - suffix)
-    {
-      suffix += 1
-    }
-    while prefix > 0 {
-      let oldAtBoundary = prefix >= oldLength
-        || oldNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
-      let newAtBoundary = prefix >= newLength
-        || newNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
-      if oldAtBoundary && newAtBoundary { break }
-      prefix -= 1
-    }
-    let removedLength = max(0, oldLength - prefix - suffix)
-    let insertedLength = max(0, newLength - prefix - suffix)
-    return EditorPositionMap(
-      removed: NSRange(location: prefix, length: removedLength),
-      insertedLength: insertedLength
-    )
+    shared?.projectedBody = body
   }
 
   /// Maps existing undo and redo ranges/selection bookmarks across an incoming

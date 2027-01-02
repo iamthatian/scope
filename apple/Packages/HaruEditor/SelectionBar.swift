@@ -99,9 +99,40 @@ extension WritingAction {
   }
 }
 
+extension WritingAction {
+  var inlineKey: NSAttributedString.Key? {
+    if command == "highlight" { return RichRun.key("highlight") }
+    guard command == "wrap", let name = ["**": "bold", "*": "italic", "~~": "strike",
+      "++": "underline", "==": "highlight", "`": "code"][marker] else { return nil }
+    return RichRun.key(name)
+  }
+
+  func state(in storage: NSAttributedString, capabilities: SelectionCapabilities) -> State {
+    guard let key = inlineKey else { return .off }
+    var marked = false, plain = false
+    for range in capabilities.eligible {
+      storage.enumerateAttribute(key, in: range) { value, _, stop in
+        if value == nil { plain = true } else { marked = true }
+        stop.pointee = ObjCBool(plain && marked)
+      }
+      if marked && plain { return .mixed }
+    }
+    return marked ? .on : .off
+  }
+}
+
 extension ListTextView {
   func applyStyle(_ action: WritingAction) {
     guard isEditable, !hasMarkedText(), selectedRanges.count == 1 else { return }
+    if richEditing, !sourceMode, selectedRange().length > 0 {
+      guard !selectionCoordinator.tracking, let storage = textStorage else { return }
+      if action.inlineKey != nil {
+        _ = applyInlineAttributes(action, in: selectedRange())
+        return
+      }
+      let capabilities = SelectionCapabilities(selectedRange(), in: storage)
+      guard !capabilities.containsProtectedContent else { return }
+    }
     if action.command == "createTask" {
       (enclosingScrollView as? WritingScrollView)?.suggestions?.createTask()
       return
@@ -306,6 +337,7 @@ extension ListTextView {
 /// Observable formatting state for one persistent toolbar panel.
 @MainActor final class FloatingToolbarModel: ObservableObject {
   @Published var states: [WritingAction.State] = []
+  @Published var marksOnly = false
   @Published var width: CGFloat = 0
   var tooltipEdge: TooltipPlacement = .top
   var tooltipCoordinator: TooltipCoordinator?
@@ -318,7 +350,7 @@ private struct FloatingToolbarHost: View {
 
   var body: some View {
     FloatingEditorToolbar(
-      states: model.states,
+      states: model.states, marksOnly: model.marksOnly,
       width: max(1, model.width),
       tooltipEdge: model.tooltipEdge,
       tooltipCoordinator: model.tooltipCoordinator,
@@ -337,6 +369,8 @@ final class WritingScrollView: NSScrollView {
   private var toolbarModel: FloatingToolbarModel?
   private var pending: Task<Void, Never>?
   private var presentedRange: NSRange?
+  private var presentedGeneration: UInt64?
+  private var anchorOffset: Int?
   private var placedAbove: Bool?
   private var isHiddenByScroll = false
   private var isPerformingToolbarAction = false
@@ -477,6 +511,8 @@ final class WritingScrollView: NSScrollView {
     pending?.cancel()
     pending = nil
     presentedRange = nil
+    presentedGeneration = nil
+    anchorOffset = nil
     placedAbove = nil
     isHiddenByScroll = false
     toolbarState = .hidden
@@ -526,7 +562,8 @@ final class WritingScrollView: NSScrollView {
   func finishMouseSelection() {
     if isPerformingToolbarAction || toolbarState == .performingCommand { return }
     guard let editor = documentView as? ListTextView, let window,
-      window.firstResponder === editor,
+      window.firstResponder === editor, editor.selectionCoordinator.snapshot?.state.focused == true,
+      !editor.selectionCoordinator.tracking, !editor.hasMarkedText(),
       editor.selectedRange().length > 0
     else {
       dismissPalette(reason: "unfocused")
@@ -540,7 +577,8 @@ final class WritingScrollView: NSScrollView {
   func refreshSelection() {
     if isPerformingToolbarAction || toolbarState == .performingCommand { return }
     guard let editor = documentView as? ListTextView, let window,
-      window.firstResponder === editor,
+      window.firstResponder === editor, editor.selectionCoordinator.snapshot?.state.focused == true,
+      !editor.selectionCoordinator.tracking, !editor.hasMarkedText(),
       editor.selectedRange().length > 0 else {
       dismissPalette(reason: "unfocused")
       return
@@ -553,8 +591,10 @@ final class WritingScrollView: NSScrollView {
       return
     }
     let currentRange = editor.selectedRange()
+    let generation = editor.selectionCoordinator.generation
+    if presentedGeneration != generation { anchorOffset = nil }
     if palette != nil {
-      if presentedRange != currentRange {
+      if presentedRange != currentRange || presentedGeneration != generation {
         pending?.cancel()
         pending = nil
         positionPalette(animated: false, lockPlacement: false)
@@ -567,59 +607,27 @@ final class WritingScrollView: NSScrollView {
     }
     guard pending == nil else { return }
     toolbarState = .selecting
-    pending = Task { @MainActor [weak self] in
+    pending = Task { @MainActor [weak self, weak editor] in
       try? await Task.sleep(for: .milliseconds(130))
       guard !Task.isCancelled, let self else { return }
       self.pending = nil
-      guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+      guard let editor, editor === self.documentView, editor.selectionCoordinator.generation == generation,
+        editor.projection.recordID == editor.selectionCoordinator.snapshot?.state.record,
+        NSEvent.pressedMouseButtons & 1 == 0 else { return }
       self.positionPalette(animated: true, lockPlacement: false)
     }
   }
 
-  /// Computes exact visual selection rects in `WritingScrollView` coordinates using TextKit 2
-  /// highlight segments (avoiding `firstRect(forCharacterRange:)` paragraphSpacingBefore inflation).
-  private func selectionGeometry(in editor: ListTextView, range: NSRange) -> (firstLine: NSRect, bounds: NSRect)? {
-    // Toolbar positioning only needs the part of the selection on screen.
-    let range = NSIntersectionRange(range, editor.visibleTextRange(for: editor.visibleRect))
-    guard range.length > 0 else { return nil }
-    if let layout = editor.textLayoutManager,
-      let content = layout.textContentManager,
-      let start = content.location(content.documentRange.location, offsetBy: range.location),
-      let end = content.location(start, offsetBy: range.length),
-      let textRange = NSTextRange(location: start, end: end)
-    {
-      layout.ensureLayout(for: textRange)
-      let origin = editor.textContainerOrigin
-      var allRect = NSRect.null
-      var firstLineRect = NSRect.null
-      var firstLineTop: CGFloat?
-      layout.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
-        guard !segmentFrame.isNull, !segmentFrame.isEmpty else { return true }
-        let inEditor = segmentFrame.offsetBy(dx: origin.x, dy: origin.y)
-        let inSelf = self.convert(inEditor, from: editor)
-        allRect = allRect.isNull ? inSelf : allRect.union(inSelf)
-        if let top = firstLineTop {
-          if abs(inSelf.minY - top) <= 4 {
-            firstLineRect = firstLineRect.isNull ? inSelf : firstLineRect.union(inSelf)
-          }
-        } else {
-          firstLineTop = inSelf.minY
-          firstLineRect = inSelf
-        }
-        return true
-      }
-      if !allRect.isNull, !firstLineRect.isNull {
-        return (firstLineRect, allRect)
-      }
-    }
-    guard let window else { return nil }
-    func lineRect(_ sel: NSRange) -> NSRect {
-      let screen = editor.firstRect(forCharacterRange: sel, actualRange: nil)
-      return convert(window.convertFromScreen(screen), from: nil)
-    }
-    let first = lineRect(range)
-    let last = lineRect(NSRange(location: NSMaxRange(range) - 1, length: 1))
-    return (first, first.union(last))
+  /// Keep one logical anchor while scrolling, including through ancestor clips.
+  private func selectionGeometry(in editor: ListTextView) -> (firstLine: NSRect, bounds: NSRect)? {
+    let runs = editor.geometry.selection(in: editor.visibleRect).text
+    guard let anchor = anchorOffset ?? runs.first?.range.location,
+      let hit = runs.first(where: { NSLocationInRange(anchor, $0.range) }) else { return nil }
+    anchorOffset = anchor
+    let line = runs.filter { abs($0.rect.midY - hit.rect.midY) < 4 }
+      .reduce(NSRect.null) { $0.union($1.rect) }
+    let first = convert(line, from: editor)
+    return (first, first)
   }
 
   /// Returns the scroll viewport in `WritingScrollView` coordinates where the bar is allowed
@@ -641,16 +649,19 @@ final class WritingScrollView: NSScrollView {
   private func repositionForScroll() {
     guard let palette, let editor = documentView as? ListTextView, let window,
       window.firstResponder === editor,
-      !editor.hasMarkedText(), !editor.sourceMode,
+      !editor.hasMarkedText(), !editor.sourceMode, !editor.selectionCoordinator.tracking,
       editor.isEditable, editor.selectedRanges.count == 1, editor.selectedRange().length > 0,
       !isHiddenOrHasHiddenAncestor
     else {
       dismissPalette(reason: "scrollInvalid")
       return
     }
-    let range = editor.selectedRange()
-    guard let geom = selectionGeometry(in: editor, range: range) else {
-      dismissPalette(reason: "noGeometry")
+    guard let geom = selectionGeometry(in: editor) else {
+      if !isHiddenByScroll {
+        palette.parent?.removeChildWindow(palette)
+        palette.orderOut(nil)
+        isHiddenByScroll = true
+      }
       return
     }
     let visible = contentView.frame.intersection(visibleRect).insetBy(dx: 4, dy: 0)
@@ -695,11 +706,10 @@ final class WritingScrollView: NSScrollView {
   private func positionPalette(animated: Bool = false, lockPlacement: Bool = false) {
     guard let editor = documentView as? ListTextView, let window,
       (window.firstResponder === editor || (palette != nil && isPerformingToolbarAction)),
-      !editor.hasMarkedText(), !editor.sourceMode,
+      !editor.hasMarkedText(), !editor.sourceMode, !editor.selectionCoordinator.tracking,
       editor.isEditable, editor.selectedRanges.count == 1, editor.selectedRange().length > 0,
       let storage = editor.textStorage,
-      !(storage.string as NSString).substring(with: editor.selectedRange())
-        .trimmingCharacters(in: CharacterSet(charactersIn: "\u{fffc}\n\r")).isEmpty
+      editor.selectionCoordinator.snapshot?.state.record == editor.projection.recordID
     else {
       dismissPalette(reason: "invalidSelection")
       return
@@ -710,7 +720,7 @@ final class WritingScrollView: NSScrollView {
       dismissPalette(reason: "hidden")
       return
     }
-    guard let geom = selectionGeometry(in: editor, range: range) else {
+    guard let geom = selectionGeometry(in: editor) else {
       dismissPalette(reason: "noGeometry")
       return
     }
@@ -746,7 +756,11 @@ final class WritingScrollView: NSScrollView {
       return
     }
 
-    let states = WritingAction.bar.map { $0.state(in: storage, selection: range) }
+    let capabilities = editor.selectionCoordinator.snapshot?.capabilities ?? SelectionCapabilities(range, in: storage)
+    guard !capabilities.eligible.isEmpty else { dismissPalette(reason: "noEligibleText"); return }
+    presentedGeneration = editor.selectionCoordinator.generation
+    let states = WritingAction.bar.map { editor.richEditing ? $0.state(in: storage, capabilities: capabilities)
+      : $0.state(in: storage, selection: range) }
     let barWidth = min(visible.width, FloatingEditorToolbar.naturalWidth)
     let frame = NSRect(
       x: max(visible.minX, min(first.midX - barWidth / 2, visible.maxX - barWidth)),
@@ -756,6 +770,7 @@ final class WritingScrollView: NSScrollView {
     isHiddenByScroll = false
 
     if let palette, let model = toolbarModel {
+      model.marksOnly = capabilities.containsProtectedContent
       if model.states != states { model.states = states }
       if model.width != visible.width { model.width = visible.width }
       model.tooltipEdge = useAbove ? .top : .bottom
@@ -769,6 +784,7 @@ final class WritingScrollView: NSScrollView {
     }
     let model = FloatingToolbarModel()
     model.states = states
+    model.marksOnly = capabilities.containsProtectedContent
     model.width = visible.width
     model.tooltipEdge = useAbove ? .top : .bottom
     model.tooltipCoordinator = tooltipCoordinator
@@ -776,7 +792,9 @@ final class WritingScrollView: NSScrollView {
     model.perform = { [weak self, weak editor] action in
       guard let self, self.palette?.isVisible == true, let editor else { return }
       let activeRange = editor.selectedRange()
-      guard activeRange.length > 0 else {
+      guard activeRange.length > 0, activeRange == self.presentedRange,
+        self.presentedGeneration == editor.selectionCoordinator.generation,
+        editor.projection.recordID == editor.selectionCoordinator.snapshot?.state.record else {
         self.dismissPalette(reason: "emptySelection")
         return
       }
@@ -793,7 +811,11 @@ final class WritingScrollView: NSScrollView {
         self.dismissPalette(reason: "emptySelection")
         return
       }
-      let newStates = WritingAction.bar.map { $0.state(in: storage, selection: postRange) }
+      let after = SelectionCapabilities(postRange, in: storage)
+      self.presentedGeneration = editor.selectionCoordinator.generation
+      model.marksOnly = after.containsProtectedContent
+      let newStates = WritingAction.bar.map { editor.richEditing ? $0.state(in: storage, capabilities: after)
+        : $0.state(in: storage, selection: postRange) }
       if model.states != newStates { model.states = newStates }
       self.presentedRange = postRange
       // Keep the toolbar rock-solid under the pointer for inline style toggles (Bold,
@@ -863,6 +885,7 @@ struct FloatingEditorToolbar: View {
   }
   var barWidth: CGFloat { min(width, Self.naturalWidth) }
   let states: [WritingAction.State]
+  var marksOnly = false
   let width: CGFloat
   let tooltipEdge: TooltipPlacement
   let tooltipCoordinator: TooltipCoordinator?
@@ -892,7 +915,7 @@ struct FloatingEditorToolbar: View {
                 symbol: action.command == "textStyles" ? nil : action.symbol, items: choices.map { item in
                   .init(title: item.title, symbol: item.symbol) { perform(item) }
                 })
-                .frame(width: 29, height: 26).haruTooltip(action.title)
+                .disabled(marksOnly).frame(width: 29, height: 26).haruTooltip(action.title)
             } else {
               let highlight = action.marker == "=="
               NativeChoice(label: highlight ? "Highlight color" : action.title, title: "",
@@ -900,6 +923,7 @@ struct FloatingEditorToolbar: View {
                   if highlight { choosingColor = true } else { perform(action) }
                 })
                 .frame(width: 29, height: 26)
+                .disabled(marksOnly && action.inlineKey == nil)
                 .background(.primary.opacity(hoveredIndex == index ? 0.17 : 0), in: .rect(cornerRadius: 6))
                 .background(.tint.opacity(state == .on ? 0.22 : 0), in: .rect(cornerRadius: 6))
                 .overlay(alignment: .bottom) {

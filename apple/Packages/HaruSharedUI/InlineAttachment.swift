@@ -83,6 +83,7 @@ import SwiftUI
   private struct NativeImagePointerOverlay: NSViewRepresentable {
     let attachment: HaruEmbedAttachment
     let image: CGImage?
+    let presentation: AttachmentPresentation
 
     func makeNSView(context: Context) -> HaruImagePointerView {
       let view = HaruImagePointerView()
@@ -106,36 +107,36 @@ import SwiftUI
                       width: rect.width, height: rect.height)
       }
       view.mediaHost = attachment.mediaHost
-      view.onSelect = { attachment.onSelect?() }
+      view.onSelect = {
+        if presentation.editor != nil { presentation.select() }
+        else { attachment.onSelect?() }
+      }
       #if TASKS
       view.opensBoard = attachment.title.hasSuffix(".haru.png")
       #endif
       view.onPreview = { attachment.onPreview?() }
       view.onMove = { point, finished in
-        attachment.onMove?(image, point, finished)
+        if presentation.editable { attachment.onMove?(image, point, finished) }
       }
-    }
-  }
-
-  // TextKit replaces the provider when an edit shifts its character offset.
-  // Give each provider a distinct shell so late removal of the old provider
-  // cannot detach the live player. Retain the content across one layout turn.
-  private final class AttachmentShell: NSView {
-    override func viewWillMove(toSuperview newSuperview: NSView?) {
-      if newSuperview == nil, let content = subviews.first {
-        DispatchQueue.main.async { withExtendedLifetime(content) {} }
-      }
-      super.viewWillMove(toSuperview: newSuperview)
-    }
-
-    func install(_ content: NSView) {
-      frame.size = content.frame.size
-      content.autoresizingMask = [.width, .height]
-      addSubview(content)
     }
   }
 
   private final class HaruAttachmentHostView<Content: View>: NSHostingView<Content> {
+    weak var presentation: AttachmentPresentation?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+      if let presentation, newWindow !== window {
+        presentation.capture?.releasePress(self)
+        presentation.owner?.unbind(presentation)
+      }
+      super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let presentation, window != nil { presentation.owner?.bind(presentation) }
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func scrollWheel(with event: NSEvent) {
@@ -155,7 +156,7 @@ import SwiftUI
 #endif
 
 @MainActor
-final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
+final class HaruAttachmentViewProvider: NativeAttachmentViewProvider {
   private static var registered = false
   static func register() {
     guard !registered else { return }
@@ -173,20 +174,6 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
     private var host: UIHostingController<InlineAttachmentCard>?
   #endif
 
-  override init(
-    textAttachment: NSTextAttachment,
-    parentView: PlatformView?,
-    textLayoutManager: NSTextLayoutManager?,
-    location: any NSTextLocation
-  ) {
-    super.init(
-      textAttachment: textAttachment,
-      parentView: parentView,
-      textLayoutManager: textLayoutManager,
-      location: location)
-    tracksTextAttachmentViewBounds = true
-  }
-
   override func loadView() {
     HaruEditorTrace.count("attachment.loadView")
     guard let embed = textAttachment as? HaruEmbedAttachment else {
@@ -196,22 +183,31 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
     let media = embed.kindRaw == "image" || embed.kindRaw == "video"
     #if os(macOS)
     let reusable = media || embed.kindRaw == "bookmark" || embed.kindRaw == "pdf"
-    if reusable, let content = embed.attachmentContent {
-      let shell = AttachmentShell()
-      shell.install(content)
-      view = shell
+    if reusable, let content = embed.attachmentContent, let binding = embed.attachmentPresentation,
+      binding.editor === editor, let editor,
+      binding.offset == occurrence || binding.offset >= (editor.textStorage?.length ?? 0)
+        || editor.textStorage?.attribute(.attachment, at: max(0, binding.offset), effectiveRange: nil) as? HaruEmbedAttachment !== embed {
+      binding.bind(to: editor.attachmentMembership, editor: editor, attachment: embed, offset: occurrence)
+      mount(content)
       HaruEditorTrace.count("attachment.reused")
       return
     }
     #endif
     let container = media ? MediaPreviewContainer(frame: .zero) : nil
     container?.fraction = { [weak embed] in embed?.displayFraction ?? 1 }
-    let card = InlineAttachmentCard(attachment: embed, container: container)
+    let binding = AttachmentPresentation()
+    let card = InlineAttachmentCard(attachment: embed, container: container, presentation: binding)
     #if os(macOS)
       let hosting = HaruAttachmentHostView(rootView: card.focusEffectDisabled())
       hosting.identifier = NSUserInterfaceItemIdentifier("HaruAttachmentHost")
       if media || embed.kindRaw == "bookmark" || embed.kindRaw == "pdf" { hosting.sizingOptions = [] }
       embed.mediaHost = hosting
+      hosting.presentation = binding
+      binding.host = hosting
+      embed.attachmentPresentation = binding
+      if let editor {
+        binding.bind(to: editor.attachmentMembership, editor: editor, attachment: embed, offset: occurrence)
+      }
       let content: NSView = hosting
     #else
       let controller = UIHostingController(rootView: card)
@@ -223,10 +219,8 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
     if reusable {
       container?.addSubview(content)
       let root = container ?? content
-      let shell = AttachmentShell()
-      shell.install(root)
       embed.attachmentContent = root
-      view = shell
+      mount(root)
       return
     }
     #endif
@@ -243,52 +237,6 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
     }
   }
 
-  override func attachmentBounds(
-    for attributes: [NSAttributedString.Key: Any],
-    location: any NSTextLocation,
-    textContainer: NSTextContainer?,
-    proposedLineFragment: CGRect,
-    position: CGPoint
-  ) -> CGRect {
-    guard let embed = textAttachment as? HaruEmbedAttachment else {
-      return super.attachmentBounds(
-        for: attributes, location: location, textContainer: textContainer,
-        proposedLineFragment: proposedLineFragment, position: position)
-    }
-    let available = max(1, proposedLineFragment.width - 4)
-    switch embed.kindRaw {
-    case "image", "video":
-      let layout = MediaPreviewLayout(lineWidth: available, fraction: embed.displayFraction)
-      let ratio = embed.kindRaw == "video" ? 16.0 / 9 : max(0.1, embed.aspectRatio ?? 1.5)
-      return CGRect(x: 0, y: 0, width: available, height: layout.height(aspect: ratio))
-    case "audio":
-      let width = min(available, 380)
-      let height: CGFloat = (embed.transcript?.isEmpty == false) ? 114 : 82
-      return CGRect(x: 0, y: 0, width: width, height: height)
-    case "bookmark":
-      return CGRect(x: 0, y: 0, width: available, height: embed.expanded ? 440 : 92)
-    case "pdf":
-      if embed.expanded { return CGRect(x: 0, y: 0, width: available, height: 480) }
-      return CGRect(x: 0, y: 0, width: min(available, 380), height: 78)
-    case "entity":
-      let font = (attributes[.font] as? EditorFont) ?? EditorFont.systemFont(ofSize: 16)
-      embed.fontSize = font.pointSize
-      let title: String
-      if let ref = EntityRef.fromEmbedID(embed.embedID) {
-        title = EntityEmbedStore.shared.snapshot(for: ref).title
-      } else {
-        title = embed.title
-      }
-      let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
-      let iconAndPadding = ceil(font.pointSize * 1.35) + 12
-      let maxWidth = max(120, proposedLineFragment.width - 4)
-      let width = min(maxWidth, max(48, textWidth + iconAndPadding))
-      let height = ceil(font.ascender - font.descender)
-      return CGRect(x: 0, y: font.descender, width: width, height: height)
-    default:
-      return CGRect(x: 0, y: 0, width: min(available, 360), height: 60)
-    }
-  }
 }
 
 #if os(macOS)
@@ -512,11 +460,15 @@ struct InlineAttachmentCard: View {
   @State private var pdfPages: Int?
   @State private var unavailable = false
   @State private var loadedBytes: Data?
-  @State private var selected = false
+  @ObservedObject private var presentation: AttachmentPresentation
+  private var selected: Bool { presentation.selected }
+  @State private var originalFraction: Double?
   @State private var hovering = false
   @StateObject private var audio = InlineAudioPlayer()
 
-  init(attachment: HaruEmbedAttachment, container: MediaPreviewContainer? = nil) {
+  init(attachment: HaruEmbedAttachment, container: MediaPreviewContainer? = nil,
+    presentation: AttachmentPresentation? = nil) {
+    self.presentation = presentation ?? AttachmentPresentation()
     _readingPDF = State(initialValue: attachment.expanded)
     self.container = { [weak container] in container }
     self.attachment = attachment
@@ -532,7 +484,7 @@ struct InlineAttachmentCard: View {
 
   var body: some View {
     if attachment.kindRaw == "entity", let ref = EntityRef.fromEmbedID(attachment.embedID) {
-      EntityEmbedCard(attachment: attachment, ref: ref)
+      EntityEmbedCard(attachment: attachment, ref: ref, selected: selected)
     } else {
       Group {
         if unavailable {
@@ -580,31 +532,34 @@ struct InlineAttachmentCard: View {
           }
         }
       }
-      .onHover { hovering = $0 }
+      .overlay {
+        if selected && !["image", "video"].contains(attachment.kindRaw) {
+          RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+        }
+      }
+      .onHover { hovering = $0 && presentation.permitsHover }
+      #if os(macOS)
+      .onReceive(NotificationCenter.default.publisher(for: InteractionContext.interrupted)) { note in
+        if note.object as? NSWindow === presentation.host?.window { hovering = false; cancelResize() }
+      }
+      #endif
       .onDisappear {
         #if HARU_BENCH
         MediaLoadProbe.event?(attachment.title, "card.disappear")
         #endif
+        cancelResize()
         audio.pause()
       }
       .onAppear {
         #if HARU_BENCH
         MediaLoadProbe.event?(attachment.title, "card.appear")
         #endif
-        selected = attachment.isSelected
-        attachment.onSelectionChanged = { isSel in
-          if Thread.isMainThread {
-            selected = isSel
-          } else {
-            DispatchQueue.main.async { selected = isSel }
-          }
-        }
       }
       .haruContextMenu {
         if attachment.kindRaw == "image" {
           HaruButton("Copy image", systemImage: "doc.on.doc") { attachment.onCopy?() }
-          if attachment.onCrop != nil {
-            HaruButton("Crop image…", systemImage: "crop") { attachment.onCrop?() }
+          if presentation.editable, attachment.onCrop != nil {
+            HaruButton("Crop image…", systemImage: "crop") { if presentation.editable { attachment.onCrop?() } }
           }
         }
         if let link = attachment.bookmark, let restore = attachment.restoreLink {
@@ -620,9 +575,11 @@ struct InlineAttachmentCard: View {
           HaruButton("Preview", systemImage: "eye") { attachment.onPreview?() }
         }
         HaruButton("Save a copy…", systemImage: "square.and.arrow.down") { attachment.onSaveCopy?() }
-        Divider()
-        HaruButton("Delete", systemImage: "trash", role: .destructive) {
-          attachment.onDeleteAttachment?()
+        if presentation.editable {
+          Divider()
+          HaruButton("Delete", systemImage: "trash", role: .destructive) {
+            if presentation.editable { attachment.onDeleteAttachment?() }
+          }
         }
       }
       .task(id: attachment.mediaKey) {
@@ -649,7 +606,12 @@ struct InlineAttachmentCard: View {
         .stroke(selected ? HaruColors.accent : HaruColors.secondaryTone(opacity: 0.25), lineWidth: selected ? 2 : 0.5)
     )
     .contentShape(Rectangle())
-    .onTapGesture { attachment.onSelect?() }
+    .onTapGesture {
+      #if os(macOS)
+      if presentation.editor != nil { presentation.select(); return }
+      #endif
+      attachment.onSelect?()
+    }
   }
 
   private func scalableMedia<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
@@ -663,7 +625,7 @@ struct InlineAttachmentCard: View {
           .allowsHitTesting(false)
       }
       .overlay {
-        if attachment.onResize != nil && container() != nil && (hovering || selected || resizeStart != nil) {
+        if presentation.editable && attachment.onResize != nil && container() != nil && (hovering || resizeStart != nil) {
           HStack(spacing: 0) {
             resizeHandle(-1)
             Spacer(minLength: 0)
@@ -673,6 +635,19 @@ struct InlineAttachmentCard: View {
       }
       .padding(.horizontal, container() == nil ? 6 : 0)
       .padding(.vertical, container() == nil ? 4 : 0)
+  }
+
+  private func cancelResize() {
+    guard let initial = originalFraction else { return }
+    originalFraction = nil
+    resizeStart = nil
+    attachment.resizing = false
+    attachment.displayFraction = initial
+    container()?.placeCard()
+    attachment.onReflow?()
+    #if os(macOS)
+    if let host = presentation.host { presentation.capture?.releasePress(host) }
+    #endif
   }
 
   private func resizeHandle(_ side: CGFloat) -> some View {
@@ -686,13 +661,23 @@ struct InlineAttachmentCard: View {
       #endif
       .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
         .onChanged { value in
-          guard let viewport = container() else { return }
+          guard presentation.editable, let viewport = container() else { cancelResize(); return }
           let available = viewport.metrics.available
           if resizeStart == nil {
+            #if os(macOS)
+            guard let host = presentation.host, let window = host.window, window.interaction.permits(.beginDrag, host) else { return }
+            presentation.capture = window.interaction
+            window.interaction.capture(host) { cancelResize() }
+            #endif
+            originalFraction = attachment.displayFraction
             resizeStart = viewport.metrics.width
             attachment.resizing = true
             attachment.onResizeBegin?()
+            #if os(macOS)
+            presentation.select()
+            #else
             attachment.onSelect?()
+            #endif
           }
           let width = min(available, max(136, (resizeStart ?? available) + side * 2 * value.translation.width))
           guard width != viewport.metrics.width else { return }
@@ -701,12 +686,18 @@ struct InlineAttachmentCard: View {
           attachment.onReflow?()
         }
         .onEnded { _ in
-          attachment.onResize?(attachment.displayFraction)
+          guard presentation.editable, let initial = originalFraction else { cancelResize(); return }
+          originalFraction = nil
           attachment.resizing = false
           resizeStart = nil
+          #if os(macOS)
+          if let host = presentation.host { presentation.capture?.releasePress(host) }
+          #endif
+          if attachment.displayFraction != initial { attachment.onResize?(attachment.displayFraction) }
         })
       .accessibilityLabel("Resize media")
       .accessibilityAdjustableAction { direction in
+        guard presentation.editable else { return }
         attachment.onResizeBegin?()
         attachment.displayFraction = min(1, max(0.1, attachment.displayFraction + (direction == .increment ? 0.1 : -0.1)))
         container()?.placeCard()
@@ -743,7 +734,7 @@ struct InlineAttachmentCard: View {
       .contentShape(Rectangle())
       #if os(macOS)
       .overlay {
-        NativeImagePointerOverlay(attachment: attachment, image: image)
+        NativeImagePointerOverlay(attachment: attachment, image: image, presentation: presentation)
       }
       #else
       .background(ImageOriginProbe(attachment: attachment))
@@ -751,11 +742,11 @@ struct InlineAttachmentCard: View {
       .onTapGesture(count: 1) { attachment.onSelect?() }
       #endif
 
-      if !isBoard && (hovering || selected) {
+      if !isBoard && hovering && resizeStart == nil {
         HStack(spacing: 2) {
           overlayButton("doc.on.doc", help: "Copy image") { attachment.onCopy?() }
-          if attachment.onCrop != nil {
-            overlayButton("crop", help: "Crop image") { attachment.onCrop?() }
+          if presentation.editable, attachment.onCrop != nil {
+            overlayButton("crop", help: "Crop image") { if presentation.editable { attachment.onCrop?() } }
           }
           overlayButton("arrow.up.left.and.arrow.down.right", help: "Fullscreen") {
             attachment.onPreview?()

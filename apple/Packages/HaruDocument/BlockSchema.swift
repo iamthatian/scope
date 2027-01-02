@@ -81,7 +81,7 @@ enum BlockSchema {
       return Spec(
         kind: kind, editingRole: .editableContainer,
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: true),
-        isContainer: true, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: "fence")
+        isContainer: true, allowsInlineMarks: false, exitsOnDoubleReturn: true, containerAttributeKey: "fence")
     case .divider:
       return Spec(
         kind: kind, editingRole: .atomicObject,

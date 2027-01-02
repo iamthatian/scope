@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 // MARK: - Centralized Clipboard & Transfer Identifiers
 
 enum HaruClipboardTypes {
+  static let sliceID = "dev.ianpark.haru.document-slice.v3"
   static let nativeFragmentID = "dev.ianpark.haru.native-fragment.v2"
   static let fragmentID = "dev.ianpark.haru.clipboard-fragment"
   static let markdownID = "dev.ianpark.haru.markdown"
@@ -36,24 +37,32 @@ enum HaruClipboardTypes {
 
 // MARK: - Async Paste Safety Context
 
-struct HaruPasteContext: Sendable, Equatable {
-  let operationID: UUID
+/// Native ranges are valid only for the exact binding and revision that
+/// produced them. Reject intervening edits until semantic remapping is available.
+struct HaruPasteContext: Equatable {
+  let operationID = UUID()
   let documentID: UUID
-  let editorRevision: Int64
-  let selectionLocation: Int
-  let selectionLength: Int
+  let binding: UUID
+  let editorRevision: UInt64
+  let documentRevision: UInt64
+  let selection: NSRange
 
-  init(
-    operationID: UUID = UUID(),
-    documentID: UUID,
-    editorRevision: Int64,
-    selection: NSRange
-  ) {
-    self.operationID = operationID
-    self.documentID = documentID
-    self.editorRevision = editorRevision
-    self.selectionLocation = selection.location
-    self.selectionLength = selection.length
+  @MainActor init?(projection: EditorProjection, generation: UInt64, selection: NSRange) {
+    guard let id = projection.recordID, projection.supportsEditing else { return nil }
+    documentID = id
+    binding = projection.bindingID
+    editorRevision = generation
+    documentRevision = projection.session.revision
+    self.selection = selection
+  }
+
+  @MainActor func consume(_ pending: inout HaruPasteContext?, projection: EditorProjection,
+    generation: UInt64, selection current: NSRange, editable: Bool) -> Bool {
+    guard pending?.operationID == operationID else { return false }
+    pending = nil
+    return editable && projection.supportsEditing && projection.recordID == documentID
+      && projection.bindingID == binding && projection.session.revision == documentRevision
+      && generation == editorRevision && selection == current
   }
 }
 
@@ -417,29 +426,30 @@ enum HaruClipboard {
   }
 
   #if os(macOS)
+    static func readFiles(_ urls: [URL]) throws -> [(Data, String)] {
+      var remaining = HaruClipboardTypes.maxBatchAttachmentBytes
+      return try urls.map { url in
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        let limit = min(remaining, HaruClipboardTypes.maxAttachmentBytes)
+        guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= limit
+        else { throw CocoaError(.fileReadTooLarge) }
+        let bytes = try Data(contentsOf: url)
+        guard !bytes.isEmpty, bytes.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        remaining -= bytes.count
+        return (bytes, HaruClipboardPlanner.sanitizeFilename(url.lastPathComponent))
+      }
+    }
+
     /// Reads all valid file URLs or image/PDF representations from the macOS pasteboard,
     /// enforcing per-file and batch size limits and filename sanitization.
     static func readMacAttachments(from board: NSPasteboard = .general) -> [(Data, String)] {
-      var results: [(Data, String)] = []
-      var totalBytes = 0
-
       if let urls = board.readObjects(
         forClasses: [NSURL.self],
         options: [.urlReadingFileURLsOnly: true]
       ) as? [URL], !urls.isEmpty {
-        for url in urls where url.isFileURL {
-          guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-            values.isRegularFile == true
-          else { continue }
-          if let size = values.fileSize, size > HaruClipboardTypes.maxAttachmentBytes { continue }
-          guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
-            bytes.count <= HaruClipboardTypes.maxAttachmentBytes,
-            totalBytes + bytes.count <= HaruClipboardTypes.maxBatchAttachmentBytes
-          else { continue }
-          totalBytes += bytes.count
-          results.append((bytes, HaruClipboardPlanner.sanitizeFilename(url.lastPathComponent)))
-        }
-        return results
+        return (try? readFiles(urls)) ?? []
       }
 
       let typedMedia: [(NSPasteboard.PasteboardType, String)] = [
@@ -687,6 +697,35 @@ extension HaruRichClipboardFragment {
     return part
   }
 
+  /// Preserve the destination's semantic runs only. Never transfer a native
+  /// attachment, object payload or view styling from a neighboring glyph.
+  static func literal(_ value: String, in storage: NSAttributedString, selection: NSRange) -> NSAttributedString {
+    let location = selection.location
+    guard location >= 0, location <= storage.length else { return NSAttributedString(string: value) }
+    if case .code(let language) = RichDocument.insertionContext(in: storage, at: location) {
+      return NSAttributedString(string: value, attributes: [RichRun.key("fence"): language])
+    }
+    let part = NSMutableAttributedString(string: value)
+    let run = (value as NSString).rangeOfCharacter(from: .newlines)
+    let count = min(run.location, part.length)
+    guard count > 0, storage.length > 0 else { return part }
+    let text = storage.string as NSString
+    let prior = location > 0 && text.character(at: location - 1) != 10
+    let sample = prior ? location - 1 : location
+    guard sample < storage.length, text.character(at: sample) != 0xfffc,
+      storage.attribute(HaruBlockSentinel.attributeKey, at: sample, effectiveRange: nil) == nil else { return part }
+    let span = NSRange(location: 0, length: count)
+    for kind in ["heading", "quote", "bold", "italic", "strike", "underline", "highlight", "code", "superscript"] {
+      let key = RichRun.key(kind)
+      guard let mark = storage.attribute(key, at: sample, effectiveRange: nil) as? String else { continue }
+      if kind != "heading" && kind != "quote" && prior && location < storage.length &&
+        text.character(at: location) != 10 &&
+        storage.attribute(key, at: location, effectiveRange: nil) as? String != mark { continue }
+      part.addAttribute(key, value: mark, range: span)
+    }
+    return part
+  }
+
   // A rich label is already document content. Keep its exact UTF-16 text,
   // compatible marks and object instances instead of reparsing it as Markdown.
   private static func linking(_ url: String, in storage: NSAttributedString,
@@ -758,6 +797,15 @@ extension HaruRichClipboardFragment {
     let files = attachments()
     if !files.isEmpty { return .attachments(files) }
     guard let value = readText(selected) else { return .fallback }
-    return rich ? .rich(richText(value, embeds: copiedEmbeds(), local: local, configure: configure)) : .text(value)
+    guard rich else { return .text(value) }
+    let part = richText(value, embeds: copiedEmbeds(), local: local, configure: configure)
+    if part.length > 0, part.string.utf16.elementsEqual(value.utf16), !value.contains("\u{fffc}") {
+      var hasRuns = false
+      part.enumerateAttributes(in: NSRange(location: 0, length: part.length)) { attributes, _, stop in
+        if !attributes.isEmpty { hasRuns = true; stop.pointee = true }
+      }
+      if !hasRuns { return .rich(literal(value, in: storage, selection: selection)) }
+    }
+    return .rich(part)
   }
 }

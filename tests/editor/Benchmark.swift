@@ -181,7 +181,7 @@ struct EditorBenchmark {
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: viewportHeight))
     scroll.hasVerticalScroller = true
     scroll.drawsBackground = false
-    let view = ListTextView(usingTextLayoutManager: true)
+    let view = NativeTextSystem.makeEditor()
     view.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
     view.baseFont = HaruDocumentTypography.bodyFont()
     view.font = view.baseFont
@@ -620,6 +620,10 @@ struct EditorBenchmark {
       host.view.delegate = coordinator
       let view = host.view
       defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      let document = EditorSession.DocumentState()
+      document.recordProjection(body: doc.body, blocks: SemanticBlocks(body: doc.body,
+        runs: doc.runs ?? [], embeds: [], previous: nil, edit: nil))
+      view.projection.bind(to: document, record: UUID())
       view.syncTables()
       let storage = view.textStorage!
       let ns = (storage.string as NSString).range(of: "\u{fffc}")
@@ -1524,7 +1528,7 @@ struct EditorBenchmark {
       styleMask: [.titled], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     let container = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 1000))
-    let view = ListTextView(usingTextLayoutManager: true)
+    let view = NativeTextSystem.makeEditor()
     view.baseFont = HaruDocumentTypography.bodyFont()
     view.font = view.baseFont
     view.isRichText = true
@@ -1673,7 +1677,7 @@ struct EditorBenchmark {
     var failures = [String]()
     for (index, text) in samples.enumerated() {
       for width: CGFloat in [110, 320, 544.5, 680] {
-        let view = ListTextView(usingTextLayoutManager: true)
+        let view = NativeTextSystem.makeEditor()
         view.frame = CGRect(x: 0, y: 0, width: width, height: 300)
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
@@ -1726,7 +1730,7 @@ struct EditorBenchmark {
   }
 
   static func checkEmptyBlockHints(assertions: inout [[String: Any]]) {
-    let view = ListTextView(usingTextLayoutManager: true)
+    let view = NativeTextSystem.makeEditor()
     view.loadRich("\n\n\n\ntext\n", runs: [], embeds: [])
     let storage = view.textStorage!
     let fence = RichRun.key("fence")
@@ -2362,13 +2366,13 @@ struct EditorBenchmark {
         eventNumber: 1, clickCount: 1, pressure: 1.0)!
       pointerView.mouseDown(with: down)
       immediateSelection =
-        attachment.isSelected
+        textView.attachmentMembership.contains(embedOffset)
         && textView.selectedRange() == NSRange(location: embedOffset, length: 1)
     }
     assertions.append([
       "name": "acceptance.immediateNativeImageSelection",
       "pass": immediateSelection,
-      "detail": "selected=\(attachment?.isSelected ?? false) range=\(textView.selectedRange()) hostPresent=\(attachment?.mediaHost != nil)",
+      "detail": "selected=\(textView.attachmentMembership.contains(embedOffset)) range=\(textView.selectedRange()) hostPresent=\(attachment?.mediaHost != nil)",
     ])
 
     // 6. Type above and below the image.
@@ -2516,7 +2520,7 @@ struct EditorBenchmark {
       let win = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: width, height: viewportHeight),
         styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-      let tv = ListTextView(usingTextLayoutManager: true)
+      let tv = NativeTextSystem.makeEditor()
       tv.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
       tv.isEditable = true
       tv.textContainer?.widthTracksTextView = true
@@ -2584,7 +2588,7 @@ struct EditorBenchmark {
 
     // 13. Revision enforcement: reject stale older revisions and stale coalesced same-revision snapshots.
     do {
-      let tv = ListTextView(usingTextLayoutManager: true)
+      let tv = NativeTextSystem.makeEditor()
       tv.isEditable = true
       tv.loadRich("base", runs: [], embeds: [], revision: 10, durableRevision: 10)
       tv.bumpDocumentRevision()
@@ -2624,7 +2628,7 @@ struct EditorBenchmark {
       let win = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: width, height: viewportHeight),
         styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-      let tv = ListTextView(usingTextLayoutManager: true)
+      let tv = NativeTextSystem.makeEditor()
       tv.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
       tv.isEditable = true
       tv.baseFont = HaruDocumentTypography.bodyFont()

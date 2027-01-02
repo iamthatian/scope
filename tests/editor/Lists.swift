@@ -3,7 +3,7 @@ import AppKit
 @main
 struct Lists {
   @MainActor static func makeTextKit2ListTextView(frame: NSRect) -> ListTextView {
-    let view = ListTextView(usingTextLayoutManager: true)
+    let view = NativeTextSystem.makeEditor()
     view.frame = frame
     return view
   }
@@ -11,6 +11,7 @@ struct Lists {
   @MainActor static func main() {
     _ = NSApplication.shared
     runAuditRegressions()
+    checkAttachmentLayout()
     let focusText = NSAttributedString(string: "body")
     precondition(EditorKeyboard.shouldTraverseFocus(in: NSAttributedString(string: ""),
       selection: NSRange(location: 0, length: 0), backwards: false))
@@ -33,7 +34,7 @@ struct Lists {
     precondition(!EditorKeyboard.isSlashTriggerBoundary(in: slashText, at: 2))
     precondition(EditorKeyboard.isSlashTriggerBoundary(in: "hello there" as NSString, at: 6))
     precondition(EditorKeyboard.isSlashTriggerBoundary(in: "hello\u{00a0}there" as NSString, at: 6))
-    let view = ListTextView(usingTextLayoutManager: true)
+    let view = NativeTextSystem.makeEditor()
     view.isRichText = false
     view.baseFont = .systemFont(ofSize: 16)
     view.isAutomaticDashSubstitutionEnabled = false
@@ -463,7 +464,7 @@ struct Lists {
     // tables use proportional fonts + tab stops, typography hierarchy is calibrated,
     // block spacing is non-doubled, and monospace never leaks into subsequent paragraphs.
     do {
-      let richView = ListTextView(usingTextLayoutManager: true)
+      let richView = NativeTextSystem.makeEditor()
       richView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
       richView.baseFont = HaruDocumentTypography.bodyFont()
       richView.loadRich("", runs: [], embeds: [])
@@ -734,7 +735,7 @@ struct Lists {
       precondition(emptyStyle.lineHeightMultiple == bodyStyle.lineHeightMultiple)
 
       // Placeholder is punctuation-free visual chrome: never stored as content.
-      let placeholderView = ListTextView(usingTextLayoutManager: true)
+      let placeholderView = NativeTextSystem.makeEditor()
       placeholderView.baseFont = HaruDocumentTypography.bodyFont()
       placeholderView.loadRich("", runs: [], embeds: [])
       placeholderView.placeholder = "Add details…"
@@ -743,7 +744,7 @@ struct Lists {
 
       // Return inside a code block always inserts a code newline, including on
       // empty lines. The inserted paragraph keeps code geometry and membership.
-      let codeView = ListTextView(usingTextLayoutManager: true)
+      let codeView = NativeTextSystem.makeEditor()
       codeView.baseFont = HaruDocumentTypography.bodyFont()
       codeView.loadRich("", runs: [], embeds: [])
       let codeSource = "let a = 1\nlet b = 2"
@@ -764,7 +765,7 @@ struct Lists {
 
       // Entering a new code block by typing an opening fence establishes the
       // full code typing context, so the first glyph uses code typography.
-      let fenceView = ListTextView(usingTextLayoutManager: true)
+      let fenceView = NativeTextSystem.makeEditor()
       fenceView.baseFont = HaruDocumentTypography.bodyFont()
       fenceView.loadRich("", runs: [], embeds: [])
       for ch in "```swift" {
@@ -1075,7 +1076,7 @@ struct Lists {
     }
 
     do {
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.baseFont = HaruDocumentTypography.bodyFont()
       editor.isEditable = true
       final class PreviewWindow: NSWindow {
@@ -1097,7 +1098,13 @@ struct Lists {
         precondition(editor.selectedRange().location == 0)
         precondition(win.firstResponder === editor)
         precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
+        guard let caret = editor.caretSelectionRect(for: editor.selectedRange()),
+          let prompt = editor.geometry.visualLine(at: 0) else { fatalError("Missing empty source geometry") }
+        precondition(abs(prompt.insertionX(at: 0) - caret.minX) < 0.5)
         editor.insertText(source, replacementRange: NSRange(location: NSNotFound, length: 0))
+        _ = editor.caretSelectionRect(for: NSRange(location: 0, length: 0))
+        guard let typed = editor.geometry.visualLine(at: 0) else { fatalError("Missing source row") }
+        precondition(abs(typed.baseline - prompt.baseline) < 0.5, "Source prompt moved on typing")
         precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
         precondition(editor.performKeyEquivalent(with: exitBlock), "Exit failed for \(command)")
         precondition(WritingObject.read(editor.textStorage!, at: 0)?.0.source == source, "Source lost for \(command)")
@@ -1288,7 +1295,7 @@ struct Lists {
     // Drive the native delegate order, including selection notifications
     // that AppKit may send between shouldChangeText and textDidChange.
     do {
-      let view = ListTextView(usingTextLayoutManager: true)
+      let view = NativeTextSystem.makeEditor()
       let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
         styleMask: .borderless, backing: .buffered, defer: false)
       window.contentView = view
@@ -1387,7 +1394,7 @@ struct Lists {
     }
 
     do {
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.baseFont = HaruDocumentTypography.bodyFont()
       editor.isEditable = true
       editor.loadRich("🌱", runs: [], embeds: [])
@@ -1406,6 +1413,22 @@ struct Lists {
       editor.doCommand(by: NSSelectorFromString("insertNewline:"))
       let caret = editor.caretSelectionRect(for: editor.selectedRange())
       precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!).hasSuffix("\n\n") && (caret?.height ?? 0) > 0)
+      editor.frame = NSRect(x: 0, y: 0, width: 400, height: 200)
+      for marker in ["☐", "☑"] {
+        editor.loadRich(marker + " \nFollowing", runs: [], embeds: [])
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        func markerCenter() -> CGFloat {
+          _ = editor.caretSelectionRect(for: editor.selectedRange())
+          guard let font = editor.baseFont, let row = editor.geometry.visualLine(at: 1),
+            let icon = editor.linkIconRect(at: 0, kern: ceil(font.pointSize) + 1, font: font)
+          else { fatalError("Missing checklist geometry") }
+          precondition(abs(icon.midY - row.capCenter) < 0.5)
+          return icon.midY
+        }
+        let emptyCenter = markerCenter()
+        editor.insertText("a", replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(abs(markerCenter() - emptyCenter) < 0.5, "Checkbox moved on typing")
+      }
       editor.loadRich("☐ item\n☑ item", runs: [], embeds: [])
       editor.setSelectedRange(NSRange(location: 0, length: editor.textStorage!.length))
       editor.applyStyle(WritingAction.inline[0])
@@ -1427,7 +1450,7 @@ struct Lists {
       window.isReleasedWhenClosed = false
       let root = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 220))
       let before = FocusTarget(frame: NSRect(x: 10, y: 10, width: 100, height: 24))
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.frame = NSRect(x: 10, y: 50, width: 480, height: 120)
       let after = FocusTarget(frame: NSRect(x: 10, y: 180, width: 100, height: 24))
       editor.isEditable = true
@@ -1470,7 +1493,7 @@ struct Lists {
       let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 420, height: 220),
         styleMask: .borderless, backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
       editor.isEditable = true
       editor.isRichText = true
@@ -1619,7 +1642,7 @@ struct Lists {
 
     // A prepared selection becomes stale if visual attributes change without a character edit.
     do {
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.isEditable = true
       editor.isRichText = true
       editor.baseFont = HaruDocumentTypography.bodyFont()
@@ -1630,7 +1653,12 @@ struct Lists {
       RunLoop.main.run(until: Date().addingTimeInterval(0.02))
       editor.applyStyle(WritingAction.inline[0])
       let styled = editor.currentSemanticRuns()
-      precondition(styled.contains { $0.kind == "bold" && $0.length == body.utf16.count })
+      // Paragraph separators are structural and remain unmarked.
+      let bold = styled.filter { $0.kind == "bold" }
+      let row = "한글 🌱 editor text\n".utf16.count
+      precondition(bold.count == 2400 && bold.enumerated().allSatisfy { index, mark in
+        mark.start == index * row && mark.length == row - 1
+      })
       #if HARU_BENCH
       defer { editor.editorBoard.releaseGlobally() }
       editor.cut(nil)
@@ -1651,6 +1679,23 @@ struct Lists {
       #endif
     }
 
+    // Wrap affinity and the native extra fragment are layout properties.
+    // Exercise raw storage here so the rich trailing sentinel cannot mask EOF.
+    do {
+      let editor = NativeTextSystem.makeEditor()
+      editor.frame = NSRect(x: 0, y: 0, width: 150, height: 400)
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+      editor.string = "A paragraph long enough to wrap across multiple lines.\n"
+      let end = editor.textStorage!.length
+      _ = editor.caretSelectionRect(for: NSRange(location: end, length: 0))
+      guard let first = editor.geometry.visualLine(at: 0),
+        let extra = editor.geometry.visualLine(at: end) else { fatalError("Missing TextKit rows") }
+      let boundary = NSMaxRange(first.range)
+      precondition(boundary < end && extra.range == NSRange(location: end, length: 0))
+      precondition(editor.geometry.visualLine(at: boundary, affinity: .upstream)?.range == first.range)
+      precondition(editor.geometry.visualLine(at: boundary)?.range.location == boundary)
+    }
+
     // P0: Production-editor caret geometry, typography synchronization, block escape,
     // boundary navigation, and caret-jump instrumentation.
     do {
@@ -1660,7 +1705,7 @@ struct Lists {
         backing: .buffered,
         defer: false
       )
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.frame = NSRect(x: 0, y: 0, width: 640, height: 420)
       editor.isEditable = true
       editor.isRichText = true
@@ -1864,7 +1909,7 @@ struct Lists {
         backing: .buffered,
         defer: false
       )
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
       editor.isEditable = true
       editor.isRichText = true
@@ -1958,7 +2003,7 @@ struct Lists {
           styleMask: [.titled], backing: .buffered, defer: false
         )
         win.isReleasedWhenClosed = false
-        let editor = ListTextView(usingTextLayoutManager: true)
+        let editor = NativeTextSystem.makeEditor()
         editor.frame = NSRect(x: 0, y: 0, width: width, height: height)
         editor.isEditable = true
         editor.isRichText = true
@@ -1974,6 +2019,157 @@ struct Lists {
       }
       func logical(_ editor: ListTextView) -> String {
         HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      }
+
+      // A12. A decode cached before a local publication is not proof of live marks.
+      for versioned in [true, false] {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let storage = editor.textStorage!
+        let body = "red blue"
+        precondition(editor.loadRich(body, runs: [], embeds: [], revision: versioned ? 10 : nil))
+        editor.replaceRich(NSRange(location: 0, length: 3),
+          with: NSAttributedString(string: "red", attributes: [RichRun.key("bold"): "1"]))
+        let styled = editor.projection.publication(in: storage)
+        precondition(styled.runs.contains { $0.kind == "bold" })
+        editor.notePublishedDocument(body: styled.body, runs: styled.runs, embeds: styled.embeds)
+        if versioned { editor.notePublishedRevision(11) }
+        precondition(editor.loadRich(body, runs: styled.runs, embeds: [], revision: versioned ? 11 : nil))
+        if versioned { precondition(!editor.loadRich(body, runs: [], embeds: [], revision: 11)) }
+        precondition(editor.loadRich(body, runs: [], embeds: [], revision: versioned ? 12 : nil))
+        precondition(editor.currentSemanticRuns().isEmpty && RichDocument.runs(in: storage).isEmpty)
+        precondition(editor.projection.publication(in: storage).runs.isEmpty)
+        precondition(editor.loadRich(body, runs: styled.runs, embeds: [], revision: versioned ? 13 : nil))
+        precondition(RichDocument.runs(in: storage) == styled.runs)
+        precondition(editor.projection.publication(in: storage).runs == styled.runs)
+      }
+
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.makeAttachment = { HaruEmbedAttachment(embedID: $0, kindRaw: "image") }
+        let body = "title\n\u{fffc}"
+        for (id, kind, value) in [("a", "heading", "1"), ("b", "url", "https://example.com"),
+          ("a", "heading", "1"), ("b", "heading", "1"), ("a", "heading", "1")] {
+          let runs = [RichRun(kind: kind, start: 0, length: 5, value: value)]
+          let embeds = [DocumentEmbed(offset: 6, id: id)]
+          precondition(editor.loadRich(body, runs: runs, embeds: embeds))
+          let saved = editor.projection.publication(in: editor.textStorage!)
+          precondition(saved.embeds == embeds && saved.runs == runs)
+          precondition(RichDocument.runs(in: editor.textStorage!) == runs)
+        }
+      }
+
+      // A13. Exact UTF-16 offsets must survive normalization in either direction.
+      for (short, long) in [("é", "e\u{301}"), ("한", "\u{1112}\u{1161}\u{11ab}")] {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        for (index, prefix) in [short, long, short].enumerated() {
+          let body = prefix + "abc👩🏽‍💻"
+          let mark = RichRun(kind: "bold", start: prefix.utf16.count, length: 3, value: "1")
+          precondition(editor.loadRich(body, runs: [mark], embeds: []))
+          if index != 0 {
+            precondition(editor.selectedRange() == NSRange(location: mark.start + 1, length: 0))
+          } else {
+            precondition(prefix.utf16.count == 1)
+            editor.setSelectedRange(NSRange(location: 2, length: 0))
+          }
+          precondition(Writing.sameText(logical(editor), body))
+          precondition(RichDocument.runs(in: editor.textStorage!) == [mark])
+        }
+      }
+      let combining = Writing.positionMaps(from: "a\u{301}x", to: "b\u{301}x")
+      precondition(combining.count == 1 && combining[0].removed == NSRange(location: 0, length: 2)
+        && combining[0].insertedLength == 2)
+
+      // A14. Preserve a middle edit, then remap its redo across a second snapshot.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("left\nmid\nright", runs: [], embeds: [], revision: 15)
+        editor.setSelectedRange(NSRange(location: 8, length: 0))
+        editor.insertText("!", replacementRange: editor.selectedRange())
+        let local = editor.projection.publication(in: editor.textStorage!)
+        precondition(local.body == "left\nmid!\nright")
+        editor.loadRich("Lleft\nmid!\nrightR", runs: [], embeds: [], revision: 16)
+        precondition(editor.selectedRange() == NSRange(location: 10, length: 0))
+        precondition(editor.performSemanticUndo())
+        precondition(logical(editor) == "Lleft\nmid\nrightR" && editor.selectedRange().location == 9)
+        editor.loadRich("XLleft\nmid\nrightR", runs: [], embeds: [], revision: 17)
+        precondition(editor.performSemanticRedo())
+        precondition(logical(editor) == "XLleft\nmid!\nrightR" && editor.selectedRange().location == 11)
+        editor.loadRich("XLleft\nmid?\nrightR", runs: [], embeds: [], revision: 18)
+        precondition(!editor.performSemanticUndo() && logical(editor) == "XLleft\nmid?\nrightR")
+      }
+
+      // Another responder can skip the local snapshot. Its older coordinates
+      // must not be applied to the shared history a second time.
+      do {
+        let (win, editor) = makeEditor()
+        let (otherWindow, other) = makeEditor()
+        defer { win.orderOut(nil); otherWindow.orderOut(nil) }
+        let document = EditorSession.DocumentState()
+        let id = UUID()
+        for view in [editor, other] {
+          view.projection.bind(to: document, record: id)
+          view.loadRich("abcdef", runs: [], embeds: [])
+        }
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        editor.insertText("!", replacementRange: editor.selectedRange())
+        _ = editor.projection.publication(in: editor.textStorage!)
+        let bold = RichRun(kind: "bold", start: 1, length: 2, value: "1")
+        for view in [other, editor] {
+          view.loadRich("Xabc!defY", runs: [bold], embeds: [])
+        }
+        precondition(editor.performSemanticUndo() && logical(editor) == "XabcdefY")
+        precondition(RichDocument.runs(in: editor.textStorage!) == [bold])
+      }
+
+      // Resource and fraction match both placements. Only the second object's
+      // identity survives a fresh projection and a metadata remount.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let body = "\u{fffc}\n\u{fffc}"
+        let embeds = [DocumentEmbed(offset: 0, id: "photo"), DocumentEmbed(offset: 2, id: "photo")]
+        let document = EditorSession.DocumentState()
+        let blocks = SemanticBlocks(body: body, runs: [], embeds: embeds, previous: nil, edit: nil)
+        document.recordProjection(body: body, blocks: blocks)
+        let record = UUID()
+        editor.projection.bind(to: document, record: record)
+        var title = "old"
+        editor.makeAttachment = { id in
+          let embed = HaruEmbedAttachment(embedID: id, title: title, kindRaw: "image")
+          embed.displayFraction = 0.5
+          return embed
+        }
+        editor.loadRich(body, runs: [], embeds: embeds)
+        let storage = editor.textStorage!
+        func photo(at offset: Int) -> HaruEmbedAttachment {
+          storage.attribute(.attachment, at: offset, effectiveRange: nil) as! HaruEmbedAttachment
+        }
+        let second = photo(at: 2)
+        editor.recordAttachmentResize(embed: second, offset: 2, previousFraction: 1, updatedFraction: 0.5)
+        title = "new"
+        editor.syncEmbeds([(0, "photo"), (2, "photo")])
+        precondition(photo(at: 2) !== second)
+        editor.undoManager!.undo()
+        precondition(photo(at: 0).displayFraction == 0.5 && photo(at: 2).displayFraction == 1)
+        editor.undoManager!.redo()
+        precondition(photo(at: 2).displayFraction == 0.5)
+        // Replacing both objects with identical resources must invalidate the target.
+        let replacement = SemanticBlocks(body: body, runs: [], embeds: embeds, previous: nil, edit: nil)
+        let id = editor.editorHistory.undoStack.last!.id
+        win.contentView = nil
+        document.recordProjection(body: body, blocks: replacement)
+        let (otherWindow, other) = makeEditor()
+        defer { otherWindow.orderOut(nil) }
+        other.makeAttachment = editor.makeAttachment
+        other.projection.bind(to: document, record: record)
+        other.loadRich(body, runs: [], embeds: embeds)
+        other.undoManager!.undo()
+        let target = other.textStorage!.attribute(.attachment, at: 2, effectiveRange: nil) as! HaruEmbedAttachment
+        precondition(other.editorHistory.undoStack.last?.id == id && target.displayFraction == 0.5)
       }
 
       // A refused replay must leave the event available through the native undo bridge.
@@ -2003,12 +2199,14 @@ struct Lists {
         }
         storage.addAttribute(.attachment, value: other, range: first)
         refused()
-        storage.addAttribute(.attachment, value: media, range: second)
         let duplicate = HaruEmbedAttachment(embedID: "photo", kindRaw: "image")
         duplicate.displayFraction = 0.5
         storage.addAttribute(.attachment, value: duplicate, range: first)
         refused()
         precondition(duplicate.displayFraction == 0.5)
+        storage.addAttribute(.attachment, value: media, range: first)
+        storage.addAttribute(.attachment, value: media, range: second)
+        refused()
         storage.addAttribute(.attachment, value: other, range: first)
         media.kindRaw = "video"
         refused()
@@ -2022,7 +2220,8 @@ struct Lists {
         let bookmark = SelectionBookmark(range: editor.selectedRange())
         let deletion = TextReplacementOp(range: NSRange(location: 0, length: 0),
           removed: NSAttributedString(string: ""), inserted: storage.attributedSubstring(from: first))
-        let resize = AttachmentResizeChange(attachmentID: "other", kind: "image", mediaKey: "other",
+        let resize = AttachmentResizeChange(occurrence: editor.projection.occurrence(of: other),
+          attachmentID: "other", kind: "image", mediaKey: "other",
           offset: 0, previousFraction: 1, updatedFraction: 0.5)
         precondition(editor.editorHistory.record(origin: .userDrag, intent: .resizeAttachment, policy: .isolate,
           operation: .batch([.resizeAttachment(resize), .replaceText(deletion)]),
@@ -2364,5 +2563,68 @@ struct Lists {
     }
 
     print("PASS audit regressions (10/10): prepared copy, media stability, clipboard embeds, table boundaries, semantic cells, Cmd+V validation, caret semantics, atomic slash, standalone URLs, in-place formatting")
+  }
+}
+
+extension Lists {
+  @MainActor private static func checkAttachmentLayout() {
+    let font = NSFont.systemFont(ofSize: 16)
+    let proposal = AttachmentProposal(lineWidth: 500, font: font)
+    let image = HaruEmbedAttachment(embedID: "layout-image", kindRaw: "image", aspectRatio: 2)
+    image.displayFraction = 0.5
+    let measure = image.measureAttachment(proposal)
+    precondition(measure.reserved.size == CGSize(width: 496, height: 138))
+    precondition(measure.content.size == CGSize(width: 236, height: 118))
+    precondition(measure.controls.contains(measure.interaction) && measure.interaction.contains(measure.content))
+    precondition(!measure.interaction.contains(CGPoint(x: 4, y: 60)))
+    let video = HaruEmbedAttachment(embedID: "video", kindRaw: "video")
+    precondition(video.measureAttachment(proposal).reserved.height == 286)
+    let audio = HaruEmbedAttachment(embedID: "audio", kindRaw: "audio")
+    precondition(audio.measureAttachment(proposal).reserved.size == CGSize(width: 380, height: 82))
+    audio.transcript = "Transcript"
+    precondition(audio.measureAttachment(proposal).reserved.height == 114)
+    let link = HaruEmbedAttachment(embedID: "link", kindRaw: "bookmark")
+    let pdf = HaruEmbedAttachment(embedID: "pdf", kindRaw: "pdf")
+    precondition(link.measureAttachment(proposal).reserved.height == 92)
+    precondition(pdf.measureAttachment(proposal).reserved.size == CGSize(width: 380, height: 78))
+    link.expanded = true
+    pdf.expanded = true
+    precondition(link.measureAttachment(proposal).reserved.height == 440)
+    precondition(pdf.measureAttachment(proposal).reserved.size == CGSize(width: 496, height: 480))
+    let entity = HaruEmbedAttachment(embedID: "plain", kindRaw: "entity")
+    precondition(entity.measureAttachment(proposal).reserved.minY == font.descender)
+    let block = HaruTableBlock.fromMarkdown("| A | B |\n| --- | --- |\n| One | Two |")!
+    let table = HaruTableAttachment(table: block, baseFont: font)
+    let grid = table.measureAttachment(proposal)
+    precondition(grid.content.minY == HaruTableLayout.topRailHeight)
+    precondition(grid.content.maxY + HaruTableLayout.bottomReserve(editable: true) == grid.reserved.height)
+    table.isEditable = false
+    let readOnly = table.measureAttachment(proposal)
+    precondition(readOnly.content.height == readOnly.reserved.height)
+
+    let editor = NativeTextSystem.makeEditor()
+    editor.isEditable = true
+    editor.baseFont = font
+    editor.makeAttachment = { _ in image }
+    editor.loadRich("\u{fffc}", runs: [], embeds: [DocumentEmbed(offset: 0, id: image.embedID)])
+    editor.measuredAttachment(image, proposal: proposal, measurement: measure)
+    var notifications = 0
+    editor.onMediaLayout = { notifications += 1 }
+    let revision = editor.layoutRevision
+    image.displayFraction = 0.8
+    image.onReflow?()
+    image.onReflow?()
+    precondition(editor.layoutRevision == revision + 1)
+    editor.flushAttachmentLayout()
+    precondition(notifications == 1)
+    image.onReflow?()
+    editor.flushAttachmentLayout()
+    precondition(notifications == 1, "Unchanged heights must not resize the outer editor")
+    let depth = editor.editorHistory.undoDepth
+    image.onResizeBegin?()
+    image.displayFraction = 0.4
+    editor.isEditable = false
+    image.onResize?(0.4)
+    precondition(image.displayFraction == 0.8 && editor.editorHistory.undoDepth == depth)
   }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 
 /// Two-pass native table layout engine:
@@ -455,23 +456,23 @@ final class HaruTableAttachment: NSTextAttachment {
   }
 }
 
-@MainActor
-final class HaruTableAttachmentViewProvider: NSTextAttachmentViewProvider {
-  override init(
-    textAttachment: NSTextAttachment,
-    parentView: NSView?,
-    textLayoutManager: NSTextLayoutManager?,
-    location: any NSTextLocation
-  ) {
-    super.init(
-      textAttachment: textAttachment,
-      parentView: parentView,
-      textLayoutManager: textLayoutManager,
-      location: location
-    )
-    tracksTextAttachmentViewBounds = true
+extension HaruTableAttachment: NativeAttachmentMeasurer {
+  func measureAttachment(_ proposal: AttachmentProposal) -> AttachmentMeasurement {
+    let width = max(240, floor(proposal.lineWidth))
+    let right = HaruTableLayout.rightReserve(editable: isEditable)
+    let bottom = HaruTableLayout.bottomReserve(editable: isEditable)
+    let top = isEditable ? HaruTableLayout.topRailHeight : 0
+    let viewport = max(180, width - right)
+    layout.compute(table: table, availableWidth: viewport, baseFont: baseFont)
+    let grid = CGRect(x: 0, y: top, width: min(viewport, layout.totalWidth), height: ceil(layout.totalHeight))
+    let reserved = CGRect(x: 0, y: 0, width: width, height: grid.maxY + bottom)
+    let controls = CGRect(x: 0, y: 0, width: grid.width + right, height: reserved.height)
+    return AttachmentMeasurement(reserved: reserved, content: grid, interaction: grid, controls: controls)
   }
+}
 
+@MainActor
+final class HaruTableAttachmentViewProvider: NativeAttachmentViewProvider {
   override func loadView() {
     HaruEditorTrace.count("attachment.loadView")
     guard let attachment = textAttachment as? HaruTableAttachment else {
@@ -480,32 +481,12 @@ final class HaruTableAttachmentViewProvider: NSTextAttachmentViewProvider {
     }
     let tableView = HaruTableView(attachment: attachment)
     attachment.hostView = tableView
-    view = tableView
-  }
-
-  override func attachmentBounds(
-    for attributes: [NSAttributedString.Key: Any],
-    location: any NSTextLocation,
-    textContainer: NSTextContainer?,
-    proposedLineFragment: CGRect,
-    position: CGPoint
-  ) -> CGRect {
-    guard let attachment = textAttachment as? HaruTableAttachment else {
-      return super.attachmentBounds(
-        for: attributes, location: location, textContainer: textContainer,
-        proposedLineFragment: proposedLineFragment, position: position)
+    if let editor {
+      tableView.presentation.host = tableView
+      tableView.presentation.bind(to: editor.attachmentMembership, editor: editor,
+        attachment: attachment, offset: occurrence)
     }
-    let containerW = textContainer?.size.width ?? proposedLineFragment.width
-    let rawWidth = proposedLineFragment.width > 0 ? min(proposedLineFragment.width, containerW) : containerW
-    let totalAvailable = max(240, floor(rawWidth))
-    let rightReserve = HaruTableLayout.rightReserve(editable: attachment.isEditable)
-    let bottomReserve = HaruTableLayout.bottomReserve(editable: attachment.isEditable)
-    let topReserve = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
-    let tableAvailable = max(180, totalAvailable - rightReserve)
-
-    attachment.layout.compute(table: attachment.table, availableWidth: tableAvailable, baseFont: attachment.baseFont)
-    let totalHeight = topReserve + ceil(attachment.layout.totalHeight) + bottomReserve
-    return CGRect(x: 0, y: 0, width: totalAvailable, height: totalHeight)
+    mount(tableView)
   }
 }
 
@@ -803,7 +784,13 @@ private final class HaruTableCellEditor: NSTextView {
 /// with quiet perimeter controls positioned strictly outside cell content.
 @MainActor
 final class HaruTableView: NSView, NSTextViewDelegate {
-  unowned let attachment: HaruTableAttachment
+  let attachment: HaruTableAttachment
+  let presentation = AttachmentPresentation()
+  private let outline = CALayer()
+  private(set) var measurement: AttachmentMeasurement?
+  private var selectionObservation: AnyCancellable?
+  private var columnGesture: (table: HaruTableBlock, revision: UInt64?)?
+
   private var scrollView: HaruEmbeddedScrollView?
   private let gridView: HaruTableGridCanvas
   private lazy var cellEditor: HaruTableCellEditor = makeCellEditor()
@@ -858,6 +845,20 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     wantsLayer = true
 
     addSubview(gridView)
+    outline.cornerRadius = HaruTableLayout.cornerRadius
+    outline.borderWidth = 2
+    outline.zPosition = 1
+    outline.isHidden = true
+    layer?.addSublayer(outline)
+    selectionObservation = presentation.$selected.sink { [weak self] selected in
+      self?.outline.isHidden = !selected
+    }
+
+    gridView.onResizeBegin = { [weak self] in
+      guard let self else { return }
+      columnGesture = (attachment.table, (presentation.editor as? ListTextView)?.documentRevision)
+    }
+    gridView.onResizeCancel = { [weak self] in self?.cancelColumnResize() }
 
     gridView.onCellClick = { [weak self] pos, shift in
       self?.handleCellClick(pos, extending: shift)
@@ -973,14 +974,11 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   /// Call before focusing newly inserted cells so `cellRect` is never stale.
   func recomputeLayoutNow() {
     let viewportW = tableViewportWidth
-    attachment.layout.compute(
-      table: attachment.table,
-      availableWidth: viewportW,
-      baseFont: attachment.baseFont
-    )
+    let measured = attachment.measureAttachment(.init(lineWidth: bounds.width, font: attachment.baseFont))
+    measurement = measured
     let tableW = attachment.layout.totalWidth
     let tableH = attachment.layout.totalHeight
-    let topY: CGFloat = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
+    let topY = measured.content.minY
 
     let overflowing = tableW > viewportW + 0.5
     if overflowing && bounds.width > 0 { installScrollView() }
@@ -993,6 +991,11 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       gridView.frame = viewport
     }
 
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    outline.frame = measured.content
+    outline.borderColor = NSColor.controlAccentColor.cgColor
+    CATransaction.commit()
     if controlsInstalled { positionControls() }
     updateControlVisibility()
     updateOverflowFades()
@@ -1127,14 +1130,15 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       interaction.hoveredRegion = nil
       return
     }
-    guard bounds.contains(point) else {
+    guard bounds.contains(point), let measurement, measurement.controls.contains(point),
+      window?.interaction.permits(.activate, self) != false else {
       interaction.hoveredRegion = nil
       return
     }
-    let topY: CGFloat = HaruTableLayout.topRailHeight
+    let topY = measurement.content.minY
     prepareControls()
     let menuHit = menuButton.frame.insetBy(dx: -8, dy: -4)
-    let topBand = NSRect(x: 0, y: 0, width: bounds.width, height: topY)
+    let topBand = NSRect(x: 0, y: 0, width: measurement.content.width, height: topY)
     let rightHit = addColButton.frame.insetBy(dx: -6, dy: 0)
     let bottomHit = addRowButton.frame.insetBy(dx: 0, dy: -6)
     let next: HoverRegion?
@@ -1144,7 +1148,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       next = .bottomEdge
     } else if menuHit.contains(point) || topBand.contains(point) {
       next = .topBar
-    } else if (scrollView?.frame ?? gridView.frame).contains(point) {
+    } else if measurement.interaction.contains(point) {
       next = .cells
     } else {
       next = nil
@@ -1156,8 +1160,25 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   // MARK: - Column Resizing
 
+  private func cancelColumnResize() {
+    guard columnGesture != nil else { return }
+    columnGesture = nil
+    interaction.resizingColumn = nil
+    isResizingColumn = false
+    attachment.layout.restoreWidths(attachment.table.widths)
+    recomputeLayoutNow()
+  }
+
   private func handleColumnResize(col: Int, width: CGFloat, finished: Bool) {
-    guard attachment.isEditable else { return }
+    let editor = presentation.editor as? ListTextView
+    guard let gesture = columnGesture, gesture.table == attachment.table,
+      gesture.revision == editor?.documentRevision, attachment.isEditable,
+      editor?.isEditable != false, editor?.hasMarkedText() != true,
+      window?.interaction.permits(.activate, self) != false else {
+      cancelColumnResize()
+      return
+    }
+    if finished { columnGesture = nil }
     isResizingColumn = !finished
     interaction.resizingColumn = finished ? nil : col
     attachment.layout.setManualWidth(width, forColumn: col)
@@ -1687,6 +1708,8 @@ private final class HaruTableGridCanvas: NSView {
 
   var onCellClick: ((HaruTableCellPos, Bool) -> Void)?
   var onDragSelection: ((HaruTableCellRange) -> Void)?
+  var onResizeBegin: (() -> Void)?
+  var onResizeCancel: (() -> Void)?
   var onColumnResize: ((Int, CGFloat, Bool) -> Void)?
   var onColumnReset: ((Int) -> Void)?
 
@@ -1772,6 +1795,15 @@ private final class HaruTableGridCanvas: NSView {
         onColumnReset?(col)
         return
       }
+      guard window?.interaction.permits(.beginDrag, self) != false else { return }
+      window?.interaction.capture(self) { [weak self] in
+        guard let self, self.draggingDivider != nil else { return }
+        self.draggingDivider = nil
+        NSCursor.pop()
+        self.onResizeCancel?()
+        self.needsDisplay = true
+      }
+      onResizeBegin?()
       draggingDivider = divider
       dragStartX = local.x
       dragStartColWidth = col < attachment.layout.columnWidths.count
@@ -1817,6 +1849,7 @@ private final class HaruTableGridCanvas: NSView {
       let delta = local.x - dragStartX
       let nextW = max(HaruTableLayout.minColumnWidth, dragStartColWidth + delta)
       draggingDivider = nil
+      window?.interaction.releasePress(self)
       NSCursor.pop()
       onColumnResize?(col, nextW, true)
       needsDisplay = true

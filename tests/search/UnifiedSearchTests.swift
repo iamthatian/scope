@@ -117,7 +117,7 @@ struct UnifiedSearchTests {
   @MainActor
   private static func testTextKit2HighlightsAndSingleUndoReplaceAll() {
     #if HARU_FULL_TEST
-      let textView = ListTextView(usingTextLayoutManager: true)
+      let textView = NativeTextSystem.makeEditor()
       textView.allowsUndo = true
       textView.isEditable = true
       textView.usesFindBar = false

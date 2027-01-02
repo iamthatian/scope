@@ -18,6 +18,7 @@ final class EditorSession {
         let localID = UUID()
         @MainActor lazy var history = EditorHistory.Ledger(replica: replica)
         fileprivate var revision: UInt64 = 0
+        fileprivate var changeMap: SemanticChangeMap?
         fileprivate var documentJSON: [String: Any]?
         fileprivate var outline: [HeadingOutlineItem] = []
         fileprivate var sourceID: String?
@@ -50,13 +51,15 @@ final class EditorSession {
     }
 
     func adoptSelection(anchor: Int, head: Int) throws {
-        guard projectedRevision == revision, anchor >= 0, head >= 0,
-              max(anchor, head) <= projection.totalUTF16Length,
-              let a = projection.semanticPoint(forNativeOffset: anchor),
-              let h = projection.semanticPoint(forNativeOffset: head) else {
-            throw CocoaError(.coderInvalidValue)
-        }
-        selection = Self.textSelection(anchor: a, head: h)
+        guard projectedRevision == revision,
+              let mapped = SelectionProjection.semantic(anchor: anchor, head: head, in: projection)
+        else { throw CocoaError(.coderInvalidValue) }
+        selection = mapped
+    }
+
+    var lastChangeMap: SemanticChangeMap? {
+        guard let change = document.changeMap, change.revision == revision else { return nil }
+        return change
     }
 
     // Native V2 compatibility storage reserves marker UTF-16 units before text.
@@ -65,7 +68,7 @@ final class EditorSession {
     var projection = ProjectionIndex()
     var composition = CompositionCoordinator()
     var visibility = VisibilityState()
-    var extensions: ExtensionRegistry
+    let extensions: ExtensionRegistry
 
     private let executor: RustExecutor?
 
@@ -95,6 +98,7 @@ final class EditorSession {
         document.documentJSON = doc
         document.replicaNeedsInput = draft.document.replicaNeedsInput
         document.revision = draft.revision
+        document.changeMap = draft.lastChangeMap
         document.outline = draft.outline
         markerLengths = draft.markerLengths
         selection = result
@@ -268,6 +272,7 @@ final class EditorSession {
         document.documentJSON = doc
         document.replicaNeedsInput = true
         document.revision = revision
+        document.changeMap = nil
         document.outline = Self.parseOutline(index["outline"])
         selection = nil
         rebuildProjection()
@@ -407,6 +412,23 @@ final class EditorSession {
         let res = try document.replica.dispatch(
             documentID: document.sourceID.flatMap(UUID.init(uuidString:)) ?? document.localID,
             source: doc, transaction: tx, needsInput: document.replicaNeedsInput)
+        return try accept(res, base: base)
+    }
+
+    func replaceSlice(_ fields: [String: Any]) throws -> [String: Any] {
+        let base = revision
+        guard projectedRevision == base, base < UInt64.max, let doc = documentJSON,
+              let selection else { throw CocoaError(.coderInvalidValue) }
+        var payload = fields
+        payload["baseRevision"] = base
+        payload["selection"] = selection
+        let result = try document.replica.dispatch(
+            documentID: document.sourceID.flatMap(UUID.init(uuidString:)) ?? document.localID,
+            source: doc, operation: "sessionReplaceSlice", fields: payload, needsInput: document.replicaNeedsInput)
+        return try accept(result, base: base)
+    }
+
+    private func accept(_ res: [String: Any], base: UInt64) throws -> [String: Any] {
         guard revision == base,
               let nextDoc = res["doc"] as? [String: Any],
               let nextRevision = res["revision"] as? NSNumber, nextRevision.uint64Value == base + 1,
@@ -415,6 +437,7 @@ final class EditorSession {
         }
         document.documentJSON = nextDoc
         document.revision = base + 1
+        document.changeMap = SemanticChangeMap(response: res, revision: base + 1)
         document.outline = Self.parseOutline(res["outline"])
         document.replicaNeedsInput = false
         rebuildProjection()

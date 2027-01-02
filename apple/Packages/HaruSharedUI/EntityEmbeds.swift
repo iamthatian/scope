@@ -395,7 +395,7 @@ struct EntityEmbedCard: View {
   let attachment: HaruEmbedAttachment
   let ref: EntityRef
   @ObservedObject private var store = EntityEmbedStore.shared
-  @State private var selected = false
+  let selected: Bool
 
   private var fontSize: CGFloat { attachment.fontSize }
 
@@ -424,12 +424,6 @@ struct EntityEmbedCard: View {
         attachment.onPreview?()
       } else {
         attachment.onSelect?()
-      }
-    }
-    .onAppear {
-      selected = attachment.isSelected
-      attachment.onSelectionChanged = { isSel in
-        DispatchQueue.main.async { selected = isSel }
       }
     }
     .haruContextMenu {

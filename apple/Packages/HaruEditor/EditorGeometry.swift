@@ -17,6 +17,10 @@ struct EditorGeometry {
       let endLoc = content.location(content.documentRange.location, offsetBy: endOffset),
       let textRange = NSTextRange(location: startLoc, end: endLoc)
     else { return nil }
+    let custom = layout as? HaruTextLayoutManager
+    let querying = custom?.queryingNativeGeometry ?? false
+    custom?.queryingNativeGeometry = true
+    defer { custom?.queryingNativeGeometry = querying }
     layout.ensureLayout(for: textRange)
     if startOffset == length {
       layout.enumerateTextLayoutFragments(
@@ -62,24 +66,81 @@ struct EditorGeometry {
     return unionRect.isNull ? nil : unionRect
   }
 
-  func firstVisualLineRect(for range: NSRange, in storage: NSTextStorage) -> NSRect? {
-    let origin = editor.textContainerOrigin
-    if range.location < storage.length, let layout = editor.textLayoutManager,
-      let manager = layout.textContentManager,
-      let loc = manager.location(manager.documentRange.location, offsetBy: range.location),
-      let fragment = layout.textLayoutFragment(for: loc),
-      let line = fragment.textLineFragments.first
-    {
-      let frame = fragment.layoutFragmentFrame
-      let lineBounds = line.typographicBounds
-      return NSRect(
-        x: origin.x + frame.minX + lineBounds.minX,
-        y: origin.y + frame.minY + lineBounds.minY,
-        width: max(1, lineBounds.width),
-        height: max(1, lineBounds.height)
-      )
+  /// One already laid-out row. Its typographic box includes line spacing,
+  /// while the glyph baseline is the anchor for text and marker painting.
+  struct VisualLine {
+    let range: NSRange
+    let bounds: NSRect
+    let baseline: CGFloat
+    let font: NSFont
+    private let line: NSTextLineFragment
+
+    func insertionX(at offset: Int) -> CGFloat {
+      bounds.minX + line.locationForCharacter(at: line.characterRange.location + offset - range.location).x
     }
-    return nil
+
+    var capCenter: CGFloat { baseline - font.capHeight / 2 }
+    var textCenter: CGFloat { baseline - (font.ascender + font.descender) / 2 }
+
+    init(_ line: NSTextLineFragment, in fragment: NSTextLayoutFragment,
+      origin: NSPoint, baseOffset: Int, font: NSFont) {
+      let frame = fragment.layoutFragmentFrame
+      range = NSRange(location: baseOffset + line.characterRange.location, length: line.characterRange.length)
+      bounds = line.typographicBounds.offsetBy(dx: origin.x + frame.minX, dy: origin.y + frame.minY)
+      baseline = bounds.minY + line.glyphOrigin.y
+      self.line = line
+      self.font = font
+    }
+  }
+
+  /// Never force layout from decoration or hover. At EOF the extra row
+  /// belongs to the preceding fragment, even though its range is empty.
+  func visualLine(at offset: Int, affinity: NSSelectionAffinity = .downstream) -> VisualLine? {
+    guard let storage = editor.textStorage, offset >= 0, offset <= storage.length,
+      let layout = editor.textLayoutManager, let manager = layout.textContentManager else { return nil }
+    let probe = offset > 0 && (offset == storage.length || affinity == .upstream) ? offset - 1 : offset
+    guard let location = manager.location(manager.documentRange.location, offsetBy: probe),
+      let fragment = layout.textLayoutFragment(for: location), fragment.state == .layoutAvailable
+    else { return nil }
+    let base = manager.offset(from: manager.documentRange.location, to: fragment.rangeInElement.location)
+    let rows = fragment.textLineFragments
+    let atEnd = affinity == .downstream && offset == storage.length
+    let extra = atEnd && rows.last?.characterRange.length == 0
+    if atEnd && !extra && (offset == 0 || storage.mutableString.character(at: offset - 1) == 10) {
+      return nil
+    }
+    guard let row = extra ? rows.last : rows.first(where: { NSLocationInRange(probe - base, $0.characterRange) })
+    else { return nil }
+    let runFont = !extra && probe < storage.length
+      ? storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont : nil
+    let marker = !extra && probe < storage.length &&
+      storage.attribute(Formatting.checkMarker, at: probe, effectiveRange: nil) != nil
+    guard let font = (marker ? editor.baseFont : runFont)
+      ?? editor.typingAttributes[.font] as? NSFont ?? editor.baseFont ?? editor.font
+    else { return nil }
+    return VisualLine(row, in: fragment, origin: editor.textContainerOrigin, baseOffset: base, font: font)
+  }
+
+  func inlineIconRect(at index: Int, font: NSFont) -> NSRect? {
+    guard let layout = editor.textLayoutManager, let manager = layout.textContentManager,
+      let start = manager.location(manager.documentRange.location, offsetBy: index),
+      let end = manager.location(start, offsetBy: 1),
+      let range = NSTextRange(location: start, end: end)
+    else { return nil }
+    var rect: NSRect?
+    let origin = editor.textContainerOrigin
+    let marker = editor.textStorage?.attribute(Formatting.checkMarker, at: index, effectiveRange: nil) != nil
+    let markerCenter = marker ? visualLine(at: index)?.capCenter : nil
+    layout.enumerateTextSegments(in: range, type: .standard, options: .rangeNotRequired) {
+      _, frame, baseline, _ in
+      let side = ceil(font.pointSize)
+      // Checkboxes use a hidden, tiny marker run. Align its icon to the
+      // visible row's baseline and the body font used to size the icon.
+      let y = markerCenter ?? (origin.y + frame.minY + baseline - font.capHeight / 2)
+      rect = NSRect(x: origin.x + frame.minX, y: y - side / 2, width: side, height: side)
+      return false
+    }
+    return rect
   }
 }
 

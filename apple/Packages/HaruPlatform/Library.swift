@@ -139,6 +139,30 @@ struct SearchContinuation<Record: Entity>: View {
 @MainActor class Library<Record: Entity>: ObservableObject {
   private let editorDocuments = NSMapTable<NSUUID, EditorSession.DocumentState>.strongToWeakObjects()
 
+  // A refused publication never acquires the revision of the last accepted
+  // record. Retain the local draft across view destruction in this library.
+  private var refusedEdits: [UUID: (revision: Int, snapshot: EditorProjection.Publication)] = [:]
+
+  func pendingEditorDraft(for id: UUID) -> EditorProjection.Publication? {
+    if let sourceLibrary { return sourceLibrary.pendingEditorDraft(for: id) }
+    guard let pending = refusedEdits[id], let row = item(id), !row.trashed,
+      row.revision == pending.revision else { return nil }
+    return pending.snapshot
+  }
+
+  func acceptEditorPublication(_ snapshot: EditorProjection.Publication, for id: UUID) -> Bool {
+    if let sourceLibrary { return sourceLibrary.acceptEditorPublication(snapshot, for: id) }
+    guard let row = item(id), !row.trashed else { return false }
+    guard updateBodyAndEmbeds(snapshot.body, embeds: snapshot.embeds, for: id, runs: snapshot.runs,
+      edit: snapshot.edit, typed: snapshot.typed, nativeBlocks: snapshot.nativeBlocks, requireTyped: true)
+    else {
+      refusedEdits[id] = (row.revision, snapshot)
+      return false
+    }
+    refusedEdits[id] = nil
+    return true
+  }
+
   func editorDocument(for id: UUID) -> EditorSession.DocumentState {
     if let sourceLibrary { return sourceLibrary.editorDocument(for: id) }
     if let existing = editorDocuments.object(forKey: id as NSUUID) { return existing }
@@ -1535,6 +1559,30 @@ struct SearchContinuation<Record: Entity>: View {
       stagedAttachments[id] = nil
     }
   }
+  /// Stage all resources before touching storage. Preserve earlier pending
+  /// bytes, including content keys reused by this batch, on any failure.
+  func withPendingAttachments(_ files: [(Data, String)], for id: UUID,
+    insert: ([AttachmentRecord]) -> Bool) throws -> Bool {
+    if let sourceLibrary { return try sourceLibrary.withPendingAttachments(files, for: id, insert: insert) }
+    guard !files.isEmpty else { return false }
+    let originalBytes = staged[id]
+    let originalRecords = stagedAttachments[id]
+    var records: [AttachmentRecord] = []
+    var committed = false
+    defer {
+      if !committed {
+        staged[id] = originalBytes
+        stagedAttachments[id] = originalRecords
+        for record in records { recentAttachments[record.id] = nil }
+      }
+    }
+    for (bytes, name) in files {
+      records.append(try stagePendingAttachment(bytes, named: name, for: id))
+    }
+    committed = insert(records)
+    return committed
+  }
+
   func stagePendingAttachment(
     _ bytes: Data, named name: String, for id: UUID, displayFraction: Double? = nil,
     duration: Double? = nil, transcript: String? = nil
@@ -1804,7 +1852,8 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
     // Canonically equivalent strings can differ in UTF-16 length and shift later edits.
-    guard documentChanged || attachmentsChanged else { return true }
+    // Reordering identical paragraphs can change only their semantic IDs.
+    guard documentChanged || attachmentsChanged || current.richBlocks != fallback.richBlocks else { return true }
     if attachmentsChanged {
       current.attachments = map.isEmpty ? nil : map
     }

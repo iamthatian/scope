@@ -139,48 +139,77 @@ public struct ExtensionRegistry: Sendable {
         return result
     }
 
-    /// Default Haru writing extensions: Markdown heading (`# `..`###### `),
-    /// code fence and horizontal divider (`---`).
+    static func listShortcut(_ prefix: String) -> (kind: String, number: UInt32)? {
+      switch prefix {
+      case "- [ ]", "• [ ]", "• [x]", "- [x]": return ("checklist", 1)
+      case "-", "*", "+": return ("bullet", 1)
+      default:
+        guard prefix.hasSuffix("."), prefix.utf16.count <= 10,
+          prefix.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }),
+          let n = UInt32(prefix.dropLast()), n > 0 else { return nil }
+        return ("ordered", n)
+      }
+    }
+
+    /// Match the proposed line including the character that completes the rule.
+    /// The importer resolves ambiguous separators (divider vs Setext vs table)
+    /// using the preceding paragraph. A quote shortcut creates a plain quote.
     public static func haruDefaults() -> ExtensionRegistry {
-        var reg = ExtensionRegistry()
-        reg.register(
-            extensionID: "haru.markdown.inputRules",
-            inputRules: [
-                InputRule(id: "heading", priority: 100) { line, caret in
-                    guard caret == line.utf16.count else { return nil }
-                    for level in (1...6).reversed() {
-                        let prefix = String(repeating: "#", count: level) + " "
-                        if line == prefix {
-                            return InputRuleMatch(
-                                ruleID: "heading",
-                                matchedRange: NSRange(location: 0, length: prefix.utf16.count),
-                                commandName: "setHeading",
-                                payload: "\(level)"
-                            )
-                        }
-                    }
-                    return nil
-                },
-                InputRule(id: "divider", priority: 90) { line, caret in
-                    guard caret == line.utf16.count, line == "---" else { return nil }
-                    return InputRuleMatch(
-                        ruleID: "divider",
-                        matchedRange: NSRange(location: 0, length: 3),
-                        commandName: "insertDivider"
-                    )
-                },
-                InputRule(id: "codeFence", priority: 80) { line, caret in
-                    guard caret == line.utf16.count, line.hasPrefix("```") else { return nil }
-                    let lang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    return InputRuleMatch(
-                        ruleID: "codeFence",
-                        matchedRange: NSRange(location: 0, length: line.utf16.count),
-                        commandName: "insertCodeBlock",
-                        payload: lang
-                    )
-                },
-            ]
-        )
-        return reg
+        var registry = ExtensionRegistry()
+        registry.register(extensionID: "haru.markdown.inputRules", inputRules: [
+            .line("heading", priority: 100, trigger: " ", command: "setHeading") { prefix in
+                guard (1...6).contains(prefix.utf16.count), prefix.allSatisfy({ $0 == "#" }) else { return nil }
+                return String(prefix.utf16.count)
+            },
+            .line("quote", trigger: " ", command: "setQuote") { $0 == ">" ? "1" : nil },
+            .line("list", trigger: " ", command: "wrapInList") { listShortcut($0) == nil ? nil : $0 },
+            .line("codeFence", priority: 80, trigger: "\n", command: "insertCodeBlock") { prefix in
+                guard prefix.hasPrefix("```") || prefix.hasPrefix("~~~") else { return nil }
+                let language = String(prefix.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                guard !language.contains("\u{fffc}"), !language.contains("`") else { return nil }
+                return language
+            },
+            .line("separator", trigger: "\n", command: "importSeparator") { prefix in
+                let trimmed = prefix.trimmingCharacters(in: .whitespaces)
+                return trimmed.count >= 3 && trimmed.allSatisfy { "|:- =*_".contains($0) } ? "" : nil
+            },
+            .line("block", priority: -1, trigger: "\n", command: "importBlock") { prefix in
+                guard !prefix.hasPrefix("```"), !prefix.hasPrefix("~~~") else { return nil }
+                if prefix.contains("|") { return "table" }
+                if prefix.hasPrefix(": ") { return "definition" }
+                return prefix.hasPrefix("[^") ? "footnote" : nil
+            },
+            .line("footnoteDefinition", trigger: ":", command: "defineFootnote") { $0.isEmpty ? nil : $0 },
+            .line("footnote", priority: 10, trigger: "]", command: "insertFootnote") { prefix in
+                guard let start = prefix.range(of: "[^", options: .backwards) else { return nil }
+                let label = String(prefix[start.upperBound...])
+                guard !label.isEmpty, !label.contains(where: { $0.isWhitespace || "[]\u{fffc}".contains($0) })
+                else { return nil }
+                return label
+            },
+            InputRule(id: "inline") { line, caret in
+                guard caret == line.utf16.count, let last = line.last, "*_~=+`)]>$^;".contains(last),
+                      line.count > 1 else { return nil }
+                let prefix = String(line.dropLast())
+                let value = String(last)
+                if "*_~$".contains(last), !prefix.hasSuffix(value),
+                   prefix.components(separatedBy: value + value).count.isMultiple(of: 2) { return nil }
+                return InputRuleMatch(ruleID: "inline", matchedRange: NSRange(location: 0, length: caret),
+                                      commandName: "importInline")
+            },
+        ])
+        return registry
+    }
+}
+
+private extension InputRule {
+    static func line(_ id: String, priority: Int = 0, trigger: Character, command: String,
+                     payload: @escaping @Sendable (String) -> String?) -> InputRule {
+        InputRule(id: id, priority: priority) { line, caret in
+            guard line.last == trigger, caret == line.utf16.count,
+                  let value = payload(String(line.dropLast())) else { return nil }
+            return InputRuleMatch(ruleID: id, matchedRange: NSRange(location: 0, length: caret),
+                                  commandName: command, payload: value)
+        }
     }
 }

@@ -32,6 +32,10 @@ struct WritingView: NSViewRepresentable {
     return .systemFont(ofSize: ((baseSize * CGFloat(scale)) * 2).rounded() / 2)
   }
   private var resolvedSnapshot: DocumentSnapshot {
+    if documentChanged == nil, let record, let draft = library.pendingEditorDraft(for: record),
+      let row = library.item(record) {
+      return DocumentSnapshot(body: draft.body, runs: draft.runs, embeds: draft.embeds, revision: row.revision)
+    }
     if let snapshot { return snapshot }
     if let record, let item = library.item(record) {
       return DocumentSnapshot(
@@ -474,6 +478,13 @@ struct WritingView: NSViewRepresentable {
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
+    // The old record owns both the ongoing composition and its save callback.
+    // Finish it before changing the binding, replica, revision or history.
+    if view.hasMarkedText() {
+      guard context.coordinator.record != record else { return }
+      view.finishCompositionForHandoff()
+      guard !view.hasMarkedText() else { return }
+    }
     _ = mediaRevision
     view.onMediaLayout = { [binding = $mediaRevision] in binding.wrappedValue &+= 1 }
     context.coordinator.text = $bodyText
@@ -537,7 +548,7 @@ struct WritingView: NSViewRepresentable {
     }
     if !view.isEditable { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
-      view.baseFont != writingFont || view.font != writingFont
+      view.baseFont != writingFont || (!view.richEditing && view.font != writingFont)
     {
       view.syncTypography(base: writingFont)
       view.refreshFormatting()
@@ -547,6 +558,7 @@ struct WritingView: NSViewRepresentable {
       snap.body, runs: snap.runs, embeds: snap.embeds,
       revision: record == nil ? nil : snap.revision,
       durableRevision: record.map { library.durableRevision(for: $0) })
+    view.reconcileSelection()
     if accepted && view.documentRevision != previousRevision {
       context.coordinator.suggestions.dismiss()
     }
@@ -566,6 +578,7 @@ struct WritingView: NSViewRepresentable {
     }
   }
   static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    (scroll.documentView as? ListTextView)?.finishCompositionForHandoff()
     coordinator.suggestions.dismiss()
     (scroll.documentView as? ListTextView)?.linkPopover?.close()
   }
@@ -618,7 +631,7 @@ struct WritingView: NSViewRepresentable {
     func textViewDidChangeSelection(_ notification: Notification) {
       guard let view = notification.object as? ListTextView, view.window?.firstResponder === view
       else { return }
-      view.selectionChanged?()
+      view.reconcileSelection()
       view.updateMarkers(focused: true)
     }
     func textDidChange(_ notification: Notification) {
@@ -634,8 +647,7 @@ struct WritingView: NSViewRepresentable {
         if let documentChanged {
           documentChanged(snapshot)
         } else if let library, let record {
-          snapshot.save(to: library, record: record)
-          if let rev = library.item(record)?.revision {
+          if snapshot.save(to: library, record: record), let rev = library.item(record)?.revision {
             view.notePublishedRevision(rev, durableRevision: library.durableRevision(for: record))
           }
         } else {
@@ -658,7 +670,7 @@ struct WritingView: NSViewRepresentable {
     view.attach?(bytes, SketchBoard.filename)
   }
   #endif
-  let view = ListTextView(usingTextLayoutManager: true)
+  let view = NativeTextSystem.makeEditor()
   let presenter = AttachmentPresenter<Row>()
   let findSession: DocumentFindSession
   private var routerID: UUID?
@@ -811,19 +823,20 @@ struct WritingView: NSViewRepresentable {
     }
   }
   func wireAttach(_ library: AppModel, _ row: Row) {
-    view.attach = { [weak view, weak library, weak presenter] bytes, name in
-      guard let library, let view, view.isEditable, !view.hasMarkedText() else { return }
+    view.attachBatch = { [weak view, weak library, weak presenter, id = row.id] files in
+      guard let library, let view, let presenter, view.isEditable, !view.hasMarkedText(),
+        view.projection.recordID == id, view.projection.supportsEditing else { return false }
       do {
-        guard bytes.count <= TextCapture.fileLimit else { throw CocoaError(.fileReadTooLarge) }
-        let record = try library.stagePendingAttachment(bytes, named: name, for: row.id)
-        if let presenter {
-          let embed = AttachmentFactory.makeEmbed(
-            id: record.id, library: library, rowID: row.id, presenter: presenter,
-            onSelect: { [weak view] in view?.selectEmbed(id: record.id) })
-          view.insertEmbed(embed)
+        return try library.withPendingAttachments(files, for: id) { records in
+          view.insertEmbeds(records.map { record in
+            AttachmentFactory.makeEmbed(
+              id: record.id, library: library, rowID: id, presenter: presenter,
+              supplied: record, onSelect: { [weak view] in view?.selectEmbed(id: record.id) })
+          })
         }
-      } catch { library.error = error.localizedDescription }
+      } catch { library.error = error.localizedDescription; return false }
     }
+    view.attach = { [weak view] bytes, name in _ = view?.attachBatch?([(bytes, name)]) }
     view.importEmbed = { [weak view, weak library, weak presenter] copied in
       guard let library, let view, let presenter, view.isEditable, !view.hasMarkedText(),
         let bytes = copied.data, bytes.count <= TextCapture.fileLimit
@@ -843,13 +856,23 @@ struct WritingView: NSViewRepresentable {
       }
     }
   }
-  func attachPickedFile(_ url: URL, library: AppModel, row: Row) {
-    let access = url.startAccessingSecurityScopedResource()
-    defer { if access { url.stopAccessingSecurityScopedResource() } }
-    do {
-      let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
-      view.attach?(bytes, url.lastPathComponent)
-    } catch { library.error = error.localizedDescription }
+  private var pendingPicker: HaruPasteContext?
+  func pickFiles(_ library: AppModel, multiple: Bool) {
+    guard let window = view.window, view.isEditable, !view.hasMarkedText(),
+      let target = HaruPasteContext(projection: view.projection, generation: view.documentRevision,
+        selection: view.selectedRange()) else { return }
+    pendingPicker = target
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = multiple
+    panel.beginSheetModal(for: window) { [weak self, weak library, weak window] response in
+      guard let self, let library, let window,
+        target.consume(&self.pendingPicker, projection: self.view.projection,
+          generation: self.view.documentRevision, selection: self.view.selectedRange(),
+          editable: self.view.isEditable && !self.view.hasMarkedText() && self.view.window === window),
+        response == .OK, library.item(target.documentID)?.trashed == false else { return }
+      do { self.view.attachFiles(try HaruClipboard.readFiles(panel.urls)) }
+      catch { library.error = error.localizedDescription }
+    }
   }
   func wireParagraphLink(_ library: AppModel, _ row: Row) {
     // The owner retains the text view, which retains this callback.
@@ -914,7 +937,7 @@ struct WritingView: NSViewRepresentable {
             onTextDidChange: { text, rev in
               owner.findSession.documentDidChange(text: text, revision: rev)
             },
-            onAttachFile: { owner.pickingFile = true },
+            onAttachFile: { owner.pickFiles(w, multiple: true) },
             onRecordAudio: { owner.recordingAudio = true },
             onDraw: { owner.insertBoard() },
             library: w, record: row.id,
@@ -945,11 +968,6 @@ struct WritingView: NSViewRepresentable {
       .onDisappear {
         owner.unregisterSearch()
         owner.remember(w, row)
-      }
-      .fileImporter(isPresented: $owner.pickingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-        if case .success(let urls) = result {
-          for url in urls { owner.attachPickedFile(url, library: w, row: row) }
-        }
       }
       .sheet(isPresented: $owner.recordingAudio) {
         VStack(alignment: .leading, spacing: 12) {
@@ -1009,7 +1027,7 @@ struct WritingView: NSViewRepresentable {
           onTextDidChange: { text, rev in
             owner.findSession.documentDidChange(text: text, revision: rev)
           },
-          onAttachFile: { owner.pickingFile = true },
+          onAttachFile: { owner.pickFiles(w, multiple: false) },
           onRecordAudio: { owner.recordingAudio = true },
           library: w, record: row.id,
           presenter: owner.presenter
@@ -1084,9 +1102,6 @@ struct WritingView: NSViewRepresentable {
             w.focusTitle = nil
           }
           if w.focusBody == row.id { w.focusBody = nil }
-        }
-        .fileImporter(isPresented: $owner.pickingFile, allowedContentTypes: [.item]) { result in
-          if case .success(let url) = result { owner.attachPickedFile(url, library: w, row: row) }
         }
         .sheet(isPresented: $owner.recordingAudio) {
           VStack(alignment: .leading, spacing: 12) {

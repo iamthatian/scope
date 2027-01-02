@@ -49,15 +49,56 @@ import UIKit
   checkEditorV3()
   #if os(macOS)
   checkNativeV3Persistence()
+  checkMoveIdentity()
   #endif
   print("PASS native attachment layout, image reuse and relationship actions")
 }
 
 #if os(macOS)
+@MainActor private func checkMoveIdentity() {
+  for duplicate in [false, true] {
+    let editor = NativeTextSystem.makeEditor()
+    editor.allowsUndo = true
+    editor.isRichText = true
+    let original = duplicate ? "Aaa\nAaa\nAaa" : "Aaa\nBbb\nCcc"
+    let moved = duplicate ? original : "Bbb\nCcc\nAaa"
+    let marks = duplicate ? [] : [RichRun(kind: "bold", start: 0, length: 3, value: "1")]
+    editor.loadRich(original, runs: marks, embeds: [])
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    let storage = editor.textStorage!
+    let ids = editor.projection.publication(in: storage).nativeBlocks.blocks.map(\.id)
+    func check(moving: Bool) {
+      let snapshot = editor.projection.publication(in: storage)
+      let expected = moving ? [ids[1], ids[2], ids[0]] : ids
+      let nodes = try! snapshot.typed!.dictionary()["nodes"] as! [[String: Any]]
+      precondition(snapshot.nativeBlocks.blocks.map(\.id) == expected)
+      precondition(nodes.map { $0["id"] as! String } == expected)
+      precondition(snapshot.body == (moving ? moved : original))
+      precondition(editor.selectedRange() == (moving ? NSRange(location: 8, length: 3) : NSRange(location: 0, length: 0)))
+      if !duplicate {
+        precondition(snapshot.runs == [RichRun(kind: "bold", start: moving ? 8 : 0, length: 3, value: "1")])
+      }
+      var note = Note(title: "Moved paragraphs", body: snapshot.body)
+      note.richBlocks = snapshot.nativeBlocks
+      note.richDocumentV3 = snapshot.typed
+      note.richVersion = .v3
+      let restored = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(note))
+      precondition(restored.richBlocks == snapshot.nativeBlocks && restored.richDocumentV3 == snapshot.typed)
+    }
+    check(moving: false)
+    editor.moveEmbeddedRange(NSRange(location: 0, length: 4), to: 11)
+    check(moving: true)
+    precondition(editor.performSemanticUndo())
+    check(moving: false)
+    precondition(editor.performSemanticRedo())
+    check(moving: true)
+  }
+}
+
 @MainActor private func checkNativeV3Persistence() {
   let root = ProcessInfo.processInfo.environment["HARU_TEST_DIR"] ?? NSTemporaryDirectory()
   let path = URL(fileURLWithPath: root).appendingPathComponent("native-v3-\(UUID().uuidString).sqlite").path
-  let editor = ListTextView(usingTextLayoutManager: true)
+  let editor = NativeTextSystem.makeEditor()
   editor.isRichText = true
   editor.loadRich("", runs: [], embeds: [])
   editor.setSelectedRange(NSRange(location: 0, length: 0))
@@ -66,6 +107,23 @@ import UIKit
   }
   precondition(editor.string == "☐ Native checklist")
   let snapshot = editor.projection.publication(in: editor.textStorage!)
+  if ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-editor-check.") == true {
+    let store = Library<Note>()
+    var previous = Note(title: "Refused local edit", body: "previous")
+    previous.revision = 10
+    store.items = [previous]
+    store.recoveryOnly = true
+    let readOnly = EditorProjection()
+    readOnly.bind(to: store, record: previous.id)
+    precondition(!readOnly.supportsEditing)
+    precondition(!snapshot.save(to: store, record: previous.id))
+    precondition(store.item(previous.id)?.body == "previous")
+    precondition(store.pendingEditorDraft(for: previous.id)?.body == snapshot.body)
+    precondition(store.pendingEditorDraft(for: UUID()) == nil)
+    previous.revision += 1
+    store.items = [previous]
+    precondition(store.pendingEditorDraft(for: previous.id) == nil)
+  }
   var note = Note(title: "Native V3 checklist", body: snapshot.body)
   note.revision = 1
   try! note.setSemanticRuns(snapshot.runs)
@@ -112,6 +170,29 @@ import UIKit
       ]
     ]]]
   ]
+  // Exercise one headless compound command across UniFFI, including a failure
+  // after two valid steps. No mounted table or attachment provider participates.
+  do {
+    let headless = EditorSession(executor: { haruCommand(input: $0) })
+    _ = try! headless.loadFromV2Blocks(v2Blocks)
+    let before = headless.revision
+    let steps: [[String: Any]] = [
+      ["step": "insertNode", "index": 5, "node": ["id": "drawing", "kind": "drawing", "attachment": "asset"]],
+      ["step": "tableEdit", "table_id": "tbl-1", "op": ["op": "setCellText", "row": 1, "col": 0,
+        "start": 0, "removed_len": 9, "text": "Updated cell"] as [String: Any]],
+      ["step": "insertNode", "index": 6, "node": ["id": "entity", "kind": "entityEmbed", "entity_id": "note"]]
+    ]
+    let invalid = Array(steps.prefix(2)) + [["step": "deleteNode", "node_id": "unknown"]]
+    precondition((try? headless.dispatchStructural(steps: invalid)) == nil)
+    precondition(headless.revision == before && (try! headless.search(query: "Updated cell")).isEmpty)
+    let response = try! headless.dispatchStructural(steps: steps)
+    precondition(headless.revision == before + 1 && (try! headless.search(query: "Updated cell")).count == 1)
+    let doc = response["doc"] as! [String: Any]
+    let nodes = doc["nodes"] as! [[String: Any]]
+    precondition(nodes[5]["attachment"] as? String == "asset" && nodes[6]["entity_id"] as? String == "note")
+    let copied = try! headless.callRust(op: "extractSlice", payload: ["doc": doc, "selection": ["kind": "all"]])
+    precondition(copied["status"] as? String == "content")
+  }
   _ = try! session.loadFromV2Blocks(v2Blocks)
   precondition(session.outline.count == 2)
   precondition(session.outline[0].headingID == "h-arch" && session.outline[0].directChildHeadingIDs == ["h-model"])
@@ -467,6 +548,7 @@ import UIKit
   let edit: [String: Any] = ["step": "replaceText", "node_id": "p-body",
     "start": 0, "removed_len": 0, "text": "x"]
   try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
+  precondition(session.lastChangeMap?.map(SemanticTextPoint(nodeID: "p-body", utf16Offset: 5))?.utf16Offset == 6)
   precondition(second.revision == session.revision && second.projectedRevision != session.revision)
   precondition((try? second.dispatchStructural(steps: [edit])) == nil)
   precondition((session.selection?["head"] as? [String: Any])?["offset"] as? Int == 6)
@@ -487,6 +569,7 @@ import UIKit
 @main struct EditorSurfaces {
   @MainActor static func main() async {
     _ = NSApplication.shared
+    checkNativeSelection()
     // A23. A read-only click establishes a cell selection. Exercise the real
     // grid key handler, then enable editing to verify that final Tab still appends.
     do {
@@ -520,7 +603,7 @@ import UIKit
     }
     let window = EditorTestWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
       styleMask: .borderless, backing: .buffered, defer: false)
-    let editor = ListTextView(usingTextLayoutManager: true)
+    let editor = NativeTextSystem.makeEditor()
     editor.frame = CGRect(x: 0, y: 0, width: 500, height: 180)
     editor.isRichText = true
     editor.allowsUndo = true
@@ -578,8 +661,108 @@ import UIKit
     checkBlockModelInvariants(window: window)
   }
 
+  @MainActor private static func checkNativeSelection() {
+    final class EditorTestWindow: NSWindow { override var isKeyWindow: Bool { true } }
+    let window = EditorTestWindow(contentRect: NSRect(x: -3000, y: 0, width: 440, height: 1450),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let editor = NativeTextSystem.makeEditor()
+    editor.frame = window.contentView!.bounds
+    defer { window.makeFirstResponder(nil); editor.removeFromSuperview() }
+    editor.isRichText = true
+    editor.drawsBackground = false
+    editor.baseFont = .systemFont(ofSize: 15)
+    editor.allowsUndo = true
+    window.contentView!.addSubview(editor)
+    precondition(window.makeFirstResponder(editor))
+    precondition(editor.textLayoutManager is HaruTextLayoutManager && editor.textContainer!.widthTracksTextView)
+    // Inspect AppKit's actual composite, including the transparent tail.
+    editor.loadRich("a      b\nShort", runs: [], embeds: [])
+    editor.refreshFormatting()
+    editor.textLayoutManager!.ensureLayout(for: editor.textLayoutManager!.documentRange)
+    editor.layoutSubtreeIfNeeded()
+    editor.setSelectedRange(NSRange(location: 0, length: 12))
+    let sample = editor.geometry.selection(in: editor.bounds)
+    let line = sample.text.first!.rect
+    let region = NSRect(x: 0, y: 0, width: editor.bounds.width, height: ceil(line.maxY + 1))
+    let bitmap = editor.bitmapImageRepForCachingDisplay(in: region)!
+    editor.cacheDisplay(in: region, to: bitmap)
+    func opacity(_ x: CGFloat) -> CGFloat {
+      let px = Int(x * CGFloat(bitmap.pixelsWide) / region.width)
+      let py = Int(line.midY * CGFloat(bitmap.pixelsHigh) / region.height)
+      return bitmap.colorAt(x: px, y: py)!.alphaComponent
+    }
+    precondition(opacity(line.midX) > 0 && opacity(region.midX) == 0,
+      "Expected selection on the selected spaces and a transparent line tail")
+    let body = "Heading\nWrapped " + String(repeating: "한글 日本語 e\u{301} שלום abc ", count: 6)
+      + "\n\n1. Parent\n  • Child\n☐ Open\n☑ Done\n  let 가족 = \"👨‍👩‍👧‍👦\"\nQuote\nCallout\n\u{fffc}\nBetween\n\u{fffc}\n\u{fffc}\n—\nEnd\n"
+    let ns = body as NSString
+    func mark(_ name: String, _ text: String, _ value: String = "1") -> RichRun {
+      let range = ns.range(of: text)
+      return RichRun(kind: name, start: range.location, length: range.length, value: value)
+    }
+    let first = ns.range(of: "\u{fffc}").location
+    let second = NSMaxRange(ns.range(of: "Between")) + 1
+    let code = mark("fence", "  let 가족 = \"👨‍👩‍👧‍👦\"", "swift")
+    let table = HaruTableBlock(alignments: [.left], header: HaruTableRow(strings: ["A"]),
+      rows: [HaruTableRow(strings: ["B"])])
+    let tableJSON = String(decoding: try! JSONEncoder().encode(table), as: UTF8.self)
+    HaruAttachmentViewProvider.register()
+    editor.makeAttachment = { id in HaruEmbedAttachment(embedID: id, title: "photo.png", kindRaw: "image") }
+    editor.loadRich(body, runs: [mark("heading", "Heading"), mark("italic", "Wrapped"),
+      mark("highlight", "日本語", "yellow"), code, mark("quote", "Quote"), mark("callout", "Callout", "NOTE"),
+      RichRun(kind: "tableHeader", start: second + 2, length: 1, value: table.alignmentCode),
+      RichRun(kind: "payload", start: second + 2, length: 1, value: tableJSON), mark("rule", "—")],
+      embeds: [DocumentEmbed(offset: first, id: "same"), DocumentEmbed(offset: second, id: "same")])
+    editor.refreshFormatting()
+    let storage = editor.textStorage!, layout = editor.textLayoutManager!
+    layout.ensureLayout(for: layout.documentRange)
+    editor.layoutSubtreeIfNeeded()
+    let before = editor.documentRevision, size = editor.frame.size
+    let all = NSRange(location: 0, length: ns.length)
+    let caret = editor.caretSelectionRect(for: NSRange(location: 1, length: 0))
+    editor.setSelectedRanges([NSValue(range: all)], affinity: .upstream, stillSelecting: true)
+    precondition(editor.selectionCoordinator.snapshot?.state.tracking == true)
+    precondition(editor.attachmentMembership.contains(first) && editor.attachmentMembership.contains(second))
+    editor.setSelectedRange(all)
+    let generation = editor.selectionCoordinator.generation
+    editor.reconcileSelection()
+    precondition(generation == editor.selectionCoordinator.generation)
+    let shape = editor.geometry.selection(in: editor.bounds)
+    precondition(!shape.text.isEmpty && !shape.breaks.isEmpty)
+    precondition(shape.breaks.allSatisfy { $0.width <= 3.01 }, "\(shape.breaks)")
+    precondition(shape.text.allSatisfy { run in
+      !shape.objects.values.contains { run.rect.intersects($0) } && NSMaxRange(run.range) <= ns.length
+    })
+    precondition(editor.documentRevision == before && editor.frame.size == size && editor.selectedRange() == all)
+    precondition(editor.caretSelectionRect(for: NSRange(location: 1, length: 0)) == caret)
+    let mask = SelectionCapabilities(all, in: storage)
+    for index in [first, second, second + 2, ns.range(of: "☐").location, code.start, ns.range(of: "—").location] {
+      precondition(!mask.eligible.contains { NSLocationInRange(index, $0) })
+    }
+    let history = editor.editorHistory.undoStack.count
+    editor.applyStyle(WritingAction.inline[0])
+    precondition(editor.editorHistory.undoStack.count == history + 1)
+    precondition(storage.attribute(RichRun.key("bold"), at: 0, effectiveRange: nil) != nil)
+    for index in [first, second, code.start, ns.range(of: "☐").location] {
+      precondition(storage.attribute(RichRun.key("bold"), at: index, effectiveRange: nil) == nil)
+    }
+    editor.undo(nil)
+    precondition(storage.attribute(RichRun.key("bold"), at: 0, effectiveRange: nil) == nil)
+    editor.setSelectedRange(NSRange(location: second, length: 1))
+    precondition(!editor.attachmentMembership.contains(first) && editor.attachmentMembership.contains(second))
+    let detached = AttachmentPresentation()
+    let other = NativeTextSystem.makeEditor()
+    let image = HaruEmbedAttachment(embedID: "same", title: "photo.png", kindRaw: "image")
+    detached.bind(to: editor.attachmentMembership, editor: editor, attachment: image, offset: second)
+    precondition(detached.selected)
+    detached.bind(to: other.attachmentMembership, editor: other, attachment: image, offset: second)
+    editor.setSelectedRange(all)
+    precondition(!detached.selected)
+    print("PASS mixed native selection geometry, tracking, occurrence isolation and mark undo")
+  }
+
   @MainActor private static func checkFindTargets() async {
-    let editor = ListTextView(usingTextLayoutManager: true)
+    let editor = NativeTextSystem.makeEditor()
     editor.isEditable = true
     editor.allowsUndo = true
     editor.string = "red blue"
@@ -656,7 +839,7 @@ import UIKit
   }
 
   @MainActor private static func checkBlockModelInvariants(window: NSWindow) {
-    let editor = ListTextView(usingTextLayoutManager: true)
+    let editor = NativeTextSystem.makeEditor()
     editor.frame = CGRect(x: 0, y: 0, width: 520, height: 300)
     editor.isRichText = true
     editor.allowsUndo = true
@@ -1319,11 +1502,15 @@ import UIKit
       editor.loadRich("Before\nAfter", runs: [], embeds: [])
       editor.setSelectedRange(NSRange(location: 7, length: 0))
       editor.insertEmbed(image)
+      let beforeMedia = editor.projection.publication(in: storage).nativeBlocks.blocks
       let top = editor.convert(NSPoint(x: 75, y: 1), to: nil)
       image.onMove!(nil, top, false)
       NSApp.sendEvent(mouse(.leftMouseUp, NSPoint(x: 75, y: 1)))
       precondition(storage.attribute(.attachment, at: 0, effectiveRange: nil) as? HaruEmbedAttachment === image,
         "Media must move on release with its identity intact")
+      let afterMedia = editor.projection.publication(in: storage).nativeBlocks.blocks
+      precondition(!beforeMedia[1].objects.isEmpty && afterMedia[0].objects == beforeMedia[1].objects)
+      precondition(afterMedia[0].id == beforeMedia[1].id && afterMedia[1].id == beforeMedia[0].id)
 
       // Wrapped paragraph: one handle aligned to the first visual line.
       editor.loadRich(wrapped, runs: [], embeds: [])
@@ -1384,19 +1571,27 @@ import UIKit
 
       let codeRange = BlockDropResolver.structuralBlock(at: 0, in: editor.textStorage!,
         logicalLength: editor.string.utf16.count, isEditable: true)!.moveRange
+      let codeIDs = editor.projection.publication(in: storage).nativeBlocks.blocks.map(\.id)
       editor.moveEmbeddedRange(codeRange, to: editor.string.utf16.count)
       precondition(editor.string == "After\n" + codeText)
+      precondition(editor.projection.publication(in: storage).nativeBlocks.blocks.map(\.id)
+        == [codeIDs[3], codeIDs[0], codeIDs[1], codeIDs[2]])
 
       // Structural range move (list subtree) is one atomic isolated transaction.
       editor.loadRich("One\n• Parent\n  • Child\nTwo", runs: [], embeds: [])
       editor.refreshFormatting()
       let depthBefore = editor.editorHistory.undoDepth
+      let subtreeIDs = editor.projection.publication(in: editor.textStorage!).nativeBlocks.blocks.map(\.id)
       editor.moveEmbeddedRange(NSRange(location: 4, length: 19), to: 26)
+      let movedIDs = editor.projection.publication(in: editor.textStorage!).nativeBlocks.blocks.map(\.id)
+      precondition(movedIDs == [subtreeIDs[0], subtreeIDs[3], subtreeIDs[1], subtreeIDs[2]])
       let logical = HaruBlockSentinel.logicalString(of: editor.textStorage!)
       precondition(logical == "One\nTwo\n• Parent\n  • Child", "Unexpected subtree move: \(logical.debugDescription)")
       precondition(editor.editorHistory.undoDepth == depthBefore + 1)
       editor.undoManager?.undo()
       precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "One\n• Parent\n  • Child\nTwo")
+
+      precondition(editor.projection.publication(in: editor.textStorage!).nativeBlocks.blocks.map(\.id) == subtreeIDs)
 
       // planMoveBlock block semantics across up/down, EOF, and nested subtrees:
       // moving down preserves the document's trailing-newline convention.
@@ -1419,6 +1614,8 @@ import UIKit
       precondition(
         plannedMove("First\nSecond\n", source: NSRange(location: 6, length: 7), to: 0) == "Second\nFirst\n",
         "Moving up must preserve the trailing newline")
+      precondition(plannedMove("X\n\nZ", source: NSRange(location: 3, length: 1), to: 2) == "X\nZ\n",
+        "Moving above a blank paragraph must retain that paragraph")
       precondition(
         plannedMove("Alpha\nBeta", source: NSRange(location: 6, length: 4), to: 0) == "Beta\nAlpha",
         "Moving the unterminated last block up must not introduce a trailing newline")

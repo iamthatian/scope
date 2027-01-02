@@ -121,6 +121,75 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     runs = byKind.keys.sorted().flatMap { byKind[$0]! }
   }
 
+  /// Moving a contiguous range across a gap swaps two adjacent groups of
+  /// native paragraphs. Counts survive changes in separator placement at EOF.
+  enum IdentityChange {
+    case move(left: Int, right: Int)
+    case split(original: String, inserted: String)
+    case join(original: String, removed: String)
+
+    var inverse: Self {
+      switch self {
+      case .move(let left, let right): return .move(left: right, right: left)
+      case .split(let original, let inserted): return .join(original: original, removed: inserted)
+      case .join(let original, let removed): return .split(original: original, inserted: removed)
+      }
+    }
+  }
+
+  mutating func applyIdentity(_ change: IdentityChange, at offset: Int, from previous: Self) {
+    let first = Self.index(at: offset, in: previous.starts)
+    switch change {
+    case .split(let original, let inserted):
+      guard previous.blocks[first].id == original, blocks.count == previous.blocks.count + 1,
+        !previous.blocks.contains(where: { $0.id == inserted }) else { return }
+      blocks[first].id = original
+      blocks[first + 1].id = inserted
+      for i in (first + 2)..<blocks.count { blocks[i].id = previous.blocks[i - 1].id }
+      return
+    case .join(let original, let removed):
+      guard blocks.count + 1 == previous.blocks.count, first < blocks.count,
+        previous.blocks[first].id == original, previous.blocks[first + 1].id == removed else { return }
+      blocks[first].id = original
+      for i in (first + 1)..<blocks.count { blocks[i].id = previous.blocks[i + 1].id }
+      return
+    case .move(let left, let right):
+      applyMove(left: left, right: right, first: first, at: offset, from: previous)
+    }
+  }
+
+  private mutating func applyMove(left: Int, right: Int, first: Int, at offset: Int, from previous: Self) {
+    let split = first + left
+    let end = split + right
+    guard previous.starts[first] == offset, end <= previous.blocks.count, end <= blocks.count,
+      starts[first] == offset else { return }
+    // The final paragraph may gain or lose a separator. Never transfer IDs
+    // across a different edit if the host deferred publication.
+    func content(_ text: String) -> Substring.UTF8View {
+      (text.utf8.last == 10 ? text.utf8.dropLast() : text.utf8[...])
+    }
+    func sourceIndex(_ target: Int) -> Int {
+      target < first + right ? target + left : target - right
+    }
+    for target in first..<end {
+      let source = previous.blocks[sourceIndex(target)]
+      guard content(source.text).elementsEqual(content(blocks[target].text)) else { return }
+    }
+    for target in first..<end {
+      let source = sourceIndex(target)
+      let old = previous.blocks[source]
+      blocks[target].id = old.id
+      // Equal payloads may occur more than once. Match within the moved
+      // paragraph so each occurrence keeps its own object identity.
+      for i in blocks[target].objects.indices where old.objects.indices.contains(i) {
+        let object = old.objects[i]
+        if object.offset == blocks[target].objects[i].offset && object.kind == blocks[target].objects[i].kind {
+          blocks[target].objects[i].id = object.id
+        }
+      }
+    }
+  }
+
   private static func index(at offset: Int, in starts: [Int]) -> Int {
     var lo = 0, hi = starts.count
     while lo + 1 < hi {

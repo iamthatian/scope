@@ -94,23 +94,61 @@ extension Writing {
     return (NSRange(a.startIndex..<a.endIndex, in: old), String(b))
   }
 
+  /// Ordered replacements, each in the coordinates left by the previous one.
+  /// Compare exact graphemes so neither end can split a combining sequence.
+  static func positionMaps(from old: String, to new: String) -> [EditorPositionMap] {
+    guard !sameText(old, new) else { return [] }
+    var a = old[...], b = new[...]
+    var maps: [EditorPositionMap] = []
+    func equal(_ x: Character, _ y: Character) -> Bool { x.utf8.elementsEqual(y.utf8) }
+    while true {
+      while let x = a.first, let y = b.first, equal(x, y) {
+        a.removeFirst()
+        b.removeFirst()
+      }
+      while let x = a.last, let y = b.last, equal(x, y) {
+        a.removeLast()
+        b.removeLast()
+      }
+      guard !a.isEmpty || !b.isEmpty else { return maps }
+      let offset = b.startIndex.utf16Offset(in: new)
+      // Bound diff work even when opening an unrelated document. Look ahead
+      // for the next unchanged island and consume only the leading change.
+      let window = 128
+      if !a.isEmpty, !b.isEmpty, maps.count < 64 {
+        let left = Array(a.prefix(window)), right = Array(b.prefix(window))
+        let diff = right.difference(from: left, by: equal)
+        var removed = 0, inserted = 0
+        for case let .remove(index, _, _) in diff.removals.reversed() where index == removed {
+          removed += 1
+        }
+        for case let .insert(index, _, _) in diff.insertions where index == inserted {
+          inserted += 1
+        }
+        if removed < left.count, inserted < right.count, removed + inserted > 0,
+          equal(left[removed], right[inserted]) {
+          maps.append(EditorPositionMap(
+            removed: NSRange(location: offset, length: a.prefix(removed).utf16.count),
+            insertedLength: b.prefix(inserted).utf16.count))
+          a.removeFirst(removed)
+          b.removeFirst(inserted)
+          continue
+        }
+      }
+      maps.append(EditorPositionMap(removed: NSRange(location: offset, length: a.utf16.count),
+        insertedLength: b.utf16.count))
+      return maps
+    }
+  }
+
   // UIKit and AppKit both use UTF-16 offsets. Keep a selection on grapheme
   // boundaries when a remote edit replaces a span underneath it.
   static func project(_ selection: NSRange, from string: String, to body: String) -> NSRange {
     guard selection.location != NSNotFound else { return NSRange(location: 0, length: 0) }
-    let old = string as NSString
     let new = body as NSString
-    var prefix = 0
-    var suffix = 0
-    let limit = min(old.length, new.length)
-    while prefix < limit, old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
-    while suffix < limit - prefix,
-      old.character(at: old.length - 1 - suffix) == new.character(at: new.length - 1 - suffix)
-    { suffix += 1 }
-    let map = EditorPositionMap(
-      removed: NSRange(location: prefix, length: old.length - prefix - suffix),
-      insertedLength: new.length - prefix - suffix)
-    let projected = map.map(selection, followInsertion: false)
+    let projected = positionMaps(from: string, to: body).reduce(selection) {
+      $1.map($0, followInsertion: false)
+    }
     func boundary(_ offset: Int) -> Int {
       if offset >= new.length { return new.length }
       return new.rangeOfComposedCharacterSequence(at: offset).location

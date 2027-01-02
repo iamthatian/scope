@@ -258,17 +258,24 @@ struct ProjectionIndex: Equatable, Sendable {
 
     /// Returns all visible projected nodes intersecting `nativeRange`.
     func nodesIntersecting(_ nativeRange: NSRange) -> [ProjectedNode] {
-        guard !nodes.isEmpty else { return [] }
-        let start = nativeRange.location
-        let end = NSMaxRange(nativeRange)
-        return nodes.filter { node in
-            guard node.isVisible else { return false }
-            let nStart = node.location
-            let nEnd = nStart + node.totalLength
-            if nativeRange.length == 0 {
-                return start >= nStart && start <= nEnd
-            }
-            return nEnd > start && nStart < end
+        guard nativeRange.location >= 0, nativeRange.length >= 0,
+              nativeRange.location <= Int.max - nativeRange.length else { return [] }
+        let start = nativeRange.location, end = NSMaxRange(nativeRange)
+        let caret = nativeRange.length == 0
+        // Projection spans are laid out in preorder. Containers with no own
+        // text share an edge, so include every equal endpoint for a caret.
+        var lo = 0, hi = nodes.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let edge = nodes[mid].location + nodes[mid].totalLength
+            if edge < start || (!caret && edge == start) { lo = mid + 1 }
+            else { hi = mid }
         }
+        var result: [ProjectedNode] = []
+        for node in nodes[lo...] {
+            if node.location > end || (!caret && node.location == end) { break }
+            if node.isVisible { result.append(node) }
+        }
+        return result
     }
 }

@@ -7,13 +7,6 @@
 
   private final class PhotoChoice: ObservableObject { @Published var photo: PhotosPickerItem? }
 
-  private struct DroppedImage: Transferable {
-    let data: Data
-    static var transferRepresentation: some TransferRepresentation {
-      DataRepresentation(importedContentType: .image) { DroppedImage(data: $0) }
-    }
-  }
-
   private final class BodyTextView: UITextView {
     /// Routes system undo/redo (keyboard, shake to undo, edit menu) into the
     /// single authoritative `EditorHistory` owned by the session.
@@ -218,7 +211,7 @@
       updateGutter()
       (delegate as? WritingSession)?.suggestions.present(self)
     }
-    var attachImage: ((Data) -> Void)?
+    var attachImages: (([Data]) -> Void)?
     var inlineFile: ((String) -> Data?)?
     var makeAttachment: ((String) -> HaruEmbedAttachment?)?
     var importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
@@ -560,6 +553,9 @@
         UTType.html.identifier: Data(transfer.html.utf8),
       ]
       item[HaruClipboardTypes.nativeFragmentID] = transfer.native
+      if (delegate as? WritingSession)?.source == false {
+        item[HaruClipboardTypes.sliceID] = projection.copySlice(in: textStorage, range: selectedRange)
+      }
       if let tsv = transfer.tsv { item[HaruClipboardTypes.tsvID] = Data(tsv.utf8) }
       item[UTType.rtf.identifier] = try? rich.data(
         from: NSRange(location: 0, length: rich.length),
@@ -595,19 +591,32 @@
       func markdown() -> String? {
         string(HaruClipboardTypes.markdownID) ?? string(HaruClipboardTypes.standardMarkdownID)
       }
+      if let session, !session.source, !session.applying, session.view === self,
+        let data = board.data(forPasteboardType: HaruClipboardTypes.sliceID),
+        range.length == 0 || HaruClipboardPlanner.safePasteURL(uri ?? plain ?? "") == nil,
+        let patch = projection.pasteSlice(data, in: textStorage, range: range) {
+        session.applyReplacement(self, patch, origin: .paste, intent: .paste)
+        return
+      }
       let result = EditorPaste.route(
         storage: textStorage, selection: range, rich: session?.source == false,
         plain: plain, uri: uri, markdown: markdown(),
         native: board.data(forPasteboardType: HaruClipboardTypes.nativeFragmentID),
         resolve: { EditorPaste.resolve($0, local: makeAttachment, importEmbed: importEmbed) },
         attachments: {
-          guard attachImage != nil else { return [] }
-          let types = board.types
-          let preferred = types.contains(UTType.svg.identifier) ? UTType.svg.identifier
-            : types.first { UTType($0)?.conforms(to: .image) == true }
-          guard let type = preferred, let data = board.data(forPasteboardType: type),
-            data.count <= HaruClipboardTypes.maxAttachmentBytes else { return [] }
-          return [(data, "Image")]
+          guard attachImages != nil, let items = board.types(forItemSet: nil) else { return [] }
+          var files: [(Data, String)] = []
+          var remaining = HaruClipboardTypes.maxBatchAttachmentBytes
+          for (index, types) in items.enumerated() {
+            let preferred = types.contains(UTType.svg.identifier) ? UTType.svg.identifier
+              : types.first { UTType($0)?.conforms(to: .image) == true }
+            guard let type = preferred,
+              let data = board.data(forPasteboardType: type, inItemSet: IndexSet(integer: index))?.first,
+              data.count <= min(remaining, HaruClipboardTypes.maxAttachmentBytes) else { return [] }
+            remaining -= data.count
+            files.append((data, "Image"))
+          }
+          return files
         },
         readText: { selected in
           EditorTransfer.read(plain: plain, uri: uri, selected: selected,
@@ -627,7 +636,7 @@
         insertText(value)
         session?.activePasteIntent = false
       case .attachments(let files):
-        for (bytes, _) in files { attachImage?(bytes) }
+        attachImages?(files.map { $0.0 })
       case .handled: break
       case .fallback:
         session?.activePasteIntent = true
@@ -889,6 +898,76 @@
     }()
 
     private var transactions = EditorTransactions()
+
+    private var pendingImage: HaruPasteContext?
+    private var loadingImage: Progress?
+    private var loadedImages: [Data] = []
+    private var imageProviders: [NSItemProvider] = []
+
+    func cancelImages() {
+      pendingImage = nil
+      loadingImage?.cancel()
+      loadingImage = nil
+      imageProviders.removeAll()
+      loadedImages.removeAll()
+    }
+
+    func beginImage(for record: UUID) -> HaruPasteContext? {
+      cancelImages()
+      guard let view = view as? BodyTextView, view.projection.recordID == record,
+        view.isEditable, view.markedTextRange == nil, !source, !applying else { return nil }
+      pendingImage = HaruPasteContext(projection: view.projection, generation: transactions.generation,
+        selection: view.selectedRange)
+      return pendingImage
+    }
+
+    func finishImage(_ target: HaruPasteContext) -> Bool {
+      guard let view = view as? BodyTextView else { return false }
+      return target.consume(&pendingImage, projection: view.projection, generation: transactions.generation,
+        selection: view.selectedRange, editable: view.isEditable && view.markedTextRange == nil && !source && !applying)
+    }
+
+    // Load one representation at a time to bound memory and retain source order.
+    func loadImages(_ providers: [NSItemProvider], target: HaruPasteContext,
+      complete: @MainActor @Sendable @escaping ([Data]) -> Void) {
+      guard !providers.isEmpty, pendingImage == target else { return }
+      imageProviders = providers
+      loadNextImage(target: target, complete: complete)
+    }
+
+    private func loadNextImage(target: HaruPasteContext,
+      complete: @MainActor @Sendable @escaping ([Data]) -> Void) {
+      let index = loadedImages.count
+      loadingImage = imageProviders[index].loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) {
+        [weak self] bytes, _ in
+        Task { @MainActor in
+          guard let self, self.pendingImage == target, self.loadedImages.count == index else { return }
+          guard let bytes, !bytes.isEmpty, bytes.count <= HaruClipboardTypes.maxAttachmentBytes,
+            self.loadedImages.reduce(bytes.count, { $0 + $1.count }) <= HaruClipboardTypes.maxBatchAttachmentBytes
+          else { self.cancelImages(); return }
+          self.loadedImages.append(bytes)
+          if self.loadedImages.count < self.imageProviders.count {
+            self.loadNextImage(target: target, complete: complete)
+          } else {
+            let images = self.loadedImages
+            self.loadedImages.removeAll()
+            self.imageProviders.removeAll()
+            self.loadingImage = nil
+            if self.finishImage(target) { complete(images) }
+          }
+        }
+      }
+    }
+
+    func insertImages(_ attachments: [HaruEmbedAttachment], into view: BodyTextView) -> Bool {
+      guard let patch = EditorReplacement.embeds(attachments, in: view.textStorage, selection: view.selectedRange,
+        attributes: [.font: view.font ?? .preferredFont(forTextStyle: .body), .foregroundColor: UIColor.label])
+      else { return false }
+      let generation = transactions.generation
+      applyReplacement(view, patch, origin: .paste, intent: .paste)
+      return generation != transactions.generation
+    }
+
     private var replay: EditorTransactions.Replay? { transactions.replay }
 
     struct PendingNativeEdit {
@@ -912,6 +991,7 @@
     fileprivate func replayChanged() { transactions.replayChanged() }
 
     fileprivate func resetHistory(_ view: UITextView) {
+      cancelImages()
       editorHistory.reset()
       transactions.reset()
       pendingNativeEdit = nil
@@ -1065,6 +1145,7 @@
           view.selectedRange, owner: .command, origin: origin, intent: intent, policy: policy)
       }
       applying = true
+      (view as? BodyTextView)?.projection.stageIdentity(patch.identityChange, at: patch.range.location, in: view.textStorage)
       view.textStorage.replaceCharacters(in: patch.range, with: patch.content)
       view.selectedRange = patch.selection
       changed = patch.inserted
@@ -1077,7 +1158,7 @@
           intent: intent,
           policy: policy,
           operation: .replaceText(TextReplacementOp(
-            range: patch.range, removed: removed, inserted: patch.content)),
+            range: patch.range, removed: removed, inserted: patch.content, identityChange: patch.identityChange)),
           selectionBefore: selectionBefore,
           selectionAfter: after
         )
@@ -1229,7 +1310,7 @@
 
     private func replayHistoryEvent(_ event: HistoryEvent, isUndo: Bool, in view: UITextView) -> Bool {
       guard let body = view as? BodyTextView else { return false }
-      guard let steps = ReplayStep.prepare(event, undo: isUndo, in: view.textStorage) else { return false }
+      guard let steps = ReplayStep.prepare(event, undo: isUndo, in: view.textStorage, projection: body.projection) else { return false }
       replaySpan = nil
       transactions.startSemanticReplay(
         owner: isUndo ? .undo : .redo, selection: view.selectedRange)
@@ -1242,9 +1323,7 @@
       }
       changed = replaySpan
       replaySpan = nil
-      let target = editorHistory.originatedHere(event)
-        ? (isUndo ? event.selectionBefore : event.selectionAfter)
-        : SelectionBookmark(range: view.selectedRange)
+      let target = isUndo ? event.selectionBefore : event.selectionAfter
       let clamped = target.clamped(to: HaruBlockSentinel.logicalLength(of: view.textStorage))
       let restored = clamped.nsRange.flatMap { range in
         NSMaxRange(range) <= view.textStorage.length ? range : nil
@@ -1270,7 +1349,8 @@
     private func applyHistoryOperation(_ step: ReplayStep, in view: BodyTextView) {
       let storage = view.textStorage
       switch step {
-      case .replaceText(let targetRange, let replacement):
+      case .replaceText(let targetRange, let replacement, let move):
+        view.projection.stageIdentity(move, at: targetRange.location, in: storage)
         view.removeTrailingSentinelIfTouchingEOF(targetRange)
         storage.replaceCharacters(in: targetRange, with: replacement)
         replaySpan = NSRange(location: targetRange.location, length: replacement.length)
@@ -1335,6 +1415,15 @@
       )
       transactions.begin(
         range, owner: .native, origin: .userKeyboard, intent: .composition, policy: .coalesce)
+    }
+
+    fileprivate func finishCompositionForHandoff(in view: UITextView) {
+      guard self.view === view, view.markedTextRange != nil else { return }
+      let generation = transactions.generation
+      view.unmarkText()
+      if view.markedTextRange == nil, transactions.generation == generation {
+        textViewDidChange(view)
+      }
     }
 
     fileprivate func endComposition(in view: UITextView) {
@@ -1495,6 +1584,7 @@
         textView.selectedRange = clamped
       }
       let selection = textView.selectedRange
+      transactions.selectionChanged(to: selection)
       let moved = lastKnownSelection != selection
       lastKnownSelection = selection
       if !applying && allowsHistoryRecording, moved, textView.markedTextRange == nil,
@@ -1528,6 +1618,21 @@
       _ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
     ) -> Bool {
       guard !applying, replay == nil else { return true }
+      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+        text.isEmpty, range.length > 0, NSMaxRange(range) == view.selectedRange.location,
+        let patch = transactions.takeInlineReversal(at: view.selectedRange),
+        range == view.textStorage.mutableString.rangeOfComposedCharacterSequence(at: range.location) {
+        applyReplacement(view, patch, origin: .inputRule, intent: .inputRule)
+        return false
+      }
+      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+        text.isEmpty, range.length == 1, range.location == view.selectedRange.location,
+        let body = view as? BodyTextView,
+        let patch = ListProjection.joinForward(in: view.textStorage, selection: view.selectedRange, projection: body.projection) {
+        applyReplacement(view, patch)
+        sanitizeTypingAttributes(in: view)
+        return false
+      }
       if !source, view.markedTextRange == nil, compositionOrigin == nil,
         !ListProjection.permitsNativeEdit(range, in: view.textStorage) {
         if text.isEmpty, range.length == 1, NSMaxRange(range) == view.selectedRange.location,
@@ -1618,7 +1723,16 @@
         }
       }
       let multiCharacter = text.utf16.count > 1
+      if text == "\n", view.isEditable, let body = view as? BodyTextView,
+        let patch = ListProjection.returnKey(in: view.textStorage, selection: range, projection: body.projection) {
+        applyReplacement(view, patch)
+        sanitizeTypingAttributes(in: view)
+        return false
+      }
+      let previous = transactions.generation
       if Formatting.input(text, in: view.textStorage, target: range, projection: (view as? BodyTextView)?.projection,
+        typingAttributes: view.typingAttributes,
+        rememberInlineRule: { self.transactions.rememberInlineRule($0, after: previous) },
         replaceRich: { range, replacement in
           if multiCharacter {
             self.replaceRich(view, range, replacement, origin: .paste, intent: .paste, policy: .isolate)
@@ -1734,7 +1848,7 @@
     @Binding var text: String
     let embeds: [DocumentEmbed]
     let presenter: AttachmentPresenter<Record>
-    let attachImage: (Data) -> Void
+    let attachImages: ([Data]) -> Void
     let restore: (UITextView) -> Void
     func makeUIView(context: Context) -> UITextView {
       HaruAttachmentViewProvider.register()
@@ -1747,7 +1861,7 @@
       view.installBlockDragging(session)
       view.caretMarkers = nil
       view.backgroundColor = .clear
-      view.attachImage = attachImage
+      view.attachImages = attachImages
       view.describeAttachment = { [weak library, record] id in
         guard let library else { return nil }
         return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
@@ -1773,7 +1887,9 @@
       view.font = .preferredFont(forTextStyle: .body)
       view.adjustsFontForContentSizeCategory = true
       view.accessibilityLabel = "Body"
-      let doc = session.document(text, runs: library.item(record)?.richRuns, embeds: embeds)
+      let draft = library.pendingEditorDraft(for: record)
+      let doc = session.document(draft?.body ?? text, runs: draft?.runs ?? library.item(record)?.richRuns,
+        embeds: draft?.embeds ?? embeds)
       view.attributedText = doc.attributed()
       view.projection.onCharacters = { [weak session] _, _ in session?.replayChanged() }
       view.projection.observe(view.textStorage)
@@ -1877,11 +1993,19 @@
       return view
     }
     static func dismantleUIView(_ view: UITextView, coordinator: ()) {
+      (view.delegate as? WritingSession)?.finishCompositionForHandoff(in: view)
       (view.delegate as? WritingSession)?.suggestions.dismiss()
+      (view.delegate as? WritingSession)?.editorHistory.detachResponder()
       (view.delegate as? WritingSession)?.resetHistory(view)
-      (view as? BodyTextView)?.attachImage = nil
+      (view as? BodyTextView)?.attachImages = nil
     }
     func updateUIView(_ view: UITextView, context: Context) {
+      guard !session.applying else { return }
+      if view.markedTextRange != nil {
+        guard let body = view as? BodyTextView, body.projection.recordID != record else { return }
+        (view.delegate as? WritingSession)?.finishCompositionForHandoff(in: view)
+        guard view.markedTextRange == nil else { return }
+      }
       let direction: UISemanticContentAttribute = context.environment.layoutDirection == .rightToLeft
         ? .forceRightToLeft : .forceLeftToRight
       if view.semanticContentAttribute != direction { view.semanticContentAttribute = direction }
@@ -1902,21 +2026,22 @@
           id: id, library: library, rowID: record, presenter: presenter)
       }
       guard !session.applying, view.markedTextRange == nil else { return }
-      let doc = session.document(text, runs: library.item(record)?.richRuns, embeds: embeds)
+      let draft = library.pendingEditorDraft(for: record)
+      let doc = session.document(draft?.body ?? text, runs: draft?.runs ?? library.item(record)?.richRuns,
+        embeds: draft?.embeds ?? embeds)
       let embeds = doc.embeds
       guard let bodyView = view as? BodyTextView else { return }
+      if bodyView.projection.recordID != record { session.cancelImages() }
+      bodyView.attachImages = attachImages
       bodyView.projection.bind(to: library, record: record)
       bodyView.isEditable = context.environment.isEnabled && bodyView.projection.supportsEditing
+      defer { if !embeds.isEmpty { bodyView.projection.bindOccurrences(in: view.textStorage) } }
       let offset = view.contentOffset
       let installed = bodyView.projection.install(doc, in: view.textStorage, selection: view.selectedRange, prepare: {
         session.suggestions.dismiss()
         session.applying = true
-        if let ledger = bodyView.projection.sharedLedger {
-          if let before = ledger.projectedBody, before != doc.body {
-            session.editorHistory.mapThroughExternalEdit(EditorHistory.positionMap(from: before, to: doc.body))
-          }
-          ledger.projectedBody = doc.body
-        }
+        session.editorHistory.projectHistory(
+          from: HaruBlockSentinel.logicalString(of: view.textStorage), to: doc.body)
         session.resetHistory(view)
       }, restore: { range in
         bodyView.syncEmbeds(embeds)
@@ -1955,19 +2080,34 @@
     @StateObject private var session = WritingSession()
     @StateObject private var picker = PhotoChoice()
     @StateObject private var presenter = AttachmentPresenter<Record>()
-    private func attachImage(_ data: Data) {
-      if ImageTransform.isSVG(data), ImageTransform.svgSize(data) != nil {
-        attach(data, "Image.svg")
-        return
-      }
-      guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-        let type = CGImageSourceGetType(source),
-        let ext = UTType(type as String)?.preferredFilenameExtension
-      else {
-        library.error = "This image could not be read."
-        return
-      }
-      attach(data, "Photo." + ext)
+    private func attachImages(_ images: [Data]) {
+      guard let view = session.view as? BodyTextView, view.projection.recordID == row.id,
+        view.isEditable, view.markedTextRange == nil, view.projection.supportsEditing,
+        library.item(row.id)?.trashed == false else { return }
+      do {
+        let files = try images.map { data -> (Data, String) in
+          guard data.count <= HaruClipboardTypes.maxAttachmentBytes else { throw CocoaError(.fileReadTooLarge) }
+          if ImageTransform.isSVG(data), let size = ImageTransform.svgSize(data),
+            size.width * size.height <= CGFloat(HaruClipboardTypes.maxImagePixels) {
+            return (data, "Image.svg")
+          }
+          guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let type = CGImageSourceGetType(source), let uti = UTType(type as String), uti.conforms(to: .image),
+            let ext = uti.preferredFilenameExtension,
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let width = props[kCGImagePropertyPixelWidth] as? Int, width > 0,
+            let height = props[kCGImagePropertyPixelHeight] as? Int, height > 0,
+            width <= HaruClipboardTypes.maxImagePixels / height
+          else { throw CocoaError(.fileReadCorruptFile) }
+          return (data, "Photo." + ext)
+        }
+        _ = try library.withPendingAttachments(files, for: row.id) { records in
+          session.insertImages(records.map { record in
+            AttachmentFactory.makeEmbed(id: record.id, library: library, rowID: row.id,
+              presenter: presenter, supplied: record)
+          }, into: view)
+        }
+      } catch { library.error = error.localizedDescription }
     }
     private func attach(_ bytes: Data, _ name: String) {
       do {
@@ -2049,12 +2189,15 @@
             .haruTooltip(String(localized: "Attach photo"))
             .task(id: picker.photo) {
               guard let photo = picker.photo else { return }
+              defer { if picker.photo == photo { picker.photo = nil } }
+              guard let target = session.beginImage(for: row.id) else { return }
               do {
                 let data = try await photo.loadTransferable(type: Data.self)
-                guard !Task.isCancelled else { return }
-                if let data { attachImage(data) } else { library.error = "Photo unavailable." }
-              } catch { if !Task.isCancelled { library.error = error.localizedDescription } }
-              if !Task.isCancelled { picker.photo = nil }
+                guard !Task.isCancelled, session.finishImage(target) else { return }
+                if let data { attachImages([data]) } else { library.error = "Photo unavailable." }
+              } catch {
+                if !Task.isCancelled, session.finishImage(target) { library.error = error.localizedDescription }
+              }
             }
             MobileCapture(insert: attach, failed: { library.error = $0 })
             Divider()
@@ -2077,7 +2220,7 @@
       }
       PhoneText(
         library: library, record: row.id, session: session, text: library.binding(row, \.body),
-        embeds: row.embeds ?? [], presenter: presenter, attachImage: attachImage
+        embeds: row.embeds ?? [], presenter: presenter, attachImages: attachImages
       ) {
         view in
         guard view.window != nil, view.markedTextRange == nil else { return }
@@ -2112,6 +2255,7 @@
         }
       }
       .onDisappear {
+        session.cancelImages()
         guard let view = session.view, view.markedTextRange == nil else { return }
         library.readingPositions[row.id] = (
           view.text.hashValue, view.selectedRange, view.contentOffset
@@ -2140,9 +2284,9 @@
       .onChange(of: library.query) {
         if !library.restoredSearch && !library.filter.titleOnly { session.find(library.query, first: true) }
       }
-      .dropDestination(for: DroppedImage.self) { payloads, _ in
-        guard !payloads.isEmpty else { return false }
-        for image in payloads { attachImage(image.data) }
+      .onDrop(of: [.image], isTargeted: nil) { providers in
+        guard !providers.isEmpty, let target = session.beginImage(for: row.id) else { return false }
+        session.loadImages(providers, target: target) { attachImages($0) }
         return true
       }
       HStack(spacing: 20) {
@@ -2278,6 +2422,36 @@
       HaruBlockSentinel.logicalString(of: view.textStorage)
     }
 
+    do {
+      let (view, session) = make("abc", runs: [])
+      let record = UUID()
+      view.projection.bind(to: EditorSession.DocumentState(), record: record)
+      let cancelled = session.beginImage(for: record)!
+      session.cancelImages()
+      precondition(!session.finishImage(cancelled))
+      let moved = session.beginImage(for: record)!
+      view.selectedRange = NSRange(location: 1, length: 1)
+      precondition(!session.finishImage(moved))
+      let valid = session.beginImage(for: record)!
+      precondition(session.finishImage(valid) && !session.finishImage(valid))
+      let files = ["file1", "file2"].map { HaruEmbedAttachment(embedID: $0, kindRaw: "file") }
+      precondition(session.insertImages(files, into: view))
+      precondition(logical(view) == "a\n\u{fffc}\n\u{fffc}\nc")
+      view.undoManager?.undo()
+      precondition(logical(view) == "abc")
+    }
+
+    // Programmatic insertText bypasses shouldChangeTextIn. Deliver the keyboard
+    // delegate callbacks, applying the native edit only when the session permits it.
+    func send(_ text: String, to view: BodyTextView, session: WritingSession) {
+      let target = view.selectedRange
+      guard session.textView(view, shouldChangeTextIn: target, replacementText: text) else { return }
+      let part = NSAttributedString(string: text, attributes: view.typingAttributes)
+      view.textStorage.replaceCharacters(in: target, with: part)
+      view.selectedRange = NSRange(location: target.location + text.utf16.count, length: 0)
+      session.textViewDidChange(view)
+    }
+
     // 1. Code double-Return escape, typing, and semantic undo/redo via UIKit undoManager.
     do {
       let (view, session) = make("let a = 1", runs: [
@@ -2285,23 +2459,15 @@
       ])
       view.selectedRange = NSRange(location: 9, length: 0)
       session.sanitizeTypingAttributes(in: view)
-      func send(_ text: String) {
-        let target = view.selectedRange
-        guard session.textView(view, shouldChangeTextIn: target, replacementText: text) else { return }
-        let part = NSAttributedString(string: text, attributes: view.typingAttributes)
-        view.textStorage.replaceCharacters(in: target, with: part)
-        view.selectedRange = NSRange(location: target.location + text.utf16.count, length: 0)
-        session.textViewDidChange(view)
-      }
-      send("\n")
+      send("\n", to: view, session: session)
       precondition(logical(view) == "let a = 1\n")
       precondition(view.typingAttributes[RichRun.key("fence")] as? String == "swift",
         "UIKit first Return lost code typing context")
-      send("\n")
+      send("\n", to: view, session: session)
       precondition(logical(view) == "let a = 1\n")
       precondition(view.typingAttributes[RichRun.key("fence")] == nil,
         "UIKit double-Return exit leaked fence into typing attributes")
-      send("Prose")
+      send("Prose", to: view, session: session)
       precondition(logical(view) == "let a = 1\nProse", "got \(logical(view).debugDescription)")
       precondition(session.editorHistory.undoDepth == 3,
         "Expected 3 isolated UIKit events, got \(session.editorHistory.undoDepth)")
@@ -2354,15 +2520,7 @@
       session.sanitizeTypingAttributes(in: view)
       precondition(view.typingAttributes[RichRun.key("quote")] as? String == "NOTE")
       precondition(view.typingAttributes[RichRun.key("blockId")] as? String == "callout-a")
-      func send(_ text: String) {
-        let target = view.selectedRange
-        guard session.textView(view, shouldChangeTextIn: target, replacementText: text) else { return }
-        let part = NSAttributedString(string: text, attributes: view.typingAttributes)
-        view.textStorage.replaceCharacters(in: target, with: part)
-        view.selectedRange = NSRange(location: target.location + text.utf16.count, length: 0)
-        session.textViewDidChange(view)
-      }
-      send("\n")
+      send("\n", to: view, session: session)
       precondition(logical(view) == body + "\n")
       precondition(view.textStorage.attribute(RichRun.key("quote"), at: body.utf16.count, effectiveRange: nil) as? String == "NOTE",
         "UIKit Return inside callout must continue the container")
@@ -2443,6 +2601,31 @@
       precondition(logical(view) == "Start 한")
     }
 
+    // A26. Immediate Backspace restores the literal, including the closing delimiter.
+    for (literal, mark) in [("**hey**", "bold"), ("*hey*", "italic"), ("~~hey~~", "strike")] {
+      let (view, session) = make("Prior\n", runs: [])
+      view.selectedRange = NSRange(location: 6, length: 0)
+      func verify(_ converted: Bool) {
+        let snapshot = view.projection.publication(in: view.textStorage)
+        precondition(snapshot.body == "Prior\n" + (converted ? "hey" : literal),
+          "UIKit shortcut \(literal) yielded \(snapshot.body.debugDescription)")
+        let expected = RichRun(kind: mark, start: 6, length: 3, value: "1")
+        precondition(snapshot.runs == (converted ? [expected] : []))
+        precondition(view.selectedRange == NSRange(location: snapshot.body.utf16.count, length: 0))
+      }
+      withExtendedLifetime(session) {
+        for char in literal { send(String(char), to: view, session: session) }
+        verify(true)
+        let backspace = view.textStorage.mutableString.rangeOfComposedCharacterSequence(at: view.selectedRange.location - 1)
+        precondition(!session.textView(view, shouldChangeTextIn: backspace, replacementText: ""))
+        verify(false)
+        view.undoManager?.undo()
+        verify(true)
+        view.undoManager?.redo()
+        verify(false)
+      }
+    }
+
     return true
   }
 
@@ -2500,6 +2683,26 @@
     precondition(listBlock?.moveUnit == .subtree)
     precondition(NSMaxRange(listBlock!.moveRange) == headingStart,
       "List item subtree must include nested descendants: \(String(describing: listBlock))")
+
+    do {
+      let (paragraphs, owner) = make("Aaa\nBbb\nCcc", runs: [RichRun(kind: "bold", start: 0, length: 3, value: "1")])
+      paragraphs.selectedRange = NSRange(location: 0, length: 0)
+      let ids = paragraphs.projection.publication(in: paragraphs.textStorage).nativeBlocks.blocks.map(\.id)
+      var snapshots = [EditorProjection.Publication]()
+      owner.onSave = { snapshots.append($0) }
+      precondition(owner.moveStructuralRange(NSRange(location: 0, length: 4), to: 11, in: paragraphs))
+      precondition(owner.performSemanticUndo())
+      precondition(owner.performSemanticRedo())
+      precondition(snapshots.count == 3)
+      for (step, snapshot) in snapshots.enumerated() {
+        let expected = step == 1 ? ids : [ids[1], ids[2], ids[0]]
+        let nodes = try! snapshot.typed!.dictionary()["nodes"] as! [[String: Any]]
+        precondition(snapshot.nativeBlocks.blocks.map(\.id) == expected)
+        precondition(nodes.map { $0["id"] as! String } == expected)
+        precondition(snapshot.body == (step == 1 ? "Aaa\nBbb\nCcc" : "Bbb\nCcc\nAaa"))
+        precondition(snapshot.runs == [RichRun(kind: "bold", start: step == 1 ? 0 : 8, length: 3, value: "1")])
+      }
+    }
 
     // Move the list subtree down one structural unit, then undo as one event.
     precondition(session.moveStructuralBlock(at: listStart, direction: 1, in: view))

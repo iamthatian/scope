@@ -16,7 +16,7 @@ import PDFKit
         _ = NSApplication.shared
         let note = Note(body: "🌱\n/제목")
         library.save(note)
-        let editor = ListTextView(usingTextLayoutManager: true)
+        let editor = NativeTextSystem.makeEditor()
         editor.isRichText = false
         editor.allowsUndo = true
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 450, height: 320),
@@ -671,7 +671,7 @@ import PDFKit
       let row = library.items.first!
       if mode == "editor" {
         _ = NSApplication.shared
-        let editor = ListTextView(usingTextLayoutManager: true)
+        let editor = NativeTextSystem.makeEditor()
         editor.baseFont = .systemFont(ofSize: 16)
         editor.isRichText = false
         let coordinator = WritingView.Coordinator(library.binding(row, \.body))

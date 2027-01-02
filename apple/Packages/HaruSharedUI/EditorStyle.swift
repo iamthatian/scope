@@ -113,6 +113,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var onReflow: (() -> Void)?
   #if os(macOS)
     weak var mediaHost: NSView?
+    weak var attachmentPresentation: AttachmentPresentation?
     weak var attachmentContent: NSView?
     var onMove: ((CGImage?, CGPoint, Bool) -> Void)?
   #endif
@@ -120,12 +121,6 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var transcript: String?
   var fontSize: CGFloat = 16
   var isUnavailable = false
-  var isSelected = false {
-    didSet {
-      if oldValue != isSelected { onSelectionChanged?(isSelected) }
-    }
-  }
-  var onSelectionChanged: ((Bool) -> Void)?
   var loadData: (() -> Data?)?
   var loadDataAsync: (() async -> Data?)?
   var onSelect: (() -> Void)?
@@ -1653,11 +1648,13 @@ extension Formatting {
 
 extension Formatting {
   static func input(_ value: String, in storage: NSTextStorage, target: NSRange, projection: EditorProjection?,
+                    typingAttributes: [NSAttributedString.Key: Any],
+                    rememberInlineRule: (EditorReplacement) -> Void,
                     replaceRich: (NSRange, NSAttributedString) -> Void,
                     setMark: (NSAttributedString.Key, String) -> Void) -> Bool {
     // Ordinary keystrokes cannot complete a shortcut. Avoid materializing
     // the paragraph prefix or asking the Markdown importer about them.
-    if value.isEmpty { return false }
+    guard !value.isEmpty, projection?.session.composition.shouldTriggerInputRules != false else { return false }
     if value.utf16.count == 1,
       ![" ", "\n", ":", "*", "_", "~", "=", "+", "`", ")", "]", ">", "$", "^", ";"].contains(value)
     { return false }
@@ -1693,23 +1690,42 @@ extension Formatting {
       prefix = NSRange(location: NSMaxRange(lastObject), length: target.location - NSMaxRange(lastObject))
     }
     let before = s.substring(with: prefix)
-    if value == "\n", before.hasPrefix("```") || before.hasPrefix("~~~") {
-      let language = String(before.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-      guard !language.contains("\u{fffc}"), !language.contains("`") else { return false }
-      replaceRich(prefix, NSAttributedString(string: ""))
-      setMark(RichRun.key("fence"), language)
-      return true
-    }
-    if value == "]", let start = before.range(of: "[^", options: .backwards) {
-      let label = String(before[start.upperBound...])
-      if !label.isEmpty, !label.contains(where: { $0.isWhitespace || "[]\u{fffc}".contains($0) }) {
+    var input = before + value
+    let registry = projection?.session.extensions ?? .haruDefaults()
+    let match = registry.matchInputRule(lineText: input, caretUTF16: input.utf16.count,
+      composition: projection?.session.composition ?? CompositionCoordinator())
+    if let match {
+      guard match.matchedRange == NSRange(location: 0, length: input.utf16.count) else { return false }
+      switch match.commandName {
+      case "setHeading", "setQuote", "insertCodeBlock":
+        let key: String
+        if match.commandName == "setHeading" {
+          guard let level = Int(match.payload), (1...6).contains(level) else { return false }
+          key = "heading"
+        } else {
+          key = match.commandName == "setQuote" ? "quote" : "fence"
+        }
+        replaceRich(prefix, NSAttributedString(string: ""))
+        setMark(RichRun.key(key), match.payload)
+        return true
+      case "wrapInList":
+        guard let projection, match.payload == before,
+          let marker = ListProjection.conversion(before, at: prefix.location, in: storage, projection: projection)
+        else { return false }
+        replaceRich(prefix, NSAttributedString(string: marker))
+        return true
+      case "insertFootnote":
+        let label = match.payload
+        guard !label.isEmpty, before.hasSuffix("[^" + label) else { return false }
         let length = label.utf16.count + 2
         replaceRich(NSRange(location: target.location - length, length: length),
           NSAttributedString(string: label, attributes: [RichRun.key("footnote"): "reference"]))
         return true
+      case "importInline", "importSeparator", "importBlock", "defineFootnote": break
+      default: return false
       }
     }
-    if value == ":", prefix.length > 0, !before.contains("\u{fffc}"),
+    if match?.commandName == "defineFootnote", prefix.length > 0, !before.contains("\u{fffc}"),
       storage.attribute(RichRun.key("footnote"), at: prefix.location, effectiveRange: nil) as? String == "reference",
       RichDocument.runs(in: storage.attributedSubstring(from: prefix)).contains(where: {
         $0.kind == "footnote" && $0.length == prefix.length
@@ -1722,29 +1738,11 @@ extension Formatting {
       replaceRich(target, NSAttributedString(string: "\n"))
       return true
     }
-    if value == "\n", prefix.location == line.location, let projection,
-      let patch = ListProjection.returnKey(in: storage, selection: target, projection: projection) {
-      replaceRich(patch.range, patch.content)
-      return true
-    }
-    if value == " " {
-      if let projection, let marker = ListProjection.conversion(before, at: prefix.location, in: storage, projection: projection) {
-        replaceRich(prefix, NSAttributedString(string: marker))
-        return true
-      }
-      if before == ">" || (1...6).contains(before.count) && before.allSatisfy({ $0 == "#" }) {
-        replaceRich(prefix, NSAttributedString(string: ""))
-        setMark(RichRun.key(before == ">" ? "quote" : "heading"), String(before.count))
-        return true
-      }
-    }
-    var input = before + value
     if value == "\n" {
-      let trimmed = before.trimmingCharacters(in: .whitespaces)
-      let separator = trimmed.count >= 3 && trimmed.allSatisfy { "|:- =*_".contains($0) }
-      let definition = before.hasPrefix(": ")
-      let table = before.contains("|")
-      guard separator || definition || table || before.hasPrefix("[^") else { return false }
+      let separator = match?.commandName == "importSeparator"
+      guard separator || match?.commandName == "importBlock" else { return false }
+      let definition = match?.payload == "definition"
+      let table = match?.payload == "table"
       if line.location > 0 && (separator || definition || table) {
         let prior = s.lineRange(for: NSRange(location: line.location - 1, length: 0))
         if table && !separator {
@@ -1782,10 +1780,7 @@ extension Formatting {
       }
       input = s.substring(with: prefix)
     } else {
-      guard ["*", "_", "~", "=", "+", "`", ")", "]", ">", "$", "^", ";"].contains(value),
-        !before.isEmpty else { return false }
-      if ["*", "_", "~", "$"].contains(value), !before.hasSuffix(value),
-        before.components(separatedBy: value + value).count.isMultiple(of: 2) { return false }
+      guard match?.commandName == "importInline" else { return false }
     }
     guard !input.contains("\u{fffc}") else { return false }
     let doc = RichDocument(body: input, runs: nil, embeds: [], renderObjects: false)
@@ -1811,7 +1806,13 @@ extension Formatting {
     }
     if value == "\n", !part.string.hasSuffix("\n") { part.append(NSAttributedString(string: "\n")) }
     let projected = RichDocument(body: part.string, runs: RichDocument.runs(in: part), embeds: [])
-    replaceRich(prefix, projected.attributed())
+    let replacement = projected.attributed()
+    replaceRich(prefix, replacement)
+    if value != "\n", replacement.length > 0 {
+      let literal = NSMutableAttributedString(attributedString: old)
+      literal.append(NSAttributedString(string: value, attributes: typingAttributes))
+      rememberInlineRule(EditorReplacement(NSRange(location: prefix.location, length: replacement.length), literal))
+    }
     return true
   }
 

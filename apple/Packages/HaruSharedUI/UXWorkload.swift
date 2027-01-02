@@ -56,7 +56,7 @@
         let row = w.items[i]
         w.selected = row.id
         #if os(macOS)
-          let view = ListTextView(usingTextLayoutManager: true)
+          let view = NativeTextSystem.makeEditor()
           view.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
           view.string = w.item(row.id)!.body
           view.refreshFormatting()

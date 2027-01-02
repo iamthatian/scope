@@ -12,7 +12,7 @@ import AppKit
 
     func run(_ id: String?, _ body: String, _ start: Int, _ length: Int = 0,
       _ kind: String? = nil, _ action: (ListTextView) -> Void) {
-      let view = ListTextView(usingTextLayoutManager: true)
+      let view = NativeTextSystem.makeEditor()
       view.frame = window.contentView!.bounds
       view.isRichText = true
       view.allowsUndo = true
@@ -45,6 +45,111 @@ import AppKit
       v.editorBoard.clearContents()
       precondition(v.editorBoard.setString(text, forType: .string))
       if plain { v.pasteAsPlainText(nil) } else { v.paste(nil) }
+    }
+    do {
+      let shared = EditorSession.DocumentState()
+      let record = UUID()
+      autoreleasepool {
+        run(nil, "abcdef", 1, 2) { view in
+          view.projection.bind(to: shared, record: record)
+          view.replaceRich(view.selectedRange(), with: NSAttributedString(string: "Z"))
+          precondition(view.string == "aZdef")
+          _ = view.projection.publication(in: view.textStorage!)
+          window.makeFirstResponder(nil)
+          view.removeFromSuperview()
+          precondition(view.window == nil)
+        }
+      }
+      run(nil, "aZdef", 0) { view in
+        view.projection.bind(to: shared, record: record)
+        precondition(view.performSemanticUndo())
+        precondition(view.string == "abcdef" && view.selectedRange() == NSRange(location: 1, length: 2))
+        precondition(view.performSemanticRedo())
+        precondition(view.string == "aZdef" && view.selectedRange() == NSRange(location: 2, length: 0))
+      }
+    }
+    run(nil, "abc", 1, 1) { view in
+      let shared = EditorSession.DocumentState()
+      let record = UUID()
+      view.projection.bind(to: shared, record: record)
+      var pending: HaruPasteContext?
+      @MainActor func begin() -> HaruPasteContext {
+        let target = HaruPasteContext(projection: view.projection, generation: view.documentRevision,
+          selection: view.selectedRange())!
+        pending = target
+        return target
+      }
+      @MainActor func deliver(_ target: HaruPasteContext) -> Bool {
+        target.consume(&pending, projection: view.projection, generation: view.documentRevision,
+          selection: view.selectedRange(), editable: view.isEditable)
+      }
+      let abandoned = begin()
+      let accepted = begin()
+      precondition(!deliver(abandoned) && deliver(accepted) && !deliver(accepted))
+      let moved = begin()
+      view.setSelectedRange(NSRange(location: 2, length: 0))
+      precondition(!deliver(moved))
+      let locked = begin()
+      view.isEditable = false
+      precondition(!deliver(locked))
+      view.isEditable = true
+      let rebound = begin()
+      view.projection.bind(to: EditorSession.DocumentState(), record: UUID())
+      view.projection.bind(to: shared, record: record)
+      precondition(!deliver(rebound))
+      let changed = begin()
+      view.replaceRich(NSRange(location: 0, length: 1), with: NSAttributedString(string: "x"))
+      view.setSelectedRange(changed.selection)
+      precondition(!deliver(changed))
+    }
+    run(nil, "abc", 1, 1) { view in
+      let attachments = ["file1", "file2"].map { HaruEmbedAttachment(embedID: $0, kindRaw: "file") }
+      precondition(view.insertEmbeds(attachments))
+      precondition(view.string == "a\n\u{fffc}\n\u{fffc}\nc")
+      view.undoManager?.undo()
+      precondition(view.string == "abc")
+      view.undoManager?.redo()
+      precondition(view.string == "a\n\u{fffc}\n\u{fffc}\nc")
+    }
+    run(nil, "end", 3) { view in
+      view.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(view.hasMarkedText())
+      let generation = view.documentRevision
+      view.finishCompositionForHandoff()
+      precondition(!view.hasMarkedText() && view.string == "end한" && view.documentRevision == generation + 1)
+      view.finishCompositionForHandoff()
+      precondition(view.documentRevision == generation + 1)
+    }
+    run(nil, "abcdef", 1, 2, "bold") { view in
+      view.copy(nil)
+      precondition(view.editorBoard.data(forType: .init(HaruClipboardTypes.sliceID)) != nil)
+      view.setSelectedRange(NSRange(location: 5, length: 0))
+      let before = view.projection.session.revision
+      view.paste(nil)
+      precondition(view.string == "abcdebcf" && view.selectedRange().location == 7)
+      precondition(view.projection.session.revision == before + 1)
+      view.undoManager?.undo()
+      precondition(view.string == "abcdef")
+      view.undoManager?.redo()
+      precondition(view.string == "abcdebcf")
+    }
+    run(nil, "8. Alpha\n9. Beta\n10. Gamma", 5) { view in
+      @MainActor func ids() -> [String] {
+        view.projection.publication(in: view.textStorage!).nativeBlocks.blocks.map(\.id)
+      }
+      let original = ids()
+      enter(view)
+      let split = ids()
+      precondition(view.string == "8. Al\n9. pha\n10. Beta\n11. Gamma")
+      precondition(split.count == 4 && [split[0], split[2], split[3]] == original)
+      precondition(view.projection.session.projection.node(forID: split[1]) != nil)
+      precondition(view.performSemanticUndo() && ids() == original)
+      precondition(view.performSemanticRedo() && ids() == split)
+      view.setSelectedRange(NSRange(location: 5, length: 0))
+      view.deleteForward(nil)
+      precondition(ids() == original && view.string == "8. Alpha\n9. Beta\n10. Gamma")
+      precondition(view.performSemanticUndo() && ids() == split)
     }
     run("L01", "1. Alpha\n2. Beta\n3. Gamma", 5, 0, nil, enter)
     run("L02", "• Alpha\n• Beta", 10, 0, nil, back)
@@ -92,9 +197,40 @@ import AppKit
     checkLink(nil, "  a[1]😀  ", 0, 10)
     checkLink(nil, "one\ntwo", 0, 7, ranges: [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
     precondition(HaruClipboardPlanner.safePasteURL("javascript:alert(1)") == nil)
-    run("A26", "Prior\n", 6) { view in
-      for char in "**hey**" { view.insertText(String(char), replacementRange: view.selectedRange()) }
-      back(view)
+    func type(_ value: String, in view: ListTextView) {
+      for char in value { view.insertText(String(char), replacementRange: view.selectedRange()) }
+    }
+    for (literal, mark) in [("**hey**", "bold"), ("*hey*", "italic"), ("~~hey~~", "strike")] {
+      run(mark == "bold" ? "A26" : nil, "Prior\n", 6) { view in
+        type(literal, in: view)
+        @MainActor func verify(_ converted: Bool) {
+          let snapshot = view.projection.publication(in: view.textStorage!)
+          precondition(snapshot.body == "Prior\n" + (converted ? "hey" : literal))
+          precondition(snapshot.runs == (converted ? [RichRun(kind: mark, start: 6, length: 3, value: "1")] : []))
+          precondition(view.selectedRange() == NSRange(location: snapshot.body.utf16.count, length: 0))
+        }
+        verify(true)
+        back(view)
+        verify(false)
+        view.undo(nil)
+        verify(true)
+        view.redo(nil)
+        verify(false)
+      }
+    }
+    for moved in [true, false] {
+      run(nil, "Prior\n", 6) { view in
+        type("**hey**", in: view)
+        if moved {
+          view.setSelectedRange(NSRange(location: 7, length: 0))
+          view.setSelectedRange(NSRange(location: 9, length: 0))
+        } else {
+          type("!", in: view)
+          back(view)
+        }
+        back(view)
+        precondition(view.string == "Prior\nhe")
+      }
     }
     run("A27", "abcdef", 0, 0, "heading", back)
     run("code2", "foo", 3, 0, "fence") { enter($0); enter($0) }

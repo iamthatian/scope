@@ -155,18 +155,7 @@ struct ListProjection {
   /// attachments outside the patch stay in their original storage.
   @MainActor static func conversion(_ prefix: String, at start: Int, in storage: NSTextStorage,
     projection: EditorProjection) -> String? {
-    let kind: String
-    var number: UInt32 = 1
-    switch prefix {
-    case "- [ ]", "• [ ]", "• [x]", "- [x]": kind = "checklist"
-    case "-", "*", "+": kind = "bullet"
-    default:
-      guard prefix.hasSuffix("."), prefix.utf16.count <= 10,
-        prefix.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }),
-        let n = UInt32(prefix.dropLast()), n > 0 else { return nil }
-      number = n
-      kind = "ordered"
-    }
+    guard let (kind, number) = ExtensionRegistry.listShortcut(prefix) else { return nil }
     do {
       let (id, session) = try projection.prepareListCommand(in: storage, at: start, converting: true)
       let point = SemanticTextPoint(nodeID: id, utf16Offset: prefix.utf16.count)
@@ -197,13 +186,54 @@ struct ListProjection {
     } catch { return nil }
   }
 
+  /// Apply the structural edit and any changed sibling markers in a single
+  /// attributed splice. The caret stays at the edit, before the renumbered tail.
+  @MainActor private static func siblingPatch(_ edit: NSRange, insert: String, itemID: String,
+    delta: Int, storage: NSTextStorage, draft: EditorSession) -> EditorReplacement? {
+    guard let parent = draft.projection.node(forID: itemID)?.parentID,
+      let current = draft.projection.node(forID: itemID + ":p"),
+      let item = at(current.location, in: storage), item.contentStart == current.contentRange.location
+    else { return nil }
+    let replacement = NSAttributedString(string: insert)
+    let text = storage.mutableString
+    guard let ordinal = Int(text.substring(with: item.marker).dropLast(2)) else {
+      return EditorReplacement(edit, replacement)
+    }
+    let siblings = draft.projection.children(of: parent)
+    guard let index = siblings.firstIndex(where: { $0.nodeID == itemID }) else { return nil }
+    var updates: [(NSRange, String)] = []
+    for (distance, sibling) in siblings.dropFirst(index + 1).enumerated() {
+      guard let leaf = draft.projection.node(forID: sibling.nodeID + ":p"),
+        let row = at(leaf.location, in: storage), row.contentStart == leaf.contentRange.location,
+        let old = Int(text.substring(with: row.marker).dropLast(2)), old == ordinal + distance + 1
+      else { return nil }
+      if row.marker.location < NSMaxRange(edit) { continue }
+      let number = String(old + delta)
+      guard number.count <= 9 else { return nil }
+      let width = row.marker.length - 2 > String(old).count ? row.marker.length - 2 : item.marker.length - 2
+      let padding = String(repeating: "0", count: max(0, width - number.count))
+      let marker = padding + number + ". "
+      updates.append((row.marker, marker))
+      draft.markerLengths[leaf.nodeID] = row.preamble.length + marker.utf16.count - row.marker.length
+    }
+    guard let last = updates.last else { return EditorReplacement(edit, replacement) }
+    let span = NSRange(location: edit.location, length: NSMaxRange(last.0) - edit.location)
+    let result = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: span))
+    for (marker, value) in updates.reversed() {
+      result.replaceCharacters(in: NSRange(location: marker.location - edit.location, length: marker.length),
+        with: NSAttributedString(string: value))
+    }
+    result.replaceCharacters(in: NSRange(location: 0, length: edit.length), with: replacement)
+    return EditorReplacement(span, result, selection: NSRange(location: edit.location + replacement.length, length: 0))
+  }
+
   @MainActor static func returnKey(in storage: NSTextStorage, selection: NSRange,
     projection: EditorProjection) -> EditorReplacement? {
-    guard selection.length == 0, let item = at(selection.location, in: storage),
-      selection.location >= item.contentStart else { return nil }
+    guard selection.length >= 0, selection.location <= storage.length - selection.length,
+      let item = at(selection.location, in: storage), selection.location >= item.contentStart,
+      at(NSMaxRange(selection), in: storage)?.contentStart == item.contentStart else { return nil }
     let text = storage.mutableString
-    if selection.location == item.contentStart,
-      selection.location == storage.length || text.character(at: selection.location) == 10 {
+    if selection.length == 0 && isEmptyItem(at: selection.location, in: storage) {
       return backspace(in: storage, selection: selection, projection: projection)
     }
     do {
@@ -211,12 +241,8 @@ struct ListProjection {
       let offset = selection.location - item.contentStart
       let next = UUID().uuidString
       let before = SemanticTextPoint(nodeID: id + ":p", utf16Offset: offset)
+      let head = SemanticTextPoint(nodeID: before.nodeID, utf16Offset: offset + selection.length)
       let after = SemanticTextPoint(nodeID: next + ":p", utf16Offset: 0)
-      try session.dispatchStructural(steps: [
-        ["step": "splitListItem", "item_id": id, "offset": offset,
-         "new_item_id": next, "new_content_id": after.nodeID]
-      ], origin: "nativeTyping", selectionBefore: EditorSession.textSelection(anchor: before, head: before),
-        selectionAfter: EditorSession.textSelection(anchor: after, head: after))
       let indent = text.substring(with: NSRange(location: item.preamble.location,
         length: item.marker.location - item.preamble.location))
       let marker: String
@@ -224,13 +250,54 @@ struct ListProjection {
       case 0x2610, 0x2611: marker = "☐ "
       case 0x2022: marker = "• "
       default:
-        guard let number = Int(text.substring(with: item.marker).dropLast(2)) else { return nil }
-        marker = "\(number + 1). "
+        guard let number = Int(text.substring(with: item.marker).dropLast(2)), number < 999_999_999 else { return nil }
+        marker = String(format: "%0*d. ", Int32(item.marker.length - 2), Int32(number + 1))
       }
       let preamble = indent + marker
+      guard var patch = siblingPatch(selection, insert: "\n" + preamble, itemID: id, delta: 1,
+        storage: storage, draft: session), patch.valid(in: storage) else { return nil }
+      patch.identityChange = .split(original: id, inserted: next)
       session.markerLengths[after.nodeID] = preamble.utf16.count
+      var steps: [[String: Any]] = []
+      if selection.length > 0 {
+        steps.append(["step": "replaceText", "node_id": before.nodeID, "start": offset,
+          "removed_len": selection.length, "text": ""])
+      }
+      steps.append(["step": "splitListItem", "item_id": id, "offset": offset,
+         "new_item_id": next, "new_content_id": after.nodeID])
+      try session.dispatchStructural(steps: steps, origin: "nativeTyping",
+        selectionBefore: EditorSession.textSelection(anchor: before, head: head),
+        selectionAfter: EditorSession.textSelection(anchor: after, head: after))
       try projection.session.publishNativeInput(session)
-      return EditorReplacement(selection, NSAttributedString(string: "\n" + preamble))
+      return patch
+    } catch { return nil }
+  }
+
+  @MainActor static func joinForward(in storage: NSTextStorage, selection: NSRange,
+    projection: EditorProjection) -> EditorReplacement? {
+    let pos = selection.location
+    guard selection.length == 0, pos >= 0, pos < storage.length, storage.mutableString.character(at: pos) == 10,
+      let left = at(pos, in: storage), let right = at(pos + 1, in: storage) else { return nil }
+    do {
+      let (id, draft) = try projection.prepareListCommand(in: storage, at: left.preamble.location, converting: false)
+      guard let parent = draft.projection.node(forID: id)?.parentID,
+        let leaf = draft.projection.deepestNode(atNativeOffset: right.contentStart), let next = leaf.parentID,
+        leaf.contentRange.location == right.contentStart, next != id,
+        draft.projection.node(forID: next)?.parentID == parent,
+        draft.projection.children(of: next).count == 1,
+        var patch = siblingPatch(NSRange(location: pos, length: right.contentStart - pos),
+          insert: "", itemID: id, delta: -1, storage: storage, draft: draft),
+        patch.valid(in: storage) else { return nil }
+      let caret = SemanticTextPoint(nodeID: id + ":p", utf16Offset: pos - left.contentStart)
+      let bookmark = EditorSession.textSelection(anchor: caret, head: caret)
+      try draft.dispatchStructural(steps: [
+        ["step": "joinNodes", "surviving_id": caret.nodeID, "removed_id": leaf.nodeID],
+        ["step": "deleteNode", "node_id": next]
+      ], selectionBefore: bookmark, selectionAfter: bookmark)
+      patch.identityChange = .join(original: id, removed: next)
+      draft.markerLengths[leaf.nodeID] = nil
+      try projection.session.publishNativeInput(draft)
+      return patch
     } catch { return nil }
   }
 
@@ -241,6 +308,15 @@ struct ListProjection {
     do {
       let (id, session) = try projection.prepareListCommand(in: storage, at: item.preamble.location, converting: false)
       guard let parent = session.projection.node(forID: id)?.parentID else { return nil }
+      // Leading whitespace alone does not create a parent list item.
+      if session.projection.node(forID: parent)?.parentID != nil {
+        let line = storage.mutableString.lineRange(for: selection)
+        let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: line))
+        guard let caret = applyPrefixes("outdent", to: part, caret: item.preamble.length),
+          projection.commitListCommand("outdent", in: storage, at: line.location, selection: selection, projected: part)
+        else { return nil }
+        return EditorReplacement(line, part, selection: NSRange(location: line.location + caret, length: 0))
+      }
       let caret = SemanticTextPoint(nodeID: id + ":p", utf16Offset: 0)
       let selection = EditorSession.textSelection(anchor: caret, head: caret)
       try session.dispatchStructural(steps: [

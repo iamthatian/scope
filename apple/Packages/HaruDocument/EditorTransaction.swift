@@ -198,6 +198,26 @@ struct EditorTransaction {
 
 struct EditorTransactions {
   private(set) var generation: UInt64 = 0
+
+  // Backspace restores the complete typed shortcut. Undo still replays the
+  // actual conversion, whose input did not yet contain the final delimiter.
+  private var inlineReversal: EditorReplacement?
+
+  mutating func rememberInlineRule(_ reversal: EditorReplacement, after previous: UInt64) {
+    guard generation == previous &+ 1, last?.after == NSRange(location: NSMaxRange(reversal.range), length: 0)
+    else { return }
+    inlineReversal = reversal
+  }
+
+  mutating func selectionChanged(to selection: NSRange?) {
+    if inlineReversal != nil, selection != last?.after { inlineReversal = nil }
+  }
+
+  mutating func takeInlineReversal(at selection: NSRange) -> EditorReplacement? {
+    defer { inlineReversal = nil }
+    return last?.after == selection ? inlineReversal : nil
+  }
+
   private var pending: (
     selection: NSRange,
     owner: EditorTransaction.Owner,
@@ -274,6 +294,7 @@ struct EditorTransactions {
   }
 
   mutating func reset(documentID: UUID? = nil) {
+    inlineReversal = nil
     generation &+= 1
     if let documentID { self.documentID = documentID }
     pending = nil
@@ -283,6 +304,7 @@ struct EditorTransactions {
 
   /// Marked text keeps the original selection until the input method commits.
   mutating func commit(selection: NSRange, changed: NSRange?, history: UndoManager?) -> EditorTransaction {
+    inlineReversal = nil
     generation &+= 1
     let owner: EditorTransaction.Owner = history?.isUndoing == true ? .undo
       : history?.isRedoing == true ? .redo : pending?.owner ?? .native
@@ -313,6 +335,7 @@ struct EditorReplacement {
   let range: NSRange
   let content: NSAttributedString
   let selection: NSRange
+  var identityChange: SemanticBlocks.IdentityChange?
 
   init(_ range: NSRange, _ content: NSAttributedString, select: Bool = false, selection: NSRange? = nil) {
     self.range = range
@@ -465,7 +488,7 @@ extension EditorReplacement {
     let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
     let fenceKey = RichRun.key("fence")
 
-    if allowExit, selection.length == 0, limit > 0 {
+    if allowExit, BlockSchema.spec(for: .code).exitsOnDoubleReturn, selection.length == 0, limit > 0 {
       let probe = selection.location < limit ? selection.location : limit - 1
       var block = NSRange()
       if storage.attribute(fenceKey, at: probe, longestEffectiveRange: &block,

@@ -51,5 +51,5 @@ else
   xcrun simctl install "$device" "$app"
   trap 'xcrun simctl uninstall "$device" "$id"' EXIT
   xcrun simctl launch --console "$device" "$id" | tee "$dir/result"
-  grep -q '^PASS native attachment' "$dir/result"
+  grep -q '^PASS UIKit structural movement' "$dir/result"
 fi

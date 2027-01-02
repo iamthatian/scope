@@ -297,6 +297,20 @@ import Foundation
     let affected = NSRange(location: affectedStart, length: affectedEnd - affectedStart)
     let edit = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: affected))
 
+    // Keep the partition explicit even when both groups have identical text.
+    let split = movingDown ? NSMaxRange(sourceBlock) : sourceBlock.location
+    func blockCount(_ start: Int, _ end: Int) -> Int {
+      let part = text.substring(with: NSRange(location: start, length: end - start))
+      let separators = part.utf8.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
+      return separators + (part.utf8.last == 10 ? 0 : 1)
+    }
+    let move = SemanticBlocks.IdentityChange.move(left: blockCount(affectedStart, split), right: blockCount(split, affectedEnd))
+    func replacement(_ caret: NSRange) -> EditorReplacement {
+      var patch = EditorReplacement(affected, edit, selection: caret)
+      patch.identityChange = move
+      return patch
+    }
+
     // Remove source from affected slice.
     let localRemoval = NSRange(location: removal.location - affected.location, length: removal.length)
     edit.deleteCharacters(in: localRemoval)
@@ -315,15 +329,15 @@ import Foundation
         edit.append(separator)
       }
       let caret = NSRange(location: affected.location + mediaStart, length: media.length)
-      return EditorReplacement(affected, edit, selection: caret)
+      return replacement(caret)
     } else {
       let insertion = NSMutableAttributedString(attributedString: media)
-      if edit.length > 0 {
-        insertion.append(separator)
-      }
+      // Moving the last paragraph above a blank line removes that line's
+      // separator with the source. The empty remainder is still a paragraph.
+      insertion.append(separator)
       edit.insert(insertion, at: insertAt)
       let caret = NSRange(location: affected.location, length: media.length)
-      return EditorReplacement(affected, edit, selection: caret)
+      return replacement(caret)
     }
   }
 
