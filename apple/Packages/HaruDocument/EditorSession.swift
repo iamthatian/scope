@@ -142,10 +142,15 @@ final class EditorSession {
     /// Loading a second view of the same revision must never roll back a command
     /// that has already committed while the library echo is in flight.
     func synchronizeRecord(id: String, revision incoming: Int64, body: String,
-                           blocks: SemanticBlocks?, typed: SemanticDocumentV3?) throws {
+                           blocks: SemanticBlocks?, typed: SemanticDocumentV3?,
+                           refreshingConflict: Bool = false) throws {
         let sameRecord = document.sourceID == id
         if sameRecord, let loaded = document.sourceRevision {
-            if incoming < loaded || (incoming == loaded && document.documentJSON != nil) {
+            // The host reads a conflict refresh directly from the current
+            // record. It can supersede a coalesced echo, but never a structural
+            // command that has advanced beyond the installed library version.
+            let refresh = refreshingConflict && document.installedSourceRevision == revision
+            if incoming < loaded || (incoming == loaded && document.documentJSON != nil && !refresh) {
                 if projectedRevision != revision { rebuildProjection() }
                 return
             }

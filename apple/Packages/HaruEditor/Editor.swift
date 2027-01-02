@@ -32,6 +32,9 @@ struct WritingView: NSViewRepresentable {
     return .systemFont(ofSize: ((baseSize * CGFloat(scale)) * 2).rounded() / 2)
   }
   private var resolvedSnapshot: DocumentSnapshot {
+    if let current = view.projection.conflictRefresh, current.record == record {
+      return DocumentSnapshot(body: current.body, runs: current.runs, embeds: current.embeds, revision: current.revision)
+    }
     if documentChanged == nil, let record, let draft = library.pendingEditorDraft(for: record),
       let row = library.item(record) {
       return DocumentSnapshot(body: draft.body, runs: draft.runs, embeds: draft.embeds, revision: row.revision)

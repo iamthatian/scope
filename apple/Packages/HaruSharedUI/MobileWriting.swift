@@ -1213,7 +1213,7 @@
     }
 
     private var allowsHistoryRecording: Bool {
-      !editorHistory.isReplaying && replay == nil
+      !editorHistory.isReplaying && replay == nil && (view as? BodyTextView)?.projection.compositionConflicted != true
     }
 
     // MARK: - Typing attribute hygiene
@@ -2056,16 +2056,22 @@
           id: id, library: library, rowID: record, presenter: presenter)
       }
       guard !session.applying, view.markedTextRange == nil else { return }
-      let draft = library.pendingEditorDraft(for: record)
-      let doc = session.document(draft?.body ?? text, runs: draft?.runs ?? library.item(record)?.richRuns,
-        embeds: draft?.embeds ?? embeds)
-      let embeds = doc.embeds
       guard let bodyView = view as? BodyTextView else { return }
+      let draft = library.pendingEditorDraft(for: record)
+      let doc: RichDocument
+      if let current = bodyView.projection.conflictRefresh, current.record == record {
+        doc = session.document(current.body, runs: current.runs, embeds: current.embeds)
+      } else {
+        doc = session.document(draft?.body ?? text, runs: draft?.runs ?? library.item(record)?.richRuns,
+          embeds: draft?.embeds ?? embeds)
+      }
+      let embeds = doc.embeds
       if bodyView.projection.recordID != record { session.cancelImages() }
       bodyView.attachImages = attachImages
       bodyView.projection.bind(to: library, record: record)
       bodyView.isEditable = context.environment.isEnabled && bodyView.projection.supportsEditing
       defer { if !embeds.isEmpty { bodyView.projection.bindOccurrences(in: view.textStorage) } }
+      let refresh = bodyView.projection.conflictRefresh
       let offset = view.contentOffset
       let installed = bodyView.projection.install(doc, in: view.textStorage, selection: view.selectedRange, prepare: {
         session.suggestions.dismiss()
@@ -2080,6 +2086,7 @@
         view.setContentOffset(offset, animated: false)
         session.applying = false
       })
+      if let refresh { bodyView.projection.didInstallConflictRefresh(refresh) }
       if !installed && (bodyView.currentEmbeds() != embeds || bodyView.projection.needsAttachmentRefresh(
         embeds.map { ($0.offset, $0.id) }, in: view.textStorage, describe: bodyView.describeAttachment)) {
         bodyView.syncEmbeds(embeds)

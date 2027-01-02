@@ -187,7 +187,7 @@ import UIKit
     precondition(ime.projection.session.composition.active?.provisionalText == "ㅎ")
     ime.setMarkedText("한글", selectedRange: NSRange(location: 1, length: 0), replacementRange: marked)
     precondition(ime.projection.session.composition.active?.provisionalText == "한글" && saves.isEmpty)
-    previous.revision += 1
+    ime.notePublishedRevision(previous.revision)
     previous.body = "Remote replacement"
     store.items = [previous, other]
     ime.projection.deferCompositionRefresh()
@@ -201,11 +201,20 @@ import UIKit
     precondition(store.item(previous.id)?.body == previous.body && store.item(other.id)?.body == other.body)
     precondition(store.conflictingEditorDrafts(for: previous.id).map(\.body) == ["previous한글"])
     precondition(store.conflictingEditorDrafts(for: other.id).isEmpty)
+    ime.insertText("!", replacementRange: marked)
+    precondition(saves.count == 2 && !saves[1].save(to: store, record: previous.id))
+    precondition(store.item(previous.id)?.body == "Remote replacement")
+    precondition(!ime.loadRich("previous", runs: [], embeds: [], revision: previous.revision))
+    let oldRevision = ime.projection.session.revision
+    ime.projection.bind(to: store, record: previous.id)
+    precondition(ime.projection.session.revision == oldRevision + 1)
+    precondition(ime.loadRich(previous.body, runs: previous.richRuns, embeds: [], revision: previous.revision))
+    precondition(!ime.projection.compositionConflicted && ime.string == previous.body)
     ime.projection.bind(to: store, record: other.id)
     ime.resetDocumentRevisionTracking()
     ime.loadRich(other.body, runs: [], embeds: [], revision: other.revision)
     ime.finishCompositionForHandoff()
-    precondition(ime.string == "untouched" && saves.count == 1)
+    precondition(ime.string == "untouched" && saves.count == 2)
     withExtendedLifetime(owner) {}
   }
   var note = Note(title: "Native V3 checklist", body: snapshot.body)

@@ -2468,6 +2468,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     // Compare native UTF-16 storage directly, avoiding Swift normalization
     // of the entire bridged document (including every Hangul syllable).
     let matchesSource = matchesLogicalBody(source, in: storage)
+    let refresh = projection.conflictRefresh
+    if projection.compositionConflicted {
+      guard let refresh, refresh.revision == revision, Writing.sameText(refresh.body, source),
+        refresh.runs == runs, refresh.embeds == embeds else { return false }
+    }
     if let revision {
       if let accepted = acceptedRevision {
         if revision < accepted {
@@ -2477,7 +2482,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         // Coalesced background writes can share the same optimistic revision across
         // multiple keystrokes. Reject any snapshot carrying stale content for the
         // editor's already-published revision.
-        if revision == accepted, publishedRevision == revision {
+        if refresh == nil, revision == accepted, publishedRevision == revision {
           let bodyMismatch = !matchesSource || publishedBody.map { !Writing.sameText($0, source) } == true
           let runsMismatch = runs != nil && publishedRuns != runs
           let embedsMismatch = publishedEmbeds != nil && publishedEmbeds != embeds
@@ -2500,6 +2505,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     defer {
       if !embeds.isEmpty || runs?.contains(where: { $0.kind == "tableHeader" }) == true {
         projection.bindOccurrences(in: storage)
+      }
+    }
+    defer {
+      if let refresh {
+        publishedRevision = nil
+        projection.didInstallConflictRefresh(refresh)
       }
     }
     // The decoded input and the last publication can both outlive the
@@ -4009,7 +4020,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func commitPendingNativeHistory() {
     guard let pending = pendingNativeEdit else { return }
     pendingNativeEdit = nil
-    guard allowsUndo, !applying, !editorHistory.isReplaying, let storage = textStorage else { return }
+    guard allowsUndo, !projection.compositionConflicted, !applying, !editorHistory.isReplaying, let storage = textStorage else { return }
     let insertedLength = max(0, storage.length - (pending.storageLengthBefore - pending.removed.length))
     let location = min(pending.range.location, storage.length)
     let length = min(insertedLength, storage.length - location)

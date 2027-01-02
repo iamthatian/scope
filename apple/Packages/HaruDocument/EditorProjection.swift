@@ -13,6 +13,8 @@
     didSet {
       oldValue.composition.cancelComposition()
       compositionOrigin = nil
+      compositionConflicted = false
+      publishingBase = nil
       bindingID = UUID()
     }
   }
@@ -28,6 +30,7 @@
     let blocks: SemanticBlocks?
     let embeds: [DocumentEmbed]
     let typed: SemanticDocumentV3?
+    let runs: [RichRun]?
 
     init<Record: Entity>(_ item: Record) {
       record = item.id
@@ -36,11 +39,12 @@
       blocks = item.richBlocks
       embeds = item.embeds ?? []
       typed = item.richDocumentV3
+      runs = item.richRuns
     }
 
     func matches(_ other: CompositionBase) -> Bool {
       record == other.record && revision == other.revision && Writing.sameText(body, other.body)
-        && blocks == other.blocks && embeds == other.embeds && typed == other.typed
+        && blocks == other.blocks && runs == other.runs && embeds == other.embeds && typed == other.typed
     }
   }
 
@@ -51,13 +55,27 @@
   private var publishingBase: CompositionBase?
   private(set) var compositionConflicted = false
 
+  // A rejected composition still lives in the native buffer until the host
+  // installs the current record. Keep any intervening keystrokes on the same
+  // rejected base, even when both model versions share an optimistic revision.
+  var conflictRefresh: CompositionBase? {
+    guard compositionConflicted, let current = currentBase?(), current.record == recordID else { return nil }
+    return current
+  }
+
+  func didInstallConflictRefresh(_ base: CompositionBase) {
+    guard let current = conflictRefresh, current.matches(base) else { return }
+    compositionConflicted = false
+    publishingBase = nil
+  }
+
   func beginComposition(in storage: NSTextStorage, range: NSRange, selection: SelectionBookmark) {
     let length = HaruBlockSentinel.logicalLength(of: storage)
     guard compositionOrigin == nil, range.location >= 0, range.length >= 0,
       range.location <= length, range.length <= length - range.location else { return }
     let point = session.projection.semanticPoint(forNativeOffset: range.location)
       ?? SemanticTextPoint(nodeID: bindingID.uuidString, utf16Offset: range.location)
-    compositionOrigin = (range, storage.attributedSubstring(from: range), length, selection, currentBase?())
+    compositionOrigin = (range, storage.attributedSubstring(from: range), length, selection, publishingBase ?? currentBase?())
     session.composition.beginComposition(nodeID: point.nodeID, originSelection: point,
       markedRange: range, provisionalText: "")
   }
@@ -83,9 +101,8 @@
     compositionOrigin = nil
     let deferred = !session.composition.deferredRemoteRevisions.isEmpty
     defer {
-      publishingBase = nil
+      if !compositionConflicted { publishingBase = nil }
       if deferred || compositionConflicted { refreshRecord?() }
-      compositionConflicted = false
     }
     // A candidate may commit with its caret in the middle of the marked run.
     let length = HaruBlockSentinel.logicalLength(of: storage)
@@ -166,7 +183,7 @@
     }
     do {
       try session.synchronizeRecord(id: record.uuidString, revision: Int64(item.revision), body: item.body,
-        blocks: item.richBlocks, typed: item.richDocumentV3)
+        blocks: item.richBlocks, typed: item.richDocumentV3, refreshingConflict: compositionConflicted)
       blocks = library.pendingEditorDraft(for: record)?.nativeBlocks ?? session.document.sourceBlocks
     } catch {
       // Keep the previously validated document intact if a remote payload is invalid.
