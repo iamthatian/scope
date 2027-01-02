@@ -579,6 +579,25 @@ import UIKit
   precondition(joinedListV3 == (try! SemanticDocumentV3.converting(joinedListBlocks)),
     "List join changed grouped semantic conversion")
 
+  // A split moves the roots after the list. Exercise the shifted cache, its
+  // decoded (uncached) equivalent, and the original snapshot independently.
+  let splitWire = try! JSONEncoder().encode(splitListV3)
+  let splitFields = try! JSONSerialization.jsonObject(with: splitWire) as! [String: Any]
+  precondition(Set(splitFields.keys) == ["version", "nodes"])
+  let decodedSplit = try! JSONDecoder().decode(SemanticDocumentV3.self, from: splitWire)
+  precondition(decodedSplit == splitListV3)
+  let suffixRange = (splitListText as NSString).range(of: "Code three")
+  let suffixText = (splitListText as NSString).replacingCharacters(in: suffixRange, with: "Code THREE")
+  let suffixBlocks = SemanticBlocks(body: suffixText, runs: mapRuns(groupedRuns, through: splitMap), embeds: [],
+    previous: splitListBlocks, edit: EditorPositionMap(removed: suffixRange, insertedLength: suffixRange.length))
+  let suffixFull = try! SemanticDocumentV3.converting(suffixBlocks)
+  for base in [splitListV3, decodedSplit] {
+    var counts = [Int]()
+    let suffix = try! SemanticDocumentV3.converting(suffixBlocks, previous: splitListBlocks, document: base,
+      onConvertedBlockCount: { counts.append($0) })
+    precondition(suffix == suffixFull && counts == [3], "Shifted code group lost its source roots")
+  }
+
   let mediaText = "Before\n\u{fffc}\nAfter\n"
   let mediaBlocks = SemanticBlocks(body: mediaText, runs: [],
     embeds: [DocumentEmbed(offset: 7, id: "media-before")], previous: nil, edit: nil)

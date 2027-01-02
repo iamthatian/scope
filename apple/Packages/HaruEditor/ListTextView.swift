@@ -864,7 +864,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func reconcileTrailingSentinel() {
+  private func reconcileTrailingSentinel(invalidatedThroughEOF: Bool = false) {
     guard let storage = textStorage else { return }
     let enabled = richEditing && !sourceMode
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
@@ -883,7 +883,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       )
     }
     if changed {
-      bumpLayoutRevision()
+      // The height cache already incorporates the sentinel length delta
+      // when its invalidated slice reaches EOF. A separate style or selection
+      // change still needs its own invalidation.
+      if !invalidatedThroughEOF { bumpLayoutRevision() }
       let current = selectedRange()
       let clamped = HaruBlockSentinel.clampRange(current, in: storage)
       if clamped != current {
@@ -913,6 +916,18 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let range = replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange
       let clamped = HaruBlockSentinel.clampRange(range, in: storage)
       if richEditing, !sourceMode, !ListProjection.permitsNativeEdit(clamped, in: storage) { return }
+      // TextKit may estimate a cold interior line several viewports away
+      // after an attachment edit. Resolve its prefix before the input client
+      // requests a scroll. Normal on-screen typing does no prefix layout.
+      if usesViewportSizing, !estimatesDocumentHeight, outerDocumentScrollView != nil,
+        clamped.length == 0, clamped.location < storage.length, visibleRect.height > 0,
+        let caret = caretSelectionRect(for: clamped),
+        caret.minY > visibleRect.maxY + visibleRect.height || caret.maxY < visibleRect.minY - visibleRect.height,
+        let layout = textLayoutManager, let manager = layout.textContentManager,
+        let end = manager.location(manager.documentRange.location, offsetBy: clamped.location),
+        let prefix = NSTextRange(location: manager.documentRange.location, end: end) {
+        layout.ensureLayout(for: prefix)
+      }
       projection.beginComposition(in: storage, range: clamped, selection: historyBookmark())
     }
     removeTrailingSentinelIfTouchingEOF(replacementRange)
@@ -2804,6 +2819,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     projection.stageIdentity(patch.identityChange, at: patch.range.location, in: storage)
     storage.replaceCharacters(in: patch.range, with: patch.content)
     editedSpan = patch.inserted
+    let priorLayoutRevision = layoutRevision
     // 3. Reconcile affected paragraph attributes BEFORE finalizing selection so
     //    AppKit positions the native insertion indicator once on settled geometry.
     if richEditing {
@@ -2857,8 +2873,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       )
     }
     let preDidChangeRect = observer != nil ? (caretSelectionRect(for: patch.selection) ?? .zero) : .zero
-    // 5-6. Publish transaction, ensure insertion layout, and update native caret.
-    didChangeText()
+    // Formatting already invalidated this edit. Advancing twice would
+    // make the host discard its incremental fragment-height measurement.
+    finishTextChange(layoutAlreadyInvalidated: layoutRevision != priorLayoutRevision)
     if let observer {
       let afterSelection = selectedRange()
       let afterRect = caretSelectionRect(for: afterSelection) ?? .zero
@@ -3137,7 +3154,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         })
       syncTables(in: range)
       sanitizeTypingAttributes()
-      reconcileTrailingSentinel()
+      reconcileTrailingSentinel(invalidatedThroughEOF: range.map {
+        NSMaxRange($0) >= HaruBlockSentinel.logicalLength(of: storage)
+      } ?? false)
       needsDisplay = true
       installRenderObjects(in: storage, baseFont: baseFont, range: range)
       return
@@ -3233,6 +3252,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func didChangeText() {
+    finishTextChange(layoutAlreadyInvalidated: false)
+  }
+
+  private func finishTextChange(layoutAlreadyInvalidated: Bool) {
     hideCodeBlockOverlay()
     if replay != nil { return }
     if projection.session.composition.isComposing {
@@ -3267,9 +3290,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         alreadyPainted || (transaction.owner == .native && (splitsBodyTerminator(span, in: storage)
           || Formatting.isOrdinaryBodyProseEdit(span, in: storage)))
       {
-        bumpLayoutRevision()
+        if !layoutAlreadyInvalidated { bumpLayoutRevision() }
         sanitizeTypingAttributes()
-        reconcileTrailingSentinel()
+        reconcileTrailingSentinel(invalidatedThroughEOF: NSMaxRange(span) >= HaruBlockSentinel.logicalLength(of: storage))
       } else {
         let dirty = replayPaintSpan ?? span
         refreshFormatting((string as NSString).lineRange(for: dirty))

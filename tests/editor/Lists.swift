@@ -1819,6 +1819,32 @@ struct Lists {
       precondition(editor.geometry.visualLine(at: boundary)?.range.location == boundary)
     }
 
+    // A formatted replacement owns one layout revision. The fitted host
+    // can then use layoutChange to measure just the affected paragraphs.
+    do {
+      let editor = NativeTextSystem.makeEditor()
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+      editor.loadRich("one\ntwo", runs: [], embeds: [])
+      let revision = editor.layoutRevision, serial = editor.layoutEditSerial
+      editor.replaceRich(NSRange(location: 1, length: 1), with: NSAttributedString(string: "XYZ"))
+      precondition(editor.layoutRevision == revision + 1)
+      // TextKit can widen the edited range to include neighboring attributes.
+      let change = editor.layoutChange(since: serial)
+      precondition(change.map { $0.new.location <= 1 && NSMaxRange($0.new) >= 4 &&
+        $0.new.length - $0.old.length == 2 } == true,
+        "Expected one measured replacement, got \(String(describing: change)) at \(serial) -> \(editor.layoutEditSerial)")
+    }
+
+    do {
+      let editor = NativeTextSystem.makeEditor()
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+      editor.loadRich("one\ntwo", runs: [], embeds: [])
+      let revision = editor.layoutRevision
+      editor.replaceRich(NSRange(location: 7, length: 0), with: NSAttributedString(string: "\n"))
+      precondition(HaruBlockSentinel.hasSentinel(in: editor.textStorage!))
+      precondition(editor.layoutRevision == revision + 1, "The same edit invalidated the final row twice")
+    }
+
     // Local text geometry survives a scrolled host, nonzero inset and wrapping.
     do {
       let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 180, height: 90))
