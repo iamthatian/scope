@@ -1,4 +1,4 @@
-#if TASKS
+#if TASKS && os(macOS)
   import SwiftUI
 
   struct TaskOrderControls: View {
@@ -13,7 +13,7 @@
         HaruSelectionOption(id: "duration", title: "Duration"),
         HaruSelectionOption(id: "modified", title: "Modified"),
       ]
-      TaskDisplaySelect(
+      TaskOrderSelect(
         label: "Sort by",
         selection: sort,
         options: sortOptions,
@@ -28,7 +28,7 @@
             title: Kind.tasks.groupingDisplayName(mode)
           )
         }
-      TaskDisplaySelect(
+      TaskOrderSelect(
         label: "Group by",
         selection: grouping,
         options: groupOptions,
@@ -37,35 +37,28 @@
     }
   }
 
-  struct TaskListDisplay: View {
-    @ObservedObject var w: TaskList
+  struct TaskOrderSelect<ID: Hashable>: View {
+    let label: LocalizedStringResource
+    let selection: ID
+    let options: [HaruSelectionOption<ID>]
+    let popoverID: String
+    let onSelect: (ID) -> Void
 
     var body: some View {
-      VStack(alignment: .leading, spacing: HaruMetrics.Display.sectionSpacing) {
-        VStack(spacing: HaruMetrics.Display.rowSpacing) {
-          TaskOrderControls(sort: Binding(get: { w.filter.sort }, set: w.setSort),
-            grouping: Binding(get: { w.filter.grouping }, set: w.setGrouping))
-
-          if w.currentListHasChildren {
-            HaruSwitch(title: "Include sublists", isOn: $w.includeSublists, scale: .compact)
-          }
-          if w.scope == .all && w.group.isEmpty {
-            HaruSwitch(title: "Nested subtasks", isOn: $w.nestSubtasksInList, scale: .compact)
-          }
-          let hasHabits = w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty
-          if hasHabits {
-            HaruSwitch(title: "Show habits", isOn: $w.showHabits, scale: .compact)
-          }
-          if !w.group.isEmpty || w.scope == .today || (hasHabits && w.showHabits) {
-            HaruSwitch(title: "Show completed", isOn: $w.showCompletedInList, scale: .compact)
-          }
-        }
-
-        ForEach(TaskPropertyKey.listGroups.indices, id: \.self) { index in
-          let group = TaskPropertyKey.listGroups[index]
-          TaskPropertyVisibility(title: LocalizedStringKey(group.title), selection: $w.listProperties, keys: group.keys)
-        }
+      HStack(spacing: 0) {
+        Text(label)
+          .font(HaruTypography.compactControl)
+          .foregroundStyle(HaruColors.textPrimary)
+          .accessibilityHidden(true)
+        Spacer(minLength: 8)
+        HaruSelect(
+          label: String(localized: label), selection: selection, options: options,
+          variant: .inline, scale: .compact, popoverID: popoverID,
+          tooltipPolicy: .whenTruncated, chevron: .down, allowNesting: true,
+          onSelect: onSelect
+        )
       }
     }
   }
+
 #endif

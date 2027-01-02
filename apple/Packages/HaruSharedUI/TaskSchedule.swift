@@ -26,31 +26,6 @@ extension TaskList {
   }
 }
 
-struct ScheduleDisplay: View {
-  @ObservedObject var w: TaskList
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HaruPropertyRow(label: "Group by", labelWidth: 72) {
-        HaruSelect(label: "Group by", selection: w.scheduleGrouping,
-          options: ["None", "List", "Section", "Status", "Priority"].map {
-            HaruSelectionOption(id: $0, title: $0)
-          }, variant: .subtle, scale: .compact, popoverID: "schedule-group", expand: true,
-          allowNesting: true) { w.scheduleGrouping = $0 }
-      }
-      HaruPropertyRow(label: "Scale", labelWidth: 72) {
-        let options = [HaruSelectionOption<Double?>(id: nil, title: "Default")]
-          + ScheduleZoom.allCases.map { HaruSelectionOption<Double?>(id: Double($0.rawValue), title: $0.title) }
-        HaruSelect(label: "Scale", selection: w.timelineScale, options: options,
-          variant: .subtle, scale: .compact, popoverID: "schedule-scale", expand: true,
-          allowNesting: true) { w.timelineScale = $0 }
-      }
-      HaruSwitch(title: "Color by list", isOn: $w.timelineColors, scale: .compact)
-      HaruSwitch(title: "Show completed", isOn: $w.timelineCompleted, scale: .compact)
-      HaruSwitch(title: "Shade weekends", isOn: $w.timelineWeekends, scale: .compact)
-    }
-  }
-}
-
 struct TaskSchedule: View {
   @ObservedObject var w: TaskList
   let open: (Todo) -> Void

@@ -1272,6 +1272,10 @@ enum Scope: String, CaseIterable {
     }
   }
 
+  var displayLayouts: [TaskLayout] {
+    [TaskLayout.list, .board, .calendar, .timeline, .matrix, .graph].filter { supported($0) }
+  }
+
   private func supported(_ value: TaskLayout) -> Bool {
     #if os(iOS)
       if value == .calendar { return false }

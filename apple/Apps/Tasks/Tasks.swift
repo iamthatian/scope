@@ -150,7 +150,6 @@ struct Product: View {
     }
 
     @SwiftUI.State private var paneID = UUID()
-    @SwiftUI.State private var showFilterPopover = false
     @SwiftUI.State private var habitAnchor = Date()
     private var viewTitle: String {
       if w.paneLayout == .projects { return String(localized: "Projects") }
@@ -199,7 +198,7 @@ struct Product: View {
         .taskWorkingSurface(inset: showNavigation)
       } else {
         VStack(alignment: .leading, spacing: 0) {
-          if w.paneLayout == .list && w.graphFocus == nil && !w.isHabitScope && w.scope != .trash {
+          if w.usesCollectionToolbar {
             Color.clear.frame(height: TaskHeaderMetrics.navigation)
           } else {
           // Minimal edge-anchored window chrome — no background, no connecting bar, no divider.
@@ -284,27 +283,6 @@ struct Product: View {
                     .foregroundStyle(.secondary)
                     .haruTooltip("Open weekly review")
                   }
-                } else if w.scope != .trash && w.paneLayout != .projects {
-                  if !w.showingOverview {
-                    HStack(spacing: 0) {
-                      TaskFilterButton(w: w, showFilterPopover: $showFilterPopover)
-                      .background {
-                        TaskCommandAnchor { event, modifiers in
-                          guard w.ownsKeyboard, event.charactersIgnoringModifiers?.lowercased() == "f",
-                            modifiers.isEmpty || modifiers == .shift, !showFilterPopover,
-                            w.paletteMode == nil, w.panel == nil, w.editingRowID == nil,
-                            !w.composer.isPresented, !w.inlineSubtaskComposer.isPresented
-                          else { return false }
-                          w.pendingChord = nil
-                          if modifiers == .shift { w.clearFilterCriteria() }
-                          else { showFilterPopover = true }
-                          return true
-                        }
-                      }
-                      .padding(.leading, 2)
-                      TaskDisplayButton(w: w)
-                    }
-                  }
                 }
               }
               }
@@ -372,19 +350,17 @@ struct Product: View {
               .padding(.bottom, w.paneLayout == .graph ? 0 : 16)
               .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-              // The chrome reports only its available rectangle. The window
-              // owns the controls, rendering, input and lifetime of each pane.
               Color.clear
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("taskWorkspace")) } action: { rect in
-                  w.taskWindow?.place(w, in: rect, owner: paneID)
-                }
-                .onDisappear { w.taskWindow?.remove(w, owner: paneID) }
             }
           }
           }
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("taskWorkspace")) } action: { rect in
+          w.taskWindow?.place(w, in: rect, owner: paneID)
+        }
+        .onDisappear { w.taskWindow?.remove(w, owner: paneID) }
         .background(
           Color.clear
             .contentShape(Rectangle())

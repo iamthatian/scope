@@ -5,6 +5,57 @@
     import AppKit
   #endif
 
+  struct SubtaskPropertyVisibility: View {
+    let title: LocalizedStringKey
+    @Binding var selection: Set<TaskPropertyKey>
+    var keys: [TaskPropertyKey] = TaskPropertyKey.displayKeys
+
+    private func chipTitle(_ key: TaskPropertyKey) -> String {
+      switch key {
+      case .identifier: "ID"
+      case .created: String(localized: "Created")
+      default: key.title
+      }
+    }
+
+    private func binding(_ key: TaskPropertyKey) -> Binding<Bool> {
+      Binding(get: { selection.contains(key) }) { visible in
+        if visible { selection.insert(key) } else { selection.remove(key) }
+      }
+    }
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 8) {
+        Text(title).font(HaruTypography.sectionCaption).foregroundStyle(.secondary)
+        TaskPropertyFlowLayout(spacing: 5, lineSpacing: 5) {
+          ForEach(keys, id: \.self) { key in
+            Toggle(isOn: binding(key)) {
+              Text(chipTitle(key))
+            }
+            .toggleStyle(SubtaskPropertyChipStyle())
+          }
+        }
+      }
+    }
+  }
+
+  private struct SubtaskPropertyChipStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+      Button { configuration.isOn.toggle() } label: {
+        configuration.label.font(HaruTypography.compactControl)
+          .padding(.horizontal, 9).frame(height: 24)
+          .foregroundStyle(configuration.isOn ? HaruColors.textPrimary : HaruColors.textSecondary)
+          .background(configuration.isOn ? HaruColors.surfaceSelected : Color.clear, in: Capsule())
+          .overlay { if !configuration.isOn { Capsule().strokeBorder(HaruColors.borderSubtle) } }
+          .contentShape(Capsule())
+      }
+      .buttonStyle(.plain)
+      .accessibilityRepresentation {
+        Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+      }
+    }
+  }
+
   // MARK: - Subtask Display Preferences (Persisted separately from main task list)
 
   enum SubtaskOrdering: String, CaseIterable, Codable {
@@ -120,7 +171,7 @@
 
         Divider().overlay(HaruColors.borderSubtle)
 
-        TaskPropertyVisibility(
+        SubtaskPropertyVisibility(
           title: "Display properties",
           selection: $prefs.visibleProperties,
           keys: SubtaskDisplayPreferences.configurableKeys

@@ -2,6 +2,14 @@
 
 > Authoritative design reference for Haru’s shared native structured rich-text editor (Tasks, Notes, Journal) across macOS (AppKit / TextKit 2) and iOS/iPadOS (UIKit / TextKit 2), backed by Rust + Loro.
 
+See the [native editor behavior audit](EDITOR_BEHAVIOR_AUDIT.md) for recording evidence, comparisons with ProseMirror and Tiptap, and proposed interaction tests.
+
+The [native selection migration](EDITOR_SELECTION.md) covers phases 0–4, including TextKit painting, selection tracking, media controls, mixed formatting and platform acceptance checks.
+
+See the proposed [attachment runtime](EDITOR_ATTACHMENTS.md) and [transaction and extension contracts](EDITOR_REFACTOR_PLAN.md#transaction-and-extension-contracts) for the staged V3 integration.
+
+The [V3 migration gates](EDITOR_REFACTOR_PLAN.md#v3-migration-gates) distinguish current dispatch from target history ownership. See also [structural clipboard and transfer](EDITOR_CLIPBOARD.md).
+
 ## Core Product Decision
 
 **Haru is a continuous rich-text document editor with Linear-style contextual hover handles and Org-mode hierarchical section manipulation — not a permanent block-chrome editor.**
@@ -40,5 +48,5 @@ Empirically validated against `loro 1.21.3`:
 - **Rust persistent editing session (`crates/haru-replica/src/editor_session.rs`):**
   - `EditorSession` over a long-lived `LoroDoc` + scoped `UndoManager`: semantic transactions with origin/intent/history policy, selection bookmarks, explicit groups, 500 ms coalescing policy, `field:`/`system:` origin exclusion, selective local undo/redo across remote imports, and randomized undo-all/redo-all property verification.
 - **Swift native bridge (`apple/Packages/HaruDocument/`):**
-  - `BlockSchema.swift` (V3 `EditingRole` + `PresentationCapabilities`), `BlockSelection`, `BlockSearchIndex`, `BlockViewProjection.swift` (`HaruBlockSentinel`), `BlockDropResolver.swift`, `BlockCommands.swift`, `EditorProjection.swift`, `EditorTransaction.swift`, `EditorHistory.swift` (typed semantic operations, grouping policy, selection bookmarks, authoritative undo/redo stacks, `EditorUndoManagerBridge`).
-  - `ListTextView.swift` (macOS) and `MobileWriting.swift` (iOS) both record edits through `EditorHistory` with shared intent/policy semantics; native undo managers are bridged, not independent history owners.
+  - `BlockSchema.swift` (V3 `EditingRole` + `PresentationCapabilities`), `BlockSelection`, `BlockSearchIndex`, `BlockViewProjection.swift` (`HaruBlockSentinel`), `BlockDropResolver.swift`, `BlockCommands.swift`, `EditorProjection.swift`, `EditorTransaction.swift`, `EditorHistory.swift` (typed semantic operations, grouping policy, selection bookmarks, native payload ledger ordered by Rust history IDs, `EditorUndoManagerBridge`).
+  - `HaruEditor/ListTextView.swift` and `HaruSharedUI/MobileWriting.swift` route native edits through `EditorHistory` and the system undo bridge. Native sessions currently exclude editor origins from Loro undo via `use_native_history()`. The persistent session capabilities above describe a separate mode.

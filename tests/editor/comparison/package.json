@@ -1,0 +1,10 @@
+{
+  "name": "haru-editor-comparison",
+  "private": true,
+  "dependencies": {
+    "@tiptap/core": "3.35.4",
+    "@tiptap/pm": "3.35.4",
+    "@tiptap/starter-kit": "3.35.4",
+    "jsdom": "26.1.0"
+  }
+}

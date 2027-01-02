@@ -41,6 +41,7 @@
     }
   }
 
+  #if os(iOS)
   struct TaskDisplayButton: View {
     @ObservedObject var w: TaskList
     @SwiftUI.State private var showing = false
@@ -53,38 +54,10 @@
       .buttonStyle(.plain)
       .haruTooltip(command: .display)
       .haruAnchoredPopover(id: "tasks-display", isPresented: $showing) {
-        #if os(iOS)
           ViewThatFits(in: .vertical) {
             TaskDisplayPopover(w: w).fixedSize(horizontal: false, vertical: true)
             ScrollView { TaskDisplayPopover(w: w) }
           }
-        #else
-          TaskDisplayPopover(w: w)
-        #endif
-      }
-    }
-  }
-
-  struct TaskDisplaySelect<ID: Hashable>: View {
-    let label: LocalizedStringResource
-    let selection: ID
-    let options: [HaruSelectionOption<ID>]
-    let popoverID: String
-    let onSelect: (ID) -> Void
-
-    var body: some View {
-      HStack(spacing: 0) {
-        Text(label)
-          .font(HaruTypography.compactControl)
-          .foregroundStyle(HaruColors.textPrimary)
-          .accessibilityHidden(true)
-        Spacer(minLength: 8)
-        HaruSelect(
-          label: String(localized: label), selection: selection, options: options,
-          variant: .inline, scale: .compact, popoverID: popoverID,
-          tooltipPolicy: .whenTruncated, chevron: .down, allowNesting: true,
-          onSelect: onSelect
-        )
       }
     }
   }
@@ -92,33 +65,46 @@
   struct TaskDisplayPopover: View {
     @ObservedObject var w: TaskList
 
-    private var layoutOptions: [HaruSegmentedControl<TaskLayout>.Segment] {
-      var layouts: [TaskLayout] = [.list, .board, .timeline, .matrix, .graph]
-      #if os(macOS)
-        layouts.insert(.calendar, at: 2)
-      #endif
-      if !w.supportsTimeline { layouts.removeAll { $0 == .timeline } }
-      return layouts.map { layout in
-        .init(layout, title: layout.rawValue, systemImage: layout.icon)
-      }
-    }
-
     var body: some View {
+      let configuration = TaskDisplayConfiguration(w)
+      let segments = configuration.layouts.map { layout in
+        HaruSegmentedControl<TaskLayout>.Segment(layout, title: layout.rawValue, systemImage: layout.icon)
+      }
       VStack(alignment: .leading, spacing: HaruMetrics.Display.sectionSpacing) {
-        HaruSegmentedControl(segments: layoutOptions, selection: $w.layout, expand: true, iconOnly: true)
+        HaruSegmentedControl(segments: segments, selection: $w.layout, expand: true, iconOnly: true)
           .accessibilityElement(children: .contain)
           .accessibilityLabel("Layout")
-        switch w.layout {
-        case .list: TaskListDisplay(w: w)
-        case .board: TaskBoardDisplay(w: w)
-        case .timeline: ScheduleDisplay(w: w)
-        default: EmptyView()
+        if !configuration.rows.isEmpty {
+          VStack(spacing: configuration.layout == .timeline ? 10 : HaruMetrics.Display.rowSpacing) {
+            ForEach(configuration.rows) { row in
+              switch row {
+              case .choice(let key, let label, let selection, let options):
+                HStack {
+                  Text(label).font(HaruTypography.compactControl).accessibilityHidden(true)
+                  Spacer(minLength: 8)
+                  HaruSelect(label: label, selection: selection,
+                    options: options.map { HaruSelectionOption(id: $0.action, title: $0.title) },
+                    variant: configuration.layout == .timeline ? .subtle : .inline, scale: .compact,
+                    popoverID: "tasks-display-" + key.rawValue, allowNesting: true,
+                    onSelect: { w.applyDisplay($0) })
+                }
+              case .toggle(let key, let label, let value):
+                Toggle(label, isOn: Binding(get: { value }, set: { w.applyDisplay(.toggle(key, $0)) }))
+                  .toggleStyle(HaruSwitchStyle(scale: .compact))
+              }
+            }
+          }
+        }
+        ForEach(configuration.groups, id: \.keys) { group in
+          SubtaskPropertyVisibility(title: LocalizedStringKey(group.title),
+            selection: configuration.layout == .list ? $w.listProperties : $w.boardProperties, keys: group.keys)
         }
       }
       .padding(15)
       .frame(width: 316)
     }
   }
+  #endif
 
   enum ReviewView: String, CaseIterable, Identifiable {
     case matrix = "Eisenhower matrix"

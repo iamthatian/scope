@@ -16,6 +16,12 @@ enum HaruMetrics {
   }
 
   enum Display {
+    static let width: CGFloat = 316
+    static let padding: CGFloat = 15
+    static let rowHeight: CGFloat = 28
+    static let chipHeight: CGFloat = 24
+    static let chipSpacing: CGFloat = 5
+    static let selectorInset: CGFloat = 3
     static let rowSpacing: CGFloat = 3
     static let sectionSpacing: CGFloat = 16
   }

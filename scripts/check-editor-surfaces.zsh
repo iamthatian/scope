@@ -7,7 +7,11 @@ mkdir -p build/modules build/editor-phase
 dir=$(mktemp -d build/editor-phase/check.XXXXXX)
 export HARU_TEST_DIR=$(mktemp -d /tmp/haru-editor-check.XXXXXX)
 mkdir "$dir/src"
-cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift tests/ux/EditorSurfaces.swift "$dir/src/"
+fixture=tests/ux/EditorSurfaces.swift
+if [[ ${HARU_EDITOR_COMPARISON:-0} == 1 && $# == 0 ]]; then
+  fixture=tests/editor/comparison/Native.swift
+fi
+cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift "$fixture" "$dir/src/"
 if (( $# == 0 )); then
   cp apple/Packages/{HaruUI,HaruEditor}/*.swift apple/Apps/Tasks/*.swift "$dir/src/"
   flags=()

@@ -670,6 +670,7 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
+				"$(SRCROOT)/../assets/tasks.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
 				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",
@@ -689,6 +690,7 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
+				"$(SRCROOT)/../assets/notes.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
 				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",
@@ -708,6 +710,7 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
+				"$(SRCROOT)/../assets/journal.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
 				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",

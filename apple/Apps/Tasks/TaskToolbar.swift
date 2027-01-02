@@ -55,7 +55,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   }
   required init?(coder: NSCoder) { fatalError() }
   override func viewWillMove(toWindow next: NSWindow?) {
-    if next == nil { clock?.invalidate(); clock = nil; popup?.close(); panel?.close() }
+    if next == nil { clock?.invalidate(); clock = nil; dismissConfiguration(.windowClosed) }
     super.viewWillMove(toWindow: next)
   }
 
@@ -110,6 +110,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
 
   private func placeSeparator(at x: CGFloat) -> CGFloat {
     let img: NSImageView
+    display.update()
     if usedSeparators < separators.count {
       img = separators[usedSeparators]
     } else {
@@ -256,7 +257,9 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     } else if !hideSecondaryTools {
       button("display", "Display", "slider.horizontal.3", "", take(34), 34,
         active: displayPresented, pill: true) { bar, b in
-        bar.showPopover(TaskDisplayPopover(w: bar.w), from: b)
+        bar.popup?.close()
+        bar.panel?.close()
+        bar.display.toggle(from: b)
       }
       let filters = w.filterConditions
       let filterWidth: CGFloat = filters.isEmpty ? 42 : 64
@@ -397,10 +400,12 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
       }
     }
     for (id, b) in buttons where !used.contains(id) {
-      if configurationAnchor === b { dismissConfiguration() }
+      if configurationAnchor === b { popup?.close() }
+      if display.anchor === b { display.dismiss(.anchorUnavailable) }
       b.isHidden = true
     }
     for (id, b) in headerButtons where !usedHeaders.contains(id) { b.isHidden = true }
+    display.update()
     if usedSeparators < separators.count {
       for i in usedSeparators..<separators.count { separators[i].isHidden = true }
     }
@@ -417,14 +422,14 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   }
 
   private func menu(_ actions: [BoardAction], _ b: NSView, search: String? = nil) {
+    display.dismiss(.competingPresentation)
     panel?.close()
     panel = BoardPanel(actions: actions, width: HaruMetrics.Menu.width, search: search)
     panel?.show(from: b, rect: b.bounds)
   }
   private weak var configurationAnchor: NSView?
-  private var displayPresented: Bool {
-    configurationAnchor != nil && configurationAnchor === buttons["display"] && popup?.isShown == true
-  }
+  private(set) lazy var display = TaskDisplayPresenter(model: w) { [weak self] in self?.refreshDisplayButton() }
+  private var displayPresented: Bool { display.isPresented }
 
   private func refreshDisplayButton() {
     if let button = buttons["display"] {
@@ -432,10 +437,13 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     }
   }
 
-  func dismissConfiguration() {
+  func dismissConfiguration(_ reason: TaskDisplayPresenter.DismissReason) {
+    display.dismiss(reason)
+    panel?.close()
     if configurationAnchor != nil { popup?.close() }
   }
   private func showPopover<V: View>(_ content: V, from b: NSView) {
+    display.dismiss(.competingPresentation)
     let toggleOff = configurationAnchor === b && popup?.isShown == true
     popup?.close()
     if toggleOff { return }
@@ -506,7 +514,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     prompt.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { save(field.stringValue) } }
   }
   private func filters(_ b: BoardButton) {
-    showPopover(TaskFilterPopover(w: w) { [weak self] in self?.dismissConfiguration() }, from: b)
+    showPopover(TaskFilterPopover(w: w) { [weak self] in self?.popup?.close() }, from: b)
   }
 
   private func focusTime() -> String {

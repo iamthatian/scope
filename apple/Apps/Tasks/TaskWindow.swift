@@ -10,7 +10,14 @@ import SwiftUI
 
 extension TaskFocusAnchor { var interactionID: AnyHashable? { focusTaskID } }
 
-/// AppKit owns the toolbar and all three task surfaces in each pane.
+extension TaskList {
+  var usesCollectionToolbar: Bool {
+    graphFocus == nil && !isHabitScope && scope != .sessionHistory && scope != .trash
+      && paneLayout != .overview && paneLayout != .projects
+  }
+}
+
+/// The workspace owns chrome even when SwiftUI supplies the renderer.
 final class TaskWindowContent: NSView {
   let workspace: TaskList
   private let chrome: NSView
@@ -24,6 +31,7 @@ final class TaskWindowContent: NSView {
 
   @MainActor private final class Pane {
     weak var model: TaskList?
+    var bounds = CGRect.zero
     var rect = CGRect.zero
     var owner: UUID?
     var board: BoardRoot?
@@ -102,7 +110,7 @@ final class TaskWindowContent: NSView {
     let previous = pane.rect
     let surface = pane.current
     pane.owner = owner
-    pane.rect = rect
+    pane.bounds = rect
     refresh(w)
     // The native task surface lives underneath the SwiftUI split view.
     // Match its slide without rerunning list layout for intermediate widths.
@@ -117,7 +125,7 @@ final class TaskWindowContent: NSView {
   func remove(_ w: TaskList, owner: UUID) {
     let key = ObjectIdentifier(w)
     guard let pane = panes[key], pane.owner == owner else { return }
-    pane.toolbar?.dismissConfiguration()
+    pane.toolbar?.dismissConfiguration(.paneClosed)
     pane.mode = nil
     pane.discardInactive()
     pane.toolbar?.removeFromSuperview()
@@ -156,6 +164,7 @@ final class TaskWindowContent: NSView {
     if !pane.observingRows {
       pane.observingRows = true
       withObservationTracking {
+        _ = w.layout
         _ = w.selecting
         _ = w.selection
         _ = w.foldedSections
@@ -167,8 +176,33 @@ final class TaskWindowContent: NSView {
       }
     }
     let show = w.ready && w.graphFocus == nil && (w.selected == nil || w.selecting)
-      && !pane.rect.isEmpty && !Privacy.shared.locked
-    let next: TaskLayout? = show ? (w.isHistory || w.scope == .trash ? .list : w.layout) : nil
+      && !pane.bounds.isEmpty && !Privacy.shared.locked
+    let header = pane.bounds.divided(atDistance: TaskHeaderMetrics.navigation, from: .minYEdge)
+    pane.rect = header.remainder.divided(atDistance: w.canUseViews ? TaskHeaderMetrics.strip : 0, from: .minYEdge).remainder
+    refreshChrome(pane, w, header: header.slice, visible: show && w.usesCollectionToolbar)
+    let layout: TaskLayout = w.isHistory || w.scope == .trash ? .list : w.layout
+    let native = show && !w.isHabitScope && w.scope != .sessionHistory
+      && (w.scope != .trash || !w.group.isEmpty) && [.list, .board, .matrix].contains(layout)
+    refreshRenderer(pane, w, next: native ? layout : nil)
+  }
+
+  private func refreshChrome(_ pane: Pane, _ w: TaskList, header: CGRect, visible: Bool) {
+    if visible {
+      let toolbar = pane.toolbar ?? TaskToolbar(w: w, owner: workspace)
+      if pane.toolbar == nil {
+        pane.toolbar = toolbar
+        addSubview(toolbar, positioned: .below, relativeTo: chrome)
+      }
+      toolbar.isHidden = false
+      if toolbar.frame != header { toolbar.frame = header }
+      toolbar.update()
+    } else {
+      pane.toolbar?.dismissConfiguration(Privacy.shared.locked ? .privacyLocked : .destinationChanged)
+      pane.toolbar?.isHidden = true
+    }
+  }
+
+  private func refreshRenderer(_ pane: Pane, _ w: TaskList, next: TaskLayout?) {
     let open: (Todo) -> Void = { [weak w] row in
       w?.highlighted = nil
       w?.selected = row.id
@@ -180,28 +214,16 @@ final class TaskWindowContent: NSView {
         if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: old) {
           window?.makeFirstResponder(nil)
         }
+        old.isHidden = true
         old.setFrameOrigin(CGPoint(x: -old.frame.width, y: 0))
         old.setAccessibilityChildren([])
       }
       pane.mode = next
+      pane.current?.isHidden = false
       pane.current?.setAccessibilityChildren(nil)
     }
-    guard let next, [.list, .matrix, .board].contains(next) else {
-      pane.toolbar?.dismissConfiguration()
-      pane.toolbar?.isHidden = true
-      return
-    }
+    guard let next else { return }
     pane.prepareIfIdle(w)
-    if w.scope != .trash && !w.isHabitScope && w.scope != .sessionHistory {
-      let toolbar = pane.toolbar ?? TaskToolbar(w: w, owner: workspace)
-      if pane.toolbar == nil {
-        pane.toolbar = toolbar
-        addSubview(toolbar, positioned: .below, relativeTo: chrome)
-      }
-      toolbar.isHidden = false
-      toolbar.frame = CGRect(x: pane.rect.minX, y: 0, width: pane.rect.width, height: TaskHeaderMetrics.navigation)
-      toolbar.update()
-    } else { pane.toolbar?.dismissConfiguration(); pane.toolbar?.isHidden = true }
     let style = BoardStyle(
       displayScale: window?.backingScaleFactor ?? 2,
       dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
@@ -307,11 +329,11 @@ final class TaskWindowContent: NSView {
       }
     }
     let w = workspace.activePane
-    guard let pane = panes[ObjectIdentifier(w)], pane.mode != nil, w.ownsKeyboard,
+    guard let pane = panes[ObjectIdentifier(w)], pane.toolbar?.isHidden == false || pane.mode != nil, w.ownsKeyboard,
       w.panel == nil, w.editingRowID == nil, !w.searchActive else { return false }
     if [36, 48, 49].contains(event.keyCode),
       window.firstResponder is AppKitTaskCell || window.firstResponder is NSButton { return false }
-    if pane.toolbar?.handleKey(event) == true { return true }
+    if pane.toolbar?.isHidden == false, pane.toolbar?.handleKey(event) == true { return true }
     return pane.mode == .list && w.handleKey(event)
   }
 
