@@ -61,8 +61,8 @@ import SwiftUI
         let distance = hypot(current.x - start.x, current.y - start.y)
         guard distance >= 5 else { return }
         dragging = true
+        onMove?(current, false)
       }
-      onMove?(current, false)
     }
 
     override func mouseUp(with event: NSEvent) {

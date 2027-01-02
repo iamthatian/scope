@@ -73,7 +73,7 @@ import SwiftUI
     let rows = Array(model.visible.prefix(2))
     precondition(rows.count == 2)
     let dates = Dictionary(uniqueKeysWithValues: rows.map { ($0.id.uuidString, TaskDate(tomorrow)) })
-    precondition(model.change(rows, "schedule", .taskDates(dates)))
+    precondition(model.change(rows, "schedule", .taskDates(dates)), model.error ?? "Failed to schedule fixture")
     func settle() {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
       window.contentView?.layoutSubtreeIfNeeded()
@@ -126,10 +126,13 @@ import SwiftUI
     NSApplication.shared.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
     UserDefaults.standard.set(false, forKey: "TaskSidebarVisible")
+    // Seed the editor content durably. A live body binding can leave a draft
+    // that blocks the schedule commands later in this fixture.
+    let body = String(repeating: "Planning and interaction design for the document editor. ", count: 18)
+    try! TaskAccess.create([Todo(title: "Consolidated planning and interaction design", body: body, revision: 1)])
     let model = AppModel()
     precondition(model.ready)
     model.browse(.inbox)
-    model.create("Consolidated planning and interaction design")
     model.layout = .list
     model.selected = nil
     model.highlighted = nil
@@ -197,7 +200,6 @@ import SwiftUI
     for detail in [false, true] {
       if detail {
         let row = model.visible.first!
-        model.binding(row, \.body).wrappedValue = String(repeating: "Planning and interaction design for the document editor. ", count: 18)
         model.selected = row.id
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
         guard let text = editor(in: desktop) else { fatalError("Missing task editor") }

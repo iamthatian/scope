@@ -640,6 +640,36 @@ import UIKit
       precondition(editor.projection.session.revision == revision + 1)
       precondition(editor.selectedRange().location == trigger.location + 2)
     }
+    for value in ["/heading1", "first\n/heading1\nnext"] {
+      editor.loadRich(value, runs: [], embeds: [])
+      let trigger = (value as NSString).range(of: "/heading1")
+      editor.setSelectedRange(NSRange(location: NSMaxRange(trigger), length: 0))
+      let picker = EditorSuggestions()
+      picker.selection = { (editor.string, editor.selectedRange()) }
+      picker.insertRich = { range, action, _ in
+        precondition(action?.marker == "# ")
+        editor.executeSlashStyle(action!, replacing: range)
+      }
+      picker.willEdit(NSRange(location: trigger.location, length: 0), replacement: "/")
+      picker.willEdit(NSRange(location: trigger.location + 1, length: 0), replacement: "heading1")
+      picker.changed()
+      precondition(picker.handle(.accept))
+      let storage = editor.textStorage!
+      precondition(editor.selectedRange().location == trigger.location)
+      precondition(storage.attribute(RichRun.key("heading"), at: trigger.location, effectiveRange: nil) as? String == "1")
+      editor.sanitizeTypingAttributes()
+      precondition(editor.typingAttributes[RichRun.key("heading")] as? String == "1")
+      editor.deleteBackward(nil)
+      precondition(editor.selectedRange().location == trigger.location)
+      precondition(storage.attribute(RichRun.key("heading"), at: trigger.location, effectiveRange: nil) == nil)
+      precondition(editor.typingAttributes[RichRun.key("heading")] == nil)
+      editor.undo(nil)
+      precondition(storage.attribute(RichRun.key("heading"), at: trigger.location, effectiveRange: nil) as? String == "1")
+      editor.insertText("Title", replacementRange: editor.selectedRange())
+      precondition(storage.attribute(RichRun.key("heading"), at: trigger.location, effectiveRange: nil) as? String == "1")
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(RichDocument.insertionContext(in: storage, at: editor.selectedRange().location) == .body)
+    }
     let otherHistory = EditorHistory()
     let firstProjection = EditorProjection()
     let otherProjection = EditorProjection()
@@ -801,13 +831,12 @@ import UIKit
       15: CGRect(x: 0, y: 190, width: 400, height: 20),
     ]
     let sourceBlock = NSRange(location: 13, length: 2) // "\u{fffc}\n"
-    // Hovering anywhere in the big gap between Alpha (0..20) and Beta (50..70) — across 2 empty newlines —
-    // must resolve to ONE single canonical drop gap!
+    // Without layout for intermediate lines, use the nearest measured neighbors.
     let gapTop = BlockDropResolver.resolveDropGap(at: 25, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
     let gapMid = BlockDropResolver.resolveDropGap(at: 35, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
     let gapBot = BlockDropResolver.resolveDropGap(at: 48, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
     precondition(gapTop != nil && gapTop == gapMid && gapMid == gapBot,
-      "Empty lines between blocks must collapse to one single drop gap")
+      "Unmeasured lines must not invent guide geometry")
     // Hovering immediately before or after the dragged source block itself must be a no-op (nil).
     let noOpBefore = BlockDropResolver.resolveDropGap(at: 75, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
     let noOpAfter = BlockDropResolver.resolveDropGap(at: 185, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
@@ -839,8 +868,17 @@ import UIKit
     ]
     let blankGap1 = BlockDropResolver.resolveDropGap(at: 25, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
     let blankGap2 = BlockDropResolver.resolveDropGap(at: 45, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
-    precondition(blankGap1 != nil && blankGap1 == blankGap2 && blankGap1?.insertionOffset == 8,
-      "Blank lines must collapse to one insertion gap before the following block: got \(String(describing: blankGap1)) / \(String(describing: blankGap2))")
+    precondition(blankGap1?.insertionOffset == 6 && blankGap1?.guideY == 20)
+    precondition(blankGap2?.insertionOffset == 7 && blankGap2?.guideY == 40)
+    let trailing = NSAttributedString(string: "A\n\n\n")
+    let lastGap = BlockDropResolver.resolveDropGap(at: 55, sourceBlock: NSRange(location: 0, length: 2),
+      in: trailing, logicalLength: trailing.length) { range in
+        CGRect(x: 0, y: range.location == 0 ? 0 : (range.location - 1) * 20, width: 400, height: 20)
+      }
+    precondition(lastGap?.insertionOffset == 4 && lastGap?.guideY == 60)
+    let moved = BlockDropResolver.planMoveBlock(sourceBlock: NSRange(location: 0, length: 2),
+      to: 4, in: trailing, logicalLength: 4, newlineAttributes: [:])
+    precondition(moved?.content.string == "\n\nA\n")
 
     // Semantic drop resolution anchors to node IDs rather than raw text offsets.
     let semanticBlocks = [
@@ -852,6 +890,10 @@ import UIKit
       "alpha": CGRect(x: 0, y: 0, width: 400, height: 20),
       "beta": CGRect(x: 0, y: 60, width: 400, height: 20),
     ]
+    let measuredBlank = BlockDropResolver.resolveSemanticDropGap(
+      at: 25, sourceNodeID: nil, blocks: semanticBlocks,
+      rectForNode: { $0 == "blank" ? CGRect(x: 0, y: 20, width: 400, height: 40) : semanticRects[$0] })
+    precondition(measuredBlank?.targetNodeID == "blank" && measuredBlank?.guideY == 20)
     let semanticGap = BlockDropResolver.resolveSemanticDropGap(
       at: 35, sourceNodeID: nil, blocks: semanticBlocks, rectForNode: { semanticRects[$0] })
     precondition(semanticGap?.targetNodeID == "beta" && semanticGap?.placement == .before,
@@ -960,18 +1002,25 @@ import UIKit
       let layoutBefore = editor.layoutRevision
       let selectionBefore = editor.selectedRange()
 
-      func point(onLineAt offset: Int) -> NSPoint? {
+      func gutterPoint(onLineAt offset: Int) -> NSPoint? {
         guard let box = editor.blockBounds(for: NSRange(location: offset, length: 1), ensureLayout: true) else {
           return editor.caretSelectionRect(for: NSRange(location: offset, length: 0)).map {
-            NSPoint(x: $0.midX, y: $0.midY)
+            NSPoint(x: editor.textContainerOrigin.x - 1, y: $0.midY)
           }
         }
-        return NSPoint(x: box.midX, y: box.midY)
+        return NSPoint(x: editor.textContainerOrigin.x - 1, y: box.midY)
       }
 
       // Nonempty paragraph: one handle, correct native move range.
       let alphaRange = ns.range(of: "Alpha")
-      if let point = point(onLineAt: alphaRange.location) {
+      if let point = gutterPoint(onLineAt: alphaRange.location) {
+        let body = NSPoint(x: editor.textContainerOrigin.x + 20, y: point.y)
+        editor.updateMoveHandle(at: body)
+        precondition(editor.contextualGutterMode == nil, "Reading across text must leave the gutter quiet")
+        editor.updateMoveHandle(at: NSPoint(x: editor.textContainerOrigin.x + 4, y: point.y))
+        precondition(editor.contextualGutterMode == .move, "Approaching the left edge reveals the grip")
+        editor.updateMoveHandle(at: body)
+        precondition(editor.contextualGutterMode == nil, "Returning to text dismisses the grip")
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveHandleFrame != nil, "Nonempty paragraph must show a handle")
         precondition(editor.contextualGutterMode == .move)
@@ -989,19 +1038,19 @@ import UIKit
 
       // Empty paragraph: semantic node retained, no handle.
       let emptyLine = ns.range(of: "Alpha").location + alphaRange.length + 1 // after "Alpha\n" -> empty line
-      if let point = point(onLineAt: emptyLine) {
+      if let point = gutterPoint(onLineAt: emptyLine) {
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveHandleFrame == nil, "Empty paragraph must not show a handle")
       }
       // Whitespace-only paragraph: no handle.
       let spacesLine = ns.range(of: "   ").location
-      if let point = point(onLineAt: spacesLine) {
+      if let point = gutterPoint(onLineAt: spacesLine) {
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveHandleFrame == nil, "Whitespace-only paragraph must not show a handle")
       }
 
       // Heading: section source spans Heading + Heading body, stops at next H1.
-      if let point = point(onLineAt: headingRange.location) {
+      if let point = gutterPoint(onLineAt: headingRange.location) {
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveRange?.location == headingRange.location)
         precondition(NSMaxRange(editor.contextualMoveRange!) == nextHeadingRange.location,
@@ -1010,6 +1059,11 @@ import UIKit
           preconditionFailure("Heading must use MoveUnit.outlineSection source")
         }
       }
+
+      editor.movesHeadingSections = false
+      editor.updateMoveHandle(at: gutterPoint(onLineAt: headingRange.location)!)
+      precondition(editor.contextualMoveRange == ns.lineRange(for: headingRange))
+      editor.movesHeadingSections = true
 
       // Hover never changes view frame, layout revision, or selection.
       precondition(editor.frame == frameBefore && editor.layoutRevision == layoutBefore,
@@ -1033,16 +1087,50 @@ import UIKit
         "Insertion gutter must be exposed as an 'Insert block' accessibility button")
       precondition(editor.contextualMoveHandleFrame!.maxX < editor.textContainerOrigin.x,
         "The insertion control must remain outside the TextKit content lane")
+      func checkInsertionAnchor() {
+        editor.layoutSubtreeIfNeeded()
+        let caret = editor.caretSelectionRect(for: editor.selectedRange())!
+        precondition(editor.contextualGutterMode == .insert
+          && abs(editor.contextualMoveHandleFrame!.midY - caret.midY) <= 1,
+          "Insertion gutter detached from caret in \(editor.string.debugDescription)")
+        precondition(gutter?.layer?.animation(forKey: GutterMotion.key) == nil,
+          "Caret positioning must cancel in-flight hover travel")
+      }
+      checkInsertionAnchor()
       let insertionX = editor.contextualMoveHandleFrame!.midX
-      editor.updateMoveHandle(at: point(onLineAt: alphaRange.location)!)
+      editor.updateMoveHandle(at: gutterPoint(onLineAt: alphaRange.location)!)
       precondition(editor.contextualGutterMode == .move && editor.contextualMoveHandleFrame?.midX == insertionX)
       precondition(gutter?.accessibilityLabel() == "Move block",
         "The gutter accessibility label must follow its move action")
       editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
       precondition(editor.contextualGutterMode == .insert)
+      checkInsertionAnchor()
+      for _ in 0..<3 {
+        editor.updateMoveHandle(at: gutterPoint(onLineAt: alphaRange.location)!)
+        editor.updateMoveHandle(at: gutterPoint(onLineAt: headingRange.location)!)
+        editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
+        checkInsertionAnchor()
+      }
+      let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 90))
+      window.contentView!.addSubview(scroll)
+      editor.removeFromSuperview()
+      scroll.documentView = editor
+      window.makeFirstResponder(editor)
+      editor.setSelectedRange(NSRange(location: emptyLine, length: 0))
+      editor.updateMoveHandle(at: gutterPoint(onLineAt: alphaRange.location)!)
+      editor.updateMoveHandle(at: gutterPoint(onLineAt: headingRange.location)!)
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: 20))
+      precondition(scroll.contentView.bounds.minY > 0)
+      precondition(gutter?.layer?.animation(forKey: GutterMotion.key) == nil)
+      editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
+      checkInsertionAnchor()
+      scroll.documentView = nil
+      scroll.removeFromSuperview()
+      window.contentView!.addSubview(editor)
+      window.makeFirstResponder(editor)
       let modal = NSView()
       let token = window.interaction.begin(modal)
-      editor.updateMoveHandle(at: point(onLineAt: alphaRange.location)!)
+      editor.updateMoveHandle(at: gutterPoint(onLineAt: alphaRange.location)!)
       precondition(editor.contextualGutterMode == nil && editor.contextualMoveRange == nil)
       window.interaction.didDismiss(token)
       window.makeFirstResponder(editor)
@@ -1050,13 +1138,106 @@ import UIKit
       precondition(editor.contextualGutterMode == .insert,
         "The final empty paragraph must retain a caret anchored insertion control")
 
+      checkInsertionAnchor()
+      editor.loadRich("\nPlanning notes", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      checkInsertionAnchor()
+      for _ in 0..<3 {
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        checkInsertionAnchor()
+      }
+      for _ in 0..<3 {
+        editor.deleteBackward(nil)
+        checkInsertionAnchor()
+      }
+      for marker in ["1. ", "• ", "☐ "] {
+        editor.prefixLine(marker)
+        checkInsertionAnchor()
+        let painted = storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+        precondition(painted.headIndent > 0 && painted == editor.typingAttributes[.paragraphStyle] as? NSParagraphStyle)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(editor.isEmptyLine(at: 0))
+        checkInsertionAnchor()
+      }
+      editor.frame.size.width = 300
+      editor.baseFont = .systemFont(ofSize: 21)
+      editor.refreshFormatting()
+      checkInsertionAnchor()
+      editor.frame.size.width = 420
+      editor.baseFont = .systemFont(ofSize: 15)
+      editor.refreshFormatting()
+      checkInsertionAnchor()
+
+      for sample in ["f", "• "] {
+        editor.loadRich(sample, runs: [], embeds: [])
+        editor.refreshFormatting()
+        let caret = editor.caretSelectionRect(for: NSRange(location: sample.utf16.count, length: 0))!
+        let layout = editor.textLayoutManager!
+        let fragment = layout.textLayoutFragment(for: layout.documentRange.location)!
+        let baseline = fragment.textLineFragments[0].locationForCharacter(at: 0).y
+        let capCenter = editor.textContainerOrigin.y + fragment.layoutFragmentFrame.minY
+          + baseline - editor.baseFont!.capHeight / 2
+        precondition(abs(caret.midY - capCenter) <= 1, "Caret drift in \(sample): \(caret.midY) vs \(capCenter)")
+      }
+
+      // Exercise the actual grip and AppKit release path, including partial endpoints.
+      let group = "1. First\nMiddle\nLast\nTail"
+      editor.loadRich(group, runs: [], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 7, length: 11))
+      editor.drawsBackground = false
+      let groupBounds = editor.blockBounds(for: NSRange(location: 0, length: group.utf16.count))!
+      let middle = gutterPoint(onLineAt: 9)!
+      editor.updateMoveHandle(at: middle)
+      let grip = editor.contextualMoveHandleFrame!
+      func mouse(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: editor.convert(point, to: nil), modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      }
+      let start = NSPoint(x: grip.midX, y: grip.midY)
+      let drop = NSPoint(x: 90, y: groupBounds.maxY - 1)
+      gutter!.mouseDown(with: mouse(.leftMouseDown, start))
+      gutter!.mouseDragged(with: mouse(.leftMouseDragged, drop))
+      let ghost = window.contentView!.subviews.compactMap { $0 as? NSImageView }.last!
+      precondition(ghost.frame.height >= editor.blockBounds(for: NSRange(location: 0, length: 21))!.height)
+      let bitmap = ghost.image!.representations.first as! NSBitmapImageRep
+      for y in 0..<bitmap.pixelsHigh {
+        precondition(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)!.alphaComponent == 0,
+          "The selection background leaked into the drag image")
+      }
+      precondition(editor.selectedRange() == NSRange(location: 7, length: 11))
+      precondition(NSCursor.current == .closedHand)
+      NSApp.sendEvent(mouse(.leftMouseUp, drop))
+      precondition(ghost.superview == nil)
+      precondition(HaruBlockSentinel.logicalString(of: storage) == "Tail\n1. First\nMiddle\nLast", editor.string)
+      editor.undo(nil)
+      precondition(HaruBlockSentinel.logicalString(of: storage) == group)
+      let image = HaruEmbedAttachment(embedID: "drag-image", title: "image.png", kindRaw: "image")
+      editor.loadRich("Before\nAfter", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 7, length: 0))
+      editor.insertEmbed(image)
+      let top = editor.convert(NSPoint(x: 75, y: 1), to: nil)
+      image.onMove!(nil, top, false)
+      NSApp.sendEvent(mouse(.leftMouseUp, NSPoint(x: 75, y: 1)))
+      precondition(storage.attribute(.attachment, at: 0, effectiveRange: nil) as? HaruEmbedAttachment === image,
+        "Media must move on release with its identity intact")
+
       // Wrapped paragraph: one handle aligned to the first visual line.
       editor.loadRich(wrapped, runs: [], embeds: [])
       editor.setSelectedRange(NSRange(location: 1, length: 0))
       let wrappedSelection = editor.selectedRange()
       editor.refreshFormatting()
+      editor.drawsBackground = false
+      let whole = NSRange(location: 0, length: wrapped.utf16.count)
+      let (preview, frame) = editor.structuralPreview(for: whole)!
+      precondition(preview.size == frame.size && frame.width >= editor.textContainer!.size.width)
+      let measured = editor.blockBounds(for: whole)!
+      precondition(frame.height >= measured.height, "Wrapped preview \(frame) clipped layout \(measured)")
+      let pixels = preview.representations.first as! NSBitmapImageRep
+      precondition(pixels.colorAt(x: pixels.pixelsWide - 1, y: 0)!.alphaComponent == 0)
       if let caret = editor.caretSelectionRect(for: NSRange(location: 0, length: 0)),
-        let point = point(onLineAt: 0)
+        let point = gutterPoint(onLineAt: 0)
       {
         editor.updateMoveHandle(at: point)
         let frame = editor.contextualMoveHandleFrame
@@ -1074,7 +1255,7 @@ import UIKit
       let listText = "• Parent\n  • Child\n• Sibling\nBody"
       editor.loadRich(listText, runs: [], embeds: [])
       editor.refreshFormatting()
-      if let point = point(onLineAt: 0) {
+      if let point = gutterPoint(onLineAt: 0) {
         editor.updateMoveHandle(at: point)
         let nodeRange = (listText as NSString).range(of: "• Parent\n  • Child\n")
         precondition(editor.contextualMoveRange == nodeRange,
@@ -1090,7 +1271,7 @@ import UIKit
         RichRun(kind: "fence", start: 0, length: codeText.utf16.count, value: "rust")
       ], embeds: [])
       editor.refreshFormatting()
-      if let point = point(onLineAt: 0) {
+      if let point = gutterPoint(onLineAt: 0) {
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveRange?.location == 0 && (editor.contextualMoveRange?.length ?? 0) >= codeText.utf16.count,
           "Code block handle must cover complete source: got \(String(describing: editor.contextualMoveRange))")
@@ -1098,6 +1279,11 @@ import UIKit
           preconditionFailure("Code block must use MoveUnit.node source")
         }
       }
+
+      let codeRange = BlockDropResolver.structuralBlock(at: 0, in: editor.textStorage!,
+        logicalLength: editor.string.utf16.count, isEditable: true)!.moveRange
+      editor.moveEmbeddedRange(codeRange, to: editor.string.utf16.count)
+      precondition(editor.string == "After\n" + codeText)
 
       // Structural range move (list subtree) is one atomic isolated transaction.
       editor.loadRich("One\n• Parent\n  • Child\nTwo", runs: [], embeds: [])
@@ -1161,6 +1347,13 @@ import UIKit
     WindowGroup {
       Text("Editor checks").task { @MainActor in
         checkControls()
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        verifyGutterAnchors(in: window)
+        window.isHidden = true
+        print("PASS UIKit gutter anchors")
         precondition(verifyEditorP2Probe(), "UIKit editor P2 probe failed")
         precondition(verifyStructuralMovementProbe(), "UIKit structural movement probe failed")
         print("PASS UIKit editor P2: block escape, callout identity, undo/redo, IME, boundary navigation")

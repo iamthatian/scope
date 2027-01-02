@@ -11,7 +11,7 @@ final class EditorGutterView: NSView {
   static let size = NSSize(width: 24, height: 24)
   var mode: Mode = .move { didSet { if mode != oldValue { animateModeChange() } } }
   var onInsert: (() -> Void)?
-  var onActivate: ((NSEvent) -> Void)?
+  var onActivate: ((NSEvent, NSPoint) -> Void)?
   private var tracking: NSTrackingArea?
   private var pressed = false
   private var pressLocation: NSPoint?
@@ -73,7 +73,7 @@ final class EditorGutterView: NSView {
     guard mode == .move, let start = pressLocation, pressed, !isHidden,
       hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) >= 3 else { return }
     cancelPress()
-    onActivate?(event)
+    onActivate?(event, start)
   }
 
   override func mouseUp(with event: NSEvent) {

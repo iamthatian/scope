@@ -40,6 +40,8 @@ struct TaskRowLayoutSnapshot: Equatable {
 @MainActor final class AppKitTaskCell: NSTableCellView, TaskFocusAnchor, NSTextFieldDelegate, NSPopoverDelegate {
   override var isFlipped: Bool { true }
   var renameStarted: ((UUID) -> Void)?
+  // Sidebar rows select in a projection, but open and edit in its live pane.
+  weak var sidebarOwner: TaskList?
   var subtreeDragProvider: ((_ cell: AppKitTaskCell, _ roots: [Todo]) -> SubtreeDragBundle?)?
   private var pendingSubtreeDrag: SubtreeDragBundle?
   private(set) var state: TaskCellState?
@@ -1487,7 +1489,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   func editsTitle(_ flags: NSEvent.ModifierFlags) -> Bool {
-    !selecting && slot?.trashed == false && style?.interactive == true && field == nil
+    sidebarOwner == nil && !selecting && slot?.trashed == false && style?.interactive == true && field == nil
       && flags.intersection([.shift, .command, .control]).isEmpty
   }
 
@@ -1640,6 +1642,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         w.toggleSelection(row.id, in: w.visible)
       } else { open(modifiers) }
     case .complete:
+      let w = sidebarOwner ?? w
       switch w.statePresentation(for: row).interaction {
       case .toggleCompletion:
         w.toggle(row)
@@ -1658,6 +1661,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         w.toggleFold(row.id)
       }
     case .title:
+      if sidebarOwner != nil { open(modifiers); return }
       if !modifiers.intersection([.shift, .command]).isEmpty { w.choose(row.id, in: w.visible) }
       else if w.selecting { w.toggleSelection(row.id, in: w.visible) }
       else { rename(at: point) }
@@ -1702,7 +1706,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard part.enabled, part.interaction == .propertyEditor else { return }
       guard !w.selecting, !Privacy.shared.locked else { return }
-      let commands = BoardCommands(w: w, row: row)
+      let commands = BoardCommands(w: sidebarOwner ?? w, row: row)
       present(commands.editor(rank), target, frame(part))
     default: open(modifiers)
     }
@@ -1710,6 +1714,15 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   private func open(_ modifiers: NSEvent.ModifierFlags = []) {
     guard let w = model, let row = slot else { return }
+    if let owner = sidebarOwner {
+      if w.selecting || !modifiers.intersection([.shift, .command]).isEmpty {
+        w.toggleSelection(row.id, in: w.visible)
+      } else {
+        owner.endSelection()
+        owner.selected = row.id
+      }
+      return
+    }
     if !modifiers.intersection([.shift, .command]).isEmpty { w.choose(row.id, in: w.visible); return }
     if w.selecting { w.endSelection() }
     w.editingRowID = nil
@@ -1840,7 +1853,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private func showMenu(at point: CGPoint) {
-    guard let w = model, let row = slot else { return }
+    guard sidebarOwner == nil, let w = model, let row = slot else { return }
     guard style.interactive, !Privacy.shared.locked else { return }
     clearHover()
     dismissPanel()

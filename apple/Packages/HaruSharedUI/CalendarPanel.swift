@@ -492,6 +492,9 @@
           let day = Calendar.current.startOfDay(for: calendar.date)
           dayTimelineView(day, events: dayEvents(on: day), tasks: planned(day),
             habits: w.habitRows(on: day, agenda: true))
+            // Both the all-day strip and hourly grid must be descendants of
+            // the same receiver so a drag can cross between them.
+            .calendarDragSurface()
         } else {
           calendarViewport
         }
@@ -1363,6 +1366,7 @@
               .frame(maxWidth: .infinity, minHeight: Metrics.controlSize, alignment: .leading)
               .background(Kind.tasks.tint.opacity(targetedDay == day ? 0.12 : 0))
               .contentShape(Rectangle())
+              .background { if targetedDay == day { Landing() } }
               .calendarStringDrop { values, _ in scheduleDroppedTasks(values, on: day) }
                 isTargeted: { targetedDay = $0 ? day : nil }
             Button { w.openCalendarComposer(date: day) } label: {
@@ -1389,7 +1393,15 @@
                   if accessory { Capsule().fill(accent).frame(width: 3).padding(.vertical, 3) }
                 }
             }
-            if !due.isEmpty {
+            if accessory {
+              ForEach(due) { task in
+                dayTaskRow(task, on: day, selectedID: selectedID)
+                  // Preserve the grid origin while dragging from all-day to a time.
+                  .opacity(liftedIDs.contains(task.id) ? 0 : 1)
+                  .allowsHitTesting(!liftedIDs.contains(task.id))
+                  .accessibilityHidden(liftedIDs.contains(task.id))
+              }
+            } else if !due.isEmpty {
               DueRows(tasks: due) { task in
                 AnyView(dayTaskRow(task, on: day, selectedID: selectedID, dueOnly: true))
               }
@@ -1613,7 +1625,7 @@
     @ViewBuilder private func hourlyContent<Grid: View>(@ViewBuilder grid: () -> Grid) -> some View {
       if accessory {
         let content = grid()
-        TaskViewport { content.padding(.bottom, 12) }.calendarDragSurface()
+        TaskViewport { content.padding(.bottom, 12) }
       } else {
         grid()
       }

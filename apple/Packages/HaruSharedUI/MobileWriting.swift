@@ -68,12 +68,13 @@
       } else {
         hoveredOffset = nil
       }
-      updateGutter()
+      updateGutter(pointerMoved: true)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func showGutterControl(_ button: UIButton, _ visible: Bool) {
+      if !visible { button.layer.removeAnimation(forKey: GutterMotion.key) }
       button.isUserInteractionEnabled = visible
       let alpha: CGFloat = visible ? 1 : 0
       guard button.alpha != alpha else { return }
@@ -90,7 +91,12 @@
       session.perform(.insert)
     }
 
-    private func updateGutter() {
+    private var gutterViewport = CGRect.null
+    private func updateGutter(pointerMoved: Bool = false) {
+      if gutterViewport != bounds {
+        gutterViewport = bounds
+        gutterButton.layer.removeAnimation(forKey: GutterMotion.key)
+      }
       let range = selectedRange
       let logicalLength = HaruBlockSentinel.logicalLength(of: textStorage)
       guard isEditable, markedTextRange == nil, (delegate as? WritingSession)?.source == false,
@@ -112,7 +118,8 @@
         return line.location
       }
       let hover = hoveredOffset.flatMap(nonemptyLine)
-      let target = hover ?? nonemptyLine(range.location)
+      let emptyItem = ListProjection.isEmptyItem(at: range.location, in: textStorage)
+      let target = hover ?? (emptyItem ? nil : nonemptyLine(range.location))
       guard hover != nil || (isFirstResponder && range.length == 0),
         let caret = position(from: beginningOfDocument, offset: target ?? range.location) else {
         moveOffset = nil
@@ -122,12 +129,12 @@
       let frame = CGRect(x: textContainerInset.left - 26, y: caretRect(for: caret).midY - 12,
         width: 24, height: 24)
       let move = target != nil
+      let hoverChanged = pointerMoved && hover != nil && moveOffset != nil && moveOffset != target
       moveOffset = target
       let motion = !UIAccessibility.isReduceMotionEnabled && gutterButton.alpha > 0
-      if gutterButton.frame != frame {
-        UIView.animate(withDuration: motion && !isDragging && !isDecelerating ? 0.14 : 0,
-          delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-          self.gutterButton.frame = frame
+      if gutterButton.frame != frame || (!move && gutterButton.layer.animation(forKey: GutterMotion.key) != nil) {
+        GutterMotion.place(gutterButton.layer, animate: hoverChanged && motion && !isDragging && !isDecelerating) {
+          UIView.performWithoutAnimation { self.gutterButton.frame = frame }
         }
       }
       let label = move ? "Move block" : "Insert block"
@@ -1165,7 +1172,7 @@
       case .body, .list:
         next.removeValue(forKey: RichRun.key("heading"))
         next.removeValue(forKey: RichRun.key("quote"))
-        next[.paragraphStyle] = clean[.paragraphStyle]
+        next[.paragraphStyle] = HaruDocumentTypography.insertionStyle(in: storage, at: loc, context: context, base: base)
         if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
         next[.font] = normalizedBodyFont()
       case .heading(let level):
@@ -2279,6 +2286,26 @@
 #endif
 
 #if os(iOS) && (HARU_EDITOR_PROBE || HARU_BENCH)
+  @MainActor func verifyGutterAnchors(in window: UIWindow) {
+    let (raw, session) = makeEditorProbe("\nAlpha\n\n1. \n")
+    let view = raw as! BodyTextView
+    view.frame = CGRect(x: 0, y: 0, width: 320, height: 140)
+    window.addSubview(view)
+    defer { view.removeFromSuperview() }
+    precondition(view.becomeFirstResponder())
+    withExtendedLifetime(session) {
+      for offset in [0, 7, 11, 12, 0] {
+        view.selectedRange = NSRange(location: offset, length: 0)
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        let caret = view.caretRect(for: view.selectedTextRange!.start)
+        precondition(view.gutterButton.alpha == 1 && view.moveOffset == nil)
+        precondition(abs(view.gutterButton.frame.midY - caret.midY) <= 1)
+        precondition(view.gutterButton.layer.animation(forKey: GutterMotion.key) == nil)
+      }
+    }
+  }
+
   /// Production-path UIKit checks for P2 block escape, callout containers and
   /// semantic undo/redo through the native undo manager bridge.
   @MainActor func verifyEditorP2Probe() -> Bool {

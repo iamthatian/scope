@@ -20,6 +20,29 @@
   }
 #endif
 
+/// Keep the model frame at the TextKit anchor. Only pointer travel between
+/// blocks may temporarily move the presentation layer away from that frame.
+enum GutterMotion {
+  static let key = "gutterHoverPosition"
+
+  static func place(_ layer: CALayer?, animate: Bool, update: () -> Void) {
+    let start = layer?.presentation()?.position ?? layer?.position
+    layer?.removeAnimation(forKey: key)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    update()
+    CATransaction.commit()
+    guard animate, let layer, let start, start != layer.position else { return }
+    let travel = CABasicAnimation(keyPath: "position")
+    travel.fromValue = start
+    travel.toValue = layer.position
+    travel.duration = 0.14
+    travel.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    layer.add(travel, forKey: key)
+  }
+}
+
+
 /// Lightweight value descriptor used to compare attachment metadata without allocating
 /// a new `HaruEmbedAttachment` instance on every sync/projection pass.
 struct HaruEmbedDescriptor: Equatable, Sendable {
@@ -1082,6 +1105,11 @@ extension Formatting {
       {
         contentLen = 0
       }
+      if line.location < text.length, let levelStr = storage.attribute(RichRun.key("heading"), at: line.location, effectiveRange: nil) as? String,
+        let level = Int(levelStr)
+      {
+        return .heading(level)
+      }
       if contentLen == 0 {
         if line.location < text.length,
           let lang = storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) as? String,
@@ -1110,11 +1138,6 @@ extension Formatting {
       }
       if let align = storage.attribute(RichRun.key("tableRow"), at: loc, effectiveRange: nil) as? String {
         return .tableRow(align)
-      }
-      if let levelStr = storage.attribute(RichRun.key("heading"), at: loc, effectiveRange: nil) as? String,
-        let level = Int(levelStr)
-      {
-        return .heading(level)
       }
       if let q = classifyQuoteOrCallout(at: loc) {
         return q
@@ -1903,9 +1926,10 @@ extension Formatting {
       postTypingAttributes = HaruDocumentTypography.codeTypingAttributes(language: "", base: base, lineCount: 1, firstLine: true)
     } else if action.marker.hasPrefix("#") {
       let level = max(1, min(6, action.marker.count - 1))
-      if contentLen > 0 {
-        part.addAttribute(RichRun.key("heading"), value: String(level), range: contentRange)
-      }
+      // A blank heading owns its paragraph terminator, just like a blank quote or fence.
+      if part.length == 0 { part.append(NSAttributedString(string: "\n")) }
+      let headingRange = contentLen == 0 ? NSRange(location: 0, length: 1) : contentRange
+      part.addAttribute(RichRun.key("heading"), value: String(level), range: headingRange)
       var attrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
       attrs[RichRun.key("heading")] = String(level)
       attrs[.font] = HaruDocumentTypography.headingFont(level: level, base: base)

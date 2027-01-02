@@ -69,3 +69,17 @@ In Notes, moving the Pinned and Notes headers outside the repeated rows and spli
 The direct list and wheel workloads differ in event delivery, distance, window size, grouping and fixture size. Neither should be compared against older numbers from a different build or against each other as if they measured the same interaction.
 
 The follow-up `confirm` fixture repeated the fresh wheel test in three rotated orders. Median per-run times were 34.33 ms for the starting snapshot, 40.09 ms for the intermediate snapshot and 29.83 ms for the new rows. Corresponding p95 values were 48.95, 60.55 and 40.55 ms. The candidate's three medians ranged from 29.03 to 42.45 ms. Direction changed between series, so these tests do not establish a reliable wheel speedup. Peak footprint was lower in both series.
+
+## Tasks right sidebar
+
+Run `HARU_EVENTS=sidebar ./scripts/bench-views.sh Tasks` in a macOS login session. The native event runner opens a disposable 250-task library and selects a task with 30 dependencies so Properties has enough content to scroll. Each tab gets 12 pixel-wheel events in each direction. The driver checks the offset after every event. It also exercises task pickup, cancellation, release, scheduling, and scroll restoration after switching tabs. Set `HARU_SCROLL_ONLY=1` to isolate the wheel measurements.
+
+The comparison used three optimized launches per version, alternating the order of the first two pairs. Each column reports the median of the three run statistics in milliseconds. The baseline used the SwiftUI task stack. The updated Tasks tab uses the main list's AppKit table and native cells.
+
+| Tab | Median before | Median after | p95 before | p95 after |
+| --- | ---: | ---: | ---: | ---: |
+| Properties | 4.67 | 5.04 | 6.25 | 5.90 |
+| Tasks | 33.11 | 6.51 | 52.48 | 8.11 |
+| Schedule | 2.81 | 2.74 | 4.65 | 4.62 |
+
+The Tasks tab used 53.91 → 6.25 ms of CPU per step, including event-loop settling. Properties had a slightly higher median and lower p95. Schedule changed little. The wheel timings include event dispatch, layout, display and a Core Animation flush. They exclude physical input and display latency. Drop checks use synthetic dragging information with the mounted AppKit views and real model writes in the test library.

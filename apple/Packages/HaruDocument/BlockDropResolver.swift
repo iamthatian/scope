@@ -5,13 +5,8 @@ import Foundation
   import UIKit
 #endif
 
-/// Canonical visual-block grouping and single-gap drag-and-drop resolution.
-///
-/// Instead of resolving drop targets against raw `NSString.lineRange` (which causes
-/// empty `\n` lines between blocks to produce two competing drop placements and
-/// requires manual newline splicing), `BlockDropResolver` groups multi-line containers
-/// (`quote`/callout, `fence`/code) into non-splittable visual blocks and collapses
-/// empty lines between blocks into a single canonical inter-block gap.
+/// Each laid-out paragraph is a drop anchor, including blank lines.
+/// Code and quote containers remain indivisible.
 @MainActor enum BlockDropResolver {
   struct VisualBlock: Equatable {
     /// Full UTF-16 range in the logical document (including trailing `\n` if present).
@@ -97,9 +92,6 @@ import Foundation
     return lines
   }
 
-  /// Resolves a pointer Y coordinate to a single canonical inter-block gap,
-  /// deduplicating empty lines between non-empty blocks so each gap has exactly
-  /// one placement. Returns `nil` if the drop would be a no-op relative to `sourceBlock`.
   static func resolveDropGap(
     at pointY: CGFloat,
     sourceBlock: NSRange,
@@ -112,7 +104,7 @@ import Foundation
 
     var rects: [(block: VisualBlock, rect: CGRect)] = []
     rects.reserveCapacity(all.count)
-    for block in all where !block.isEmpty {
+    for block in all {
       if let rect = rectForRange(block.contentRange.length > 0 ? block.contentRange : block.range) {
         rects.append((block, rect))
       }
@@ -120,22 +112,11 @@ import Foundation
     guard !rects.isEmpty else { return nil }
 
     // Determine gap index in 0...rects.count by comparing pointY against block midpoints.
-    // Empty blocks are not independent anchors: a contiguous run of blank lines
-    // resolves to the single canonical gap between its surrounding non-empty blocks.
     var gapIndex = rects.count
     for (idx, item) in rects.enumerated() {
       if pointY < item.rect.midY {
         gapIndex = idx
         break
-      }
-    }
-
-    // Reject no-op placements immediately before or after the dragged source block.
-    if let sourceIndex = rects.firstIndex(where: {
-      NSIntersectionRange($0.block.range, sourceBlock).length > 0
-    }) {
-      if gapIndex == sourceIndex || gapIndex == sourceIndex + 1 {
-        return nil
       }
     }
 
@@ -150,12 +131,12 @@ import Foundation
     } else {
       let prev = rects[gapIndex - 1]
       let next = rects[gapIndex]
-      // Canonical insertion offset is the start of the following non-empty block
-      // (after any intervening empty spacer lines, collapsing them cleanly).
       insertionOffset = next.block.range.location
       guideY = (prev.rect.maxY + next.rect.minY) * 0.5
     }
 
+    // A section or list subtree can span several visual anchors.
+    guard insertionOffset < sourceBlock.location || insertionOffset > NSMaxRange(sourceBlock) else { return nil }
     return DropGap(insertionOffset: insertionOffset, guideY: guideY, gapIndex: gapIndex)
   }
 
@@ -183,12 +164,7 @@ import Foundation
     let insertionOffset: Int
   }
 
-  /// Resolves a pointer Y coordinate to one canonical semantic drop gap.
-  ///
-  /// Empty ordinary paragraphs remain valid semantic nodes and typing positions,
-  /// but they are never independent drop anchors: consecutive blank lines between
-  /// two non-empty blocks resolve to exactly one insertion gap, so only one
-  /// insertion indicator is ever shown around blank lines.
+  /// Resolves the nearest measured boundary to a stable node anchor.
   static func resolveSemanticDropGap(
     at pointY: CGFloat,
     sourceNodeID: String?,
@@ -197,7 +173,7 @@ import Foundation
   ) -> SemanticDropGap? {
     var anchors: [(block: SemanticBlock, rect: CGRect)] = []
     anchors.reserveCapacity(blocks.count)
-    for block in blocks where !block.isEmpty {
+    for block in blocks {
       if let rect = rectForNode(block.nodeID) {
         anchors.append((block, rect))
       }
@@ -295,10 +271,14 @@ import Foundation
       location: sourceBlock.location,
       length: sourceEndsNL ? sourceBlock.length - 1 : sourceBlock.length
     )
-    guard contentRange.length > 0 else { return nil }
+    guard sourceBlock.length > 0 else { return nil }
 
     let media = storage.attributedSubstring(from: contentRange)
     let newline = NSAttributedString(string: "\n", attributes: newlineAttributes)
+    // An empty styled block stores its entire identity on its separator.
+    let separator = sourceEndsNL
+      ? storage.attributedSubstring(from: NSRange(location: NSMaxRange(sourceBlock) - 1, length: 1))
+      : newline
     // Moving a block to EOF must preserve the document's original trailing-newline
     // convention: documents ending with a newline keep one after the moved block,
     // while documents without a trailing newline stay without one.
@@ -331,15 +311,15 @@ import Foundation
       edit.append(media)
       // A following block always needs a newline separator; at EOF the separator
       // is retained only when the original document ended with a newline.
-      if destination < limit || documentEndsWithNewline {
-        edit.append(newline)
+      if destination < limit || documentEndsWithNewline || media.length == 0 {
+        edit.append(separator)
       }
       let caret = NSRange(location: affected.location + mediaStart, length: media.length)
       return EditorReplacement(affected, edit, selection: caret)
     } else {
       let insertion = NSMutableAttributedString(attributedString: media)
       if edit.length > 0 {
-        insertion.append(newline)
+        insertion.append(separator)
       }
       edit.insert(insertion, at: insertAt)
       let caret = NSRange(location: affected.location, length: media.length)
@@ -525,7 +505,9 @@ import Foundation
         _ = storage.attribute(RichRun.key(key), at: attrLoc, longestEffectiveRange: &span,
           in: NSRange(location: 0, length: storage.length))
       }
-      return clamp(span)
+      // A container mark can stop before its final paragraph separator.
+      // Move that separator too, including when the source starts at zero.
+      return clamp(text.lineRange(for: span))
     }
 
     var kind: SemanticBlocks.Kind

@@ -14,6 +14,10 @@ if [[ "$events" == native-drops ]]; then
   [[ "${HARU_NATIVE_MOUSE:-0}" == 1 ]] || { echo "Native drags require HARU_NATIVE_MOUSE=1 on an idle desktop" >&2; exit 2; }
   products=(Tasks Notes)
 fi
+if [[ "$events" == sidebar ]]; then
+  export HARU_PHASES=sidebar HARU_CYCLES=1 HARU_INSPECTOR=1 HARU_NAVIGATION=0 HARU_REPLAY=0 HARU_DATED=0 HARU_DENSE=0
+  events=1
+fi
 if [[ "$events" == drops ]]; then
   export HARU_PHASES=release HARU_CYCLES=1 HARU_DATED=1 HARU_REPLAY=0 HARU_DENSE=0
   if [[ "${HARU_DISPLAY:-0}" == 1 ]]; then export HARU_FRAMES=1; fi

@@ -222,7 +222,7 @@ struct EditorCommandDescriptor: Identifiable {
     let loweredTitle = title.lowercased()
     let loweredAliases = aliases.map { $0.lowercased() }
     if loweredID == normalizedQuery { return 8 }
-    if loweredTitle == normalizedQuery { return 7 }
+    if loweredTitle == normalizedQuery || loweredTitle.replacingOccurrences(of: " ", with: "") == normalizedQuery { return 7 }
     if loweredAliases.contains(normalizedQuery) { return 6 }
     if loweredTitle.hasPrefix(normalizedQuery) || loweredID.hasPrefix(normalizedQuery) { return 5 }
     if loweredAliases.contains(where: { $0.hasPrefix(normalizedQuery) }) { return 4 }

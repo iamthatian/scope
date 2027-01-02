@@ -18,6 +18,19 @@ import Observation
   let selection: Set<UUID>
   let remainder: [HabitProgress]
 
+  struct Sidebar {
+    let owner: TaskList
+    let position: TaskViewportPosition
+    let viewportRevision: Int
+    let ordered: Bool
+  }
+  var sidebar: Sidebar? = nil
+
+  private func registerDrops(_ table: NSTableView) {
+    if sidebar?.ordered == false { table.unregisterDraggedTypes() }
+    else { table.registerForDraggedTypes([.string, .URL, .init("public.plain-text"), .init("public.text")]) }
+  }
+
   func makeScroll(_ source: Coordinator) -> NSScrollView {
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
@@ -29,7 +42,7 @@ import Observation
     table.wantsLayer = true
     table.library = w
     table.dropCoordinator = source
-    table.registerForDraggedTypes([.string, .URL, .init("public.plain-text"), .init("public.text")])
+    registerDrops(table)
     table.headerView = nil
     table.style = .plain
     table.backgroundColor = .clear
@@ -237,7 +250,7 @@ import Observation
       let folds = model.query.isEmpty ? model.effectiveFolded : []
       let refresh = refreshModel || parent.foldedTasks != folds
       if refresh {
-        parent.sections = model.listSections(with: model.listHabitRows).sections
+        parent.sections = parent.sidebar == nil ? model.listSections(with: model.listHabitRows).sections : model.sections
         parent.foldedTasks = folds
         rebuildSourceTrees(parent)
       }
@@ -520,7 +533,12 @@ import Observation
       if !sameSnapshot || previous.flatView != value.flatView {
         rebuildSourceTrees(value)
       }
-      if visit != w.visitNumber || revision != w.viewportRevision {
+      if previous.sidebar?.ordered != value.sidebar?.ordered { value.registerDrops(table) }
+      if let sidebar = value.sidebar {
+        if visit == nil || previous.sidebar?.viewportRevision != sidebar.viewportRevision {
+          restore = sidebar.position.offset.y
+        }
+      } else if visit != w.visitNumber || revision != w.viewportRevision {
         restore = w.restoredOffset
         reveal = nil
       } else if editing != w.editingRowID, let target = w.editingRowID {
@@ -991,6 +1009,7 @@ import Observation
       let section = parent.sections[index]
       let destination = TaskSection(day: section.day, label: section.label,
         stage: section.stage, listID: section.listID, milestoneID: section.milestoneID, rows: [])
+      cell.sidebarOwner = parent.sidebar?.owner
       cell.configure(parent.w, row: section.rows[offsets[row]], section: destination,
         properties: parent.properties, compactSubtasks: parent.compactSubtasks,
         flatView: parent.flatView,
@@ -1031,8 +1050,16 @@ import Observation
 
     private func accessory(_ view: ListAccessory, _ row: Int) {
       view.prepare(parent.w, width: parent.listWidth)
+      if let sidebar = parent.sidebar {
+        view.unregisterDraggedTypes()
+        if case .footer = items[row] {
+          view.sidebarFooter(owner: sidebar.owner)
+          measure(row, baseHeight: view.height)
+          return
+        }
+      }
       switch items[row] {
-      case .header(let i, _): view.header(parent.sections[i], first: i == 0)
+      case .header(let i, _): view.header(parent.sections[i], first: i == 0, owner: parent.sidebar?.owner)
       case .habitsHeader(let i, let key):
         let rows = i >= 0 ? parent.sections[i].habits : parent.remainder
         view.habitsHeader(rows, key: "habits:\(key)")
@@ -1085,6 +1112,10 @@ import Observation
       guard active, !table.isHiddenOrHasHiddenAncestor else { return }
       if let candidate, candidate.scrollOrigin != table.visibleRect.origin { cancelDwell() }
       paintHierarchy()
+      if let sidebar = parent.sidebar {
+        if visit != nil, restore == nil { sidebar.position.offset = table.visibleRect.origin }
+        return
+      }
       parent.w.lastListScroll = .now
       parent.w.listOffset = table.visibleRect.minY
     }
@@ -1467,6 +1498,19 @@ import Observation
         paintHierarchy()
       }
       let values = taskDropValues(sender)
+      if let sidebar = parent.sidebar {
+        let ids = drag.activeTaskIDs.isEmpty
+          ? CalendarTransfer.references(values).compactMap { EntityRef.taskID($0) } : drag.activeTaskIDs
+        guard sidebar.ordered, !sidebar.owner.hasDrafts, !ids.isEmpty,
+          ids.allSatisfy({ id in
+            guard let row = sidebar.owner.item(id) else { return false }
+            return !row.trashed && row.completed == nil && row.canceled == nil
+          }) else {
+          clearTableProposal()
+          return []
+        }
+        table.enclosingScrollView?.dragAutoscroll(for: sender.draggingLocation)
+      }
       guard !values.isEmpty, !parent.w.hasDrafts, parent.w.scope != .trash else {
         clearTableProposal()
         return []
@@ -1610,7 +1654,11 @@ import Observation
         if !local { drag.endDrag(committed: ok) }
         return ok
       }
-      let dragged = parent.w.droppedTasks(from: values)
+      let owner = parent.sidebar?.owner ?? parent.w
+      let dragged = parent.w.droppedTasks(from: values, expandSelection: parent.sidebar == nil || local)
+      if parent.sidebar != nil, dragged.isEmpty || dragged.contains(where: { $0.completed != nil || $0.canceled != nil }) {
+        return false
+      }
       if !dragged.isEmpty {
         let all = parent.w.tasksByID
         let roots = Set(dragged.map(\.id))
@@ -1625,7 +1673,7 @@ import Observation
             depth + taskSubtreeDepth(dragged, all: all) <= TaskListDropResolver.maximumMoveDepth
           else { return false }
         }
-        let (spec, toastDestination) = parent.w.makeMoveSpec(
+        let move = parent.w.makeMoveSpec(
           for: dragged,
           to: section,
           parentID: parentChanged ? .some(destination.parentID) : nil,
@@ -1637,11 +1685,16 @@ import Observation
         let token = drag.session
         let model = parent.w
         let visit = model.visitNumber
-        let ok = parent.w.commitTaskDrop(
+        var spec = move.spec
+        if parent.sidebar != nil, model.scope == .today, model.group.isEmpty,
+          dragged.contains(where: { $0.scheduledStart.map(Calendar.current.isDateInToday) != true }) {
+          spec.schedule = .set(.now)
+        }
+        let ok = owner.commitTaskDrop(
           dragged,
           spec: spec,
           actionLabel: isNesting ? "nest" : "move",
-          toastDestination: toastDestination
+          toastDestination: move.toastDestination
         ) { [weak self, weak model] success in
           guard let model else { return }
           model.finishDropExpansion(session: token,
@@ -2249,7 +2302,17 @@ private final class ListAccessory: NSView {
       }.alignment = .center
     }
   }
-  func header(_ group: TaskSection, first: Bool) {
+
+  func sidebarFooter(owner: TaskList) {
+    guard let query = model else { return }
+    clearExtras()
+    height = TaskRowMetrics.rowHeight
+    button(String(localized: "Add task"), "plus", CGRect(x: 0, y: 0, width: width, height: height)) {
+      owner.openComposer(query.currentCreationContext())
+    }
+  }
+
+  func header(_ group: TaskSection, first: Bool, owner: TaskList? = nil) {
     guard let w = model else { return }
     clearExtras()
     section = group
@@ -2303,7 +2366,7 @@ private final class ListAccessory: NSView {
       }
       plus.isHidden = false
       plus.frame = CGRect(x: width - 46, y: y + 2, width: 22, height: 22)
-      plus.click = { w.openComposer(w.creationContext(for: group)) }
+      plus.click = { (owner ?? w).openComposer(w.creationContext(for: group)) }
       plus.alphaValue = sectionHovered || targeted ? 1 : 0.45
       plus.contentTintColor = .secondaryLabelColor
       plus.setAccessibilityLabel("Add task to " + name)

@@ -33,6 +33,12 @@ struct ListProjection {
       marker: NSRange(location: markerStart, length: i + 1 - markerStart), contentStart: i + 1)
   }
 
+  static func isEmptyItem(at offset: Int, in storage: NSTextStorage) -> Bool {
+    guard let item = at(offset, in: storage), offset == item.contentStart else { return false }
+    return offset == RichDocument.logicalLength(of: storage)
+      || (offset < storage.length && storage.mutableString.character(at: offset) == 10)
+  }
+
   /// Native replacements are allowed to consume an entire structural prefix,
   /// including as part of a multi-paragraph cut, but never a fraction of one.
   static func permitsNativeEdit(_ range: NSRange, in storage: NSAttributedString) -> Bool {

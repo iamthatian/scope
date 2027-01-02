@@ -82,7 +82,7 @@ enum SidebarPage: Int, CaseIterable {
     projection = query
     return query
   }
-  @Published var position = ScrollPosition(idType: UUID.self)
+  let tasksPosition = TaskViewportPosition()
   var anchored = false
   init(_ w: TaskList) {
     context = w.sidebarContext

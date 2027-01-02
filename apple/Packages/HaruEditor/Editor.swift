@@ -161,9 +161,8 @@ struct WritingView: NSViewRepresentable {
     view.setAccessibilityLabel(record == nil ? "Description" : (journal ? "Journal entry" : "Body"))
     view.isRichText = true
     view.importsGraphics = false
-    view.registerForDraggedTypes(view.registeredDraggedTypes + [
-      .fileURL, .init("com.haru.editor.block-move"), .init("com.haru.editor.media-move")
-    ])
+    view.registerForDraggedTypes(view.registeredDraggedTypes + [.fileURL])
+    if #available(macOS 15, *) { view.writingToolsBehavior = .none }
     view.allowsUndo = true
     view.usesFindBar = false
     view.usesFindPanel = false
@@ -174,6 +173,7 @@ struct WritingView: NSViewRepresentable {
     view.caretMarkers = Formatting.CaretMarkers(for: library.kind)
     view.syncTypography(base: writingFont)
     view.unifiedGutterEnabled = true
+    view.movesHeadingSections = !fitsContent
     view.textColor = .labelColor
     view.insertionPointColor = .textInsertionPointColor
     view.textContainer?.lineFragmentPadding = 0

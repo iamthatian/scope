@@ -5,21 +5,15 @@ struct TaskSidebarTasks: View {
   @ObservedObject var session: SidebarSession
   @ObservedObject private var query: TaskList
   @SwiftUI.State private var searching = false
-  @SwiftUI.State private var hovered: UUID?
-  @FocusState private var focused: UUID?
   @SwiftUI.State private var showingOptions = false
+  @SwiftUI.State private var viewportRevision = 0
   @SwiftUI.State private var targeted = false
-  @SwiftUI.State private var suppressed = Set<UUID>()
   @SwiftUI.State private var pending = Set<UUID>()
 
   init(w: TaskList, session: SidebarSession) {
     self.w = w
     self.session = session
     query = session.query(for: w)
-  }
-
-  private var dragScope: DropPresentationID {
-    DropPresentationID(paneID: ObjectIdentifier(w), surface: "sidebar-tasks")
   }
 
   private struct Input: Equatable {
@@ -91,12 +85,10 @@ struct TaskSidebarTasks: View {
       if old.source != new.source || old.criteria != new.criteria || old.search != new.search {
         w.cancelConfigurationDrag()
         query.endSelection()
-        session.position.scrollTo(edge: .top)
+        session.tasksPosition.offset = .zero
+        viewportRevision &+= 1
       }
       reload(new)
-    }
-    .onReceive(DragSessionCoordinator.shared.$stateRevision) { _ in
-      suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
     }
   }
 
@@ -136,48 +128,65 @@ struct TaskSidebarTasks: View {
   }
 
   private var collection: some View {
-    let selected = query.selection.isEmpty ? [] : query.visible.filter { query.selection.contains($0.id) }
-    return ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
-        if targeted || !pending.isEmpty {
-          CalendarSlot().frame(height: DragSessionCoordinator.shared.draggedItemHeight ?? 30)
-            .padding(.horizontal, 6)
-        }
-        if query.sections.allSatisfy({ $0.rows.isEmpty }) && !targeted {
-          Text("No tasks").foregroundStyle(.secondary).padding(.vertical, 6)
-        }
-        ForEach(query.sections) { section in
-          if let label = section.label ?? section.day?.formatted(.dateTime.weekday(.wide).month().day()) {
-            Text(AttributedString(TaskSection.heading(label, count: section.rows.count)))
-              .lineLimit(1).frame(height: 30).accessibilityAddTraits(.isHeader)
-          }
-          ForEach(section.rows) { row in
-            taskRow(row, selected: selected)
-          }
-        }
+    // Only a manual, unfiltered list has a meaningful insertion order.
+    // Empty and automatically sorted destinations still accept transfers.
+    let empty = query.sections.allSatisfy { $0.rows.isEmpty }
+    let ordered = !empty && query.filter.sort == nil && session.criteria.rule == nil
+      && !session.source.hasPrefix("saved.") && session.search.isEmpty
+    return VStack(spacing: 0) {
+      if targeted || !pending.isEmpty {
+        CalendarSlot().frame(height: TaskRowMetrics.rowHeight).padding(.horizontal, 6)
+      }
+      if empty {
+        Text("No tasks").foregroundStyle(.secondary).padding(.vertical, 6)
         Button { w.openComposer(query.currentCreationContext()) } label: {
           Label("Add task", systemImage: "plus")
             .frame(maxWidth: .infinity, minHeight: TaskRowMetrics.rowHeight, alignment: .leading)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).foregroundStyle(.secondary)
-      }.scrollTargetLayout()
-    }
-    .scrollPosition($session.position)
-    .contentShape(Rectangle())
-    .calendarStringDrop { values, _ in
-      targeted = false
-      guard let spec = dropSpec else { return false }
-      let rows = w.droppedTasks(from: values).filter {
-        !$0.trashed && $0.completed == nil && $0.canceled == nil &&
-          (session.criteria.rule == nil || $0.scheduledStart != nil)
+        Spacer(minLength: 0)
+      } else {
+        GeometryReader { area in
+          SidebarTaskTable(surface: TaskTableSurface(w: query, sections: query.sections,
+            folded: query.foldedSections, foldedTasks: query.effectiveFolded, habitsCollapsed: true,
+            properties: [.estimate], compactSubtasks: true, flatView: query.isFlatSubtaskView,
+            inlineSubtaskParentID: nil, listWidth: area.size.width, contentInset: 0,
+            selecting: query.selecting, selection: query.selection, remainder: [],
+            sidebar: .init(owner: w, position: session.tasksPosition, viewportRevision: viewportRevision, ordered: ordered)))
+        }
       }
-      guard !rows.isEmpty else { return false }
-      pending = Set(rows.map(\.id))
-      let accepted = w.commitTaskDrop(rows, spec: spec) { _ in pending.removeAll() }
-      if !accepted { pending.removeAll() }
-      return accepted
-    } isTargeted: { targeted = $0 && dropSpec != nil }
+    }
+    .contentShape(Rectangle())
+    .background {
+      if !ordered, dropSpec != nil {
+        Region(handler: SpatialStringDropDelegate(
+          onEntered: { _ in },
+          onUpdated: { _ in
+            let drag = DragSessionCoordinator.shared
+            guard drag.localPayload == nil || !drag.activeTaskIDs.isEmpty else { return .forbidden }
+            targeted = true
+            return .move
+          },
+          onExited: { targeted = false },
+          onPerform: transfer))
+      }
+    }
     .calendarDragSurface()
+  }
+
+  private func transfer(_ values: [String], _ location: CGPoint) -> Bool {
+    targeted = false
+    guard let spec = dropSpec else { return false }
+    let local = DragSessionCoordinator.shared.localPayload != nil
+    let rows = w.droppedTasks(from: values, expandSelection: local).filter {
+      !$0.trashed && $0.completed == nil && $0.canceled == nil &&
+        (session.criteria.rule == nil || $0.scheduledStart != nil)
+    }
+    guard !rows.isEmpty else { return false }
+    pending = Set(rows.map(\.id))
+    let accepted = w.commitTaskDrop(rows, spec: spec) { _ in pending.removeAll() }
+    if !accepted { pending.removeAll() }
+    return accepted
   }
 
   private var dropSpec: TaskMoveSpec? {
@@ -195,48 +204,20 @@ struct TaskSidebarTasks: View {
     else if session.criteria.rule == nil { return nil }
     return spec
   }
+}
 
-  private func taskRow(_ row: Todo, selected: [Todo]) -> some View {
-    let chosen = query.selection.contains(row.id)
-    let rows = chosen ? selected : [row]
-    let showSelection = chosen || hovered == row.id || focused == row.id
-    return HStack(spacing: 0) {
-      Button { query.toggleSelection(row.id, in: query.visible) } label: {
-        Image(systemName: chosen ? "checkmark.square.fill" : "square")
-          .font(.system(size: TaskRowMetrics.selectionGlyph))
-          .foregroundStyle(chosen ? Kind.tasks.tint : Color.secondary)
-          .opacity(showSelection ? 1 : 0)
-          .frame(width: TaskRowMetrics.selectionLane, height: 24).contentShape(Rectangle())
-      }
-      .focused($focused, equals: row.id)
-      .accessibilityLabel(chosen ? "Deselect" : "Select")
-      TaskCompletionButton(w: w, row: row, size: TaskRowMetrics.completionGlyph)
-      Button {
-        if query.selecting || !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-          query.toggleSelection(row.id, in: query.visible)
-        } else { w.endSelection(); w.selected = row.id }
-      } label: {
-        HStack {
-          Text(row.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-          if let estimate = row.estimate {
-            Text("\(estimate)m").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-          }
-        }.padding(.horizontal, TaskRowMetrics.titleSpacing)
-          .frame(height: TaskRowMetrics.rowHeight).contentShape(Rectangle())
-      }.haruTooltip(row.name)
-    }
-    .buttonStyle(.plain)
-    .contentShape(Rectangle())
-    .onHover { over in
-      if over { hovered = row.id } else if hovered == row.id { hovered = nil }
-    }
-    .background(Kind.tasks.tint.opacity(chosen ? 0.12 : 0), in: .rect(cornerRadius: 6))
-    .sourceDragSource(payload: { rows.map(\.referenceText).joined(separator: "\n") },
-      onBegin: { size in
-        DragSessionCoordinator.shared.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
-          itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
-      }, onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) },
-      preview: { CalendarUnscheduledTaskPreview(name: row.name, showsBlockButton: false, measured: $0) })
-    .calendarLanding(false, id: row.id, moving: suppressed.contains(row.id))
+// Keep the projection's selection and viewport independent of the live pane.
+// Both surfaces use the same native rows, drag previews and insertion slots.
+private struct SidebarTaskTable: NSViewRepresentable {
+  let surface: TaskTableSurface
+
+  func makeCoordinator() -> TaskTableSurface.Coordinator { .init(surface) }
+  func makeNSView(context: Context) -> NSScrollView { surface.makeScroll(context.coordinator) }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    let env = context.environment
+    context.coordinator.update(surface, style: BoardStyle(displayScale: env.displayScale,
+      dark: env.colorScheme == .dark, rtl: env.layoutDirection == .rightToLeft,
+      accessibilityReduceMotion: env.accessibilityReduceMotion, locale: env.locale, isEnabled: env.isEnabled))
   }
 }

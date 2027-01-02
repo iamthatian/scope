@@ -51,7 +51,13 @@ struct HaruBlockLayoutMetrics: Equatable {
   /// TextKit 2 includes `lineHeightMultiple` in both populated and empty-line
   /// selection rects, while `lineSpacing` is included only for empty lines and
   /// therefore makes populated and empty carets disagree in height.
-  static let continuousLineHeightMultiple: CGFloat = 1.17
+  #if os(macOS)
+    // AppKit places extra leading above the baseline but centers the insertion
+    // indicator in the entire line. Use the font's own ascent and descent.
+    static let continuousLineHeightMultiple: CGFloat = 1
+  #else
+    static let continuousLineHeightMultiple: CGFloat = 1.17
+  #endif
 
   enum BlockKind: Hashable {
     case body
@@ -347,6 +353,12 @@ struct HaruBlockLayoutMetrics: Equatable {
       style.minimumLineHeight = roundToHalf(16 * s)
     }
 
+    #if os(macOS)
+      if case .heading = kind {
+        style.minimumLineHeight = 0
+        style.lineHeightMultiple = 1
+      }
+    #endif
     let immutable = style.copy() as! NSParagraphStyle
     if styleCache.count > 512 { styleCache.removeAll(keepingCapacity: true) }
     styleCache[key] = immutable
@@ -358,6 +370,20 @@ struct HaruBlockLayoutMetrics: Equatable {
     paragraphStyle(
       for: .body, base: base, isFirstBlock: true, previousAfter: 0, nextIsEmpty: false
     ).style
+  }
+
+  /// Reuse the style painted with the actual list neighbours and indentation.
+  /// A trailing empty body must never inherit the preceding list terminator.
+  static func insertionStyle(in storage: NSTextStorage, at offset: Int,
+    context: RichDocument.InsertionContext, base: EditorFont) -> NSParagraphStyle {
+    if case .list = context {
+      let start = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0)).location
+      if start < storage.length,
+        let style = storage.attribute(.paragraphStyle, at: start, effectiveRange: nil) as? NSParagraphStyle {
+        return style
+      }
+    }
+    return defaultBodyStyle(base: base)
   }
 
   static func defaultTypingAttributes(base: EditorFont) -> [NSAttributedString.Key: Any] {

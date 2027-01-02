@@ -84,6 +84,7 @@
         var active: NSHostingController<AnyView> { showSummary ? summary : editor }
         var showSummary = false {
           didSet {
+            guard oldValue != showSummary else { return }
             editor.view.isHidden = showSummary
             summary.view.isHidden = !showSummary
             view.needsLayout = true
@@ -104,7 +105,7 @@
 
         override func viewDidLayout() {
           super.viewDidLayout()
-          active.view.frame = view.bounds
+          if active.view.frame != view.bounds { active.view.frame = view.bounds }
         }
       }
     }

@@ -1329,11 +1329,11 @@ struct RichDocument: Equatable {
     let line = ns.lineRange(for: NSRange(location: paragraphStart, length: 0))
     let contentEnd = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
       ? NSMaxRange(line) - 1 : NSMaxRange(line)
-    if line.location >= contentEnd {
-      return attrs[RichRun.key("quote")] == nil ? .body : .quote
-    }
     if let level = (attrs[RichRun.key("heading")] as? String).flatMap(Int.init) {
       return .heading(level: level)
+    }
+    if line.location >= contentEnd {
+      return attrs[RichRun.key("quote")] == nil ? .body : .quote
     }
     if attrs[RichRun.key("quote")] != nil { return .quote }
     var i = line.location

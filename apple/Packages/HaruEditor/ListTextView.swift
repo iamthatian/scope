@@ -65,11 +65,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   @objc private func interactionInterrupted(_ note: Notification) {
     hideCodeBlockOverlay()
-    if nativeMoveDrag && window?.interaction.permits(.receiveDrop, self) == true { return }
+    if trackingMove {
+      if window?.isKeyWindow == true && window?.interaction.permits(.receiveDrop, self) == true { return }
+      endMoveDrag()
+    }
     hoveredMoveTarget = nil
-    gutterHasTarget = false
-    moveHandleView?.cancelPress()
-    moveHandleView?.isHidden = true
+    hideUnifiedGutter(animated: false)
   }
 
   // MARK: - Outer scroll notifications for fits-content editors
@@ -93,6 +94,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   private func observeExternalViewport() {
     stopObservingExternalViewport()
+    if let scroll = enclosingScrollView, scroll.documentView === self {
+      let clip = scroll.contentView
+      clip.postsBoundsChangedNotifications = true
+      externalViewportObservers.append(NotificationCenter.default.addObserver(
+        forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated { self?.moveHandleView?.layer?.removeAnimation(forKey: GutterMotion.key) }
+      })
+    }
     // A fitted editor can sit directly inside the outer document, without
     // a nested scroll view. Skip only the clip that scrolls the text itself.
     guard let scroll = outerDocumentScrollView ?? HaruDocumentScrollCoordinator.parentDocumentScrollView(for: self),
@@ -171,6 +181,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func handleExternalScrollChange() {
     guard let clip = externalViewportClip, clip.window === window else { return }
     if clip.bounds.origin != lastScrollOrigin {
+      moveHandleView?.layer?.removeAnimation(forKey: GutterMotion.key)
       lastScrollOrigin = clip.bounds.origin
       lastScrollTime = ProcessInfo.processInfo.systemUptime
     }
@@ -272,6 +283,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       scrollRangeToVisible(pending.selection)
     }
     refreshEstimatedHeight()
+    if unifiedGutterEnabled, gutterHasTarget || window?.firstResponder === self { refreshUnifiedGutter() }
   }
 
   private func refreshEstimatedHeight() {
@@ -318,6 +330,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let oldSize = lastKnownFrameSize
     lastKnownFrameSize = newSize
     super.setFrameSize(newSize)
+    if oldSize != newSize { moveHandleView?.layer?.removeAnimation(forKey: GutterMotion.key) }
     // AppKit can leave the container at the previous width during live
     // resizing, even with tracking enabled. Only correct a stale width.
     if let container = textContainer, container.widthTracksTextView, bounds.width > 0 {
@@ -869,7 +882,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     var start = 0, contentsEnd = 0
     text.getLineStart(&start, end: nil, contentsEnd: &contentsEnd,
       for: NSRange(location: index, length: 0))
-    return start == contentsEnd || textStorage.map { start == HaruBlockSentinel.logicalLength(of: $0) } == true
+    return start == contentsEnd || textStorage.map {
+      start == HaruBlockSentinel.logicalLength(of: $0) || ListProjection.isEmptyItem(at: index, in: $0)
+    } == true
   }
 
   private func embedOnLine(at pos: Int) -> Int? {
@@ -1164,7 +1179,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     case .body, .list:
       next.removeValue(forKey: RichRun.key("heading"))
       next.removeValue(forKey: RichRun.key("quote"))
-      next[.paragraphStyle] = clean[.paragraphStyle]
+      next[.paragraphStyle] = HaruDocumentTypography.insertionStyle(in: storage, at: loc, context: context, base: base)
       if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
       next[.font] = normalizedBodyFont(from: next[.font] as? EditorFont, base: base)
     case .heading(let level):
@@ -1367,9 +1382,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private var insertionGuide: NSView?
+  var movesHeadingSections = true
+
+  private final class BlockPreview: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+  private var blockPreview: (view: BlockPreview, offset: NSPoint)?
   private enum ActiveMoveSource {
     case media(HaruEmbedAttachment)
-    case structural(StructuralMoveTarget)
+    case structural(NSRange)
   }
   /// A semantic-range candidate for contextual structural movement. `blockRange`
   /// is the node's own visible block; `moveRange` additionally includes nested
@@ -1382,9 +1403,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
   private var activeMoveSource: ActiveMoveSource?
   private var moveAutoScrollTimer: Timer?
-  private var nativeMoveDrag = false
+  private var moveMonitor: Any?
+  private weak var moveWindow: NSWindow?
+  private var trackingMove: Bool { moveMonitor != nil }
   private var moveRevision: UInt64?
-  private var lastMoveGap: BlockDropResolver.DropGap?
   private var hoveredMoveTarget: StructuralMoveTarget?
   private var moveHandleView: EditorGutterView?
   private var gutterHasTarget = false
@@ -1480,20 +1502,23 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func endMoveDrag() {
     moveAutoScrollTimer?.invalidate()
     moveAutoScrollTimer = nil
+    blockPreview?.view.removeFromSuperview()
+    blockPreview = nil
     insertionGuide?.removeFromSuperview()
     insertionGuide = nil
     activeMoveSource = nil
-    let wasNativeMoveDrag = nativeMoveDrag
-    nativeMoveDrag = false
     moveRevision = nil
-    if wasNativeMoveDrag { window?.interaction.drag(false) }
-    lastMoveGap = nil
+    if let monitor = moveMonitor {
+      NSEvent.removeMonitor(monitor)
+      moveMonitor = nil
+      NSCursor.pop()
+      moveWindow?.interaction.drag(false)
+      moveWindow = nil
+    }
     moveHandleView?.isHidden = true
     hoveredMoveTarget = nil
   }
 
-  /// Shared native drag setup for media and structural content. AppKit owns
-  /// pointer capture, preview, cancellation and drop completion.
   private func beginMoveDrag() {
     let guide = MoveInsertionGuideView()
     guide.wantsLayer = true
@@ -1510,67 +1535,93 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func startMoveDrag(for embed: HaruEmbedAttachment, image: CGImage?) {
-    activeMoveSource = .media(embed)
-    moveHandleView?.isHidden = true
-    hoveredMoveTarget = nil
-    selectEmbed(id: embed.embedID)
-    beginNativeMoveSession(image: image, event: NSApp.currentEvent, type: .media(embed))
+  /// Expand partial endpoints to whole blocks. Dragging outside the selection
+  /// retains the usual single node, list subtree or heading section behavior.
+  private func dragRange(for target: StructuralMoveTarget) -> NSRange {
+    let selection = selectedRange()
+    guard let storage = textStorage, selection.length > 0,
+      NSIntersectionRange(selection, target.blockRange).length > 0 else { return target.moveRange }
+    let length = HaruBlockSentinel.logicalLength(of: storage)
+    let text = storage.mutableString
+    func endpoint(_ offset: Int) -> NSRange {
+      structuralMoveTarget(at: offset, in: storage)?.blockRange
+        ?? BlockDropResolver.logicalLineRange(at: offset, in: text, logicalLength: length)
+    }
+    let range = NSUnionRange(endpoint(selection.location), endpoint(min(NSMaxRange(selection), length) - 1))
+    return range == target.blockRange ? target.moveRange : range
   }
 
-  /// Starts the same structural move lifecycle from the contextual hover handle.
-  /// Selection, caret, and document content stay untouched until the drop commits.
-  private func startStructuralDrag(_ target: StructuralMoveTarget, event: NSEvent) {
+  private func startStructuralDrag(_ target: StructuralMoveTarget, event: NSEvent, press: NSPoint) {
+    let range = dragRange(for: target)
     guard isEditable, !hasMarkedText(), window?.interaction.permits(.activate, self) == true,
-      let storage = textStorage else { return }
-    activeMoveSource = .structural(target)
-    let image = structuralPreviewImage(for: target.blockRange, in: storage)
-    beginNativeMoveSession(image: image, event: event, type: .structural(target))
+      let host = window?.contentView,
+      let (image, rect) = structuralPreview(for: range) else { return }
+    // Keep the snapshot in window coordinates so AppKit cannot resize, shadow
+    // or animate it. Scrolling moves the document underneath the pointer.
+    let preview = BlockPreview(frame: convert(rect, to: host))
+    preview.imageScaling = .scaleNone
+    preview.image = image
+    let start = host.convert(press, from: nil)
+    blockPreview = (preview, NSPoint(x: preview.frame.minX - start.x, y: preview.frame.minY - start.y))
+    host.addSubview(preview, positioned: .above, relativeTo: nil)
+    beginLocalMove(.structural(range), at: event.locationInWindow)
   }
 
-  private func beginNativeMoveSession(
-    image: CGImage?, event: NSEvent?, type source: ActiveMoveSource
-  ) {
-    guard let event, isEditable, !hasMarkedText(),
-      window?.interaction.permits(.beginDrag, self) == true else {
+  private func positionBlockPreview(at windowPoint: NSPoint) {
+    guard let (preview, offset) = blockPreview, let host = preview.superview else { return }
+    let point = host.convert(windowPoint, from: nil)
+    preview.setFrameOrigin(NSPoint(x: round(point.x + offset.x), y: round(point.y + offset.y)))
+  }
+
+  // Reordering never leaves this editor. Track the original pointer through
+  // mouse-up even if scrolling recycles the attachment or hides the grip.
+  private func beginLocalMove(_ source: ActiveMoveSource, at point: NSPoint) {
+    guard let window, isEditable, !hasMarkedText(), window.interaction.permits(.beginDrag, self) else {
       endMoveDrag()
       return
     }
-    // Acquire once. While dragging, InteractionContext only permits receiveDrop.
-    nativeMoveDrag = true
+    activeMoveSource = source
+    moveWindow = window
     moveRevision = documentRevision
-    window?.interaction.drag(true)
+    moveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .leftMouseDown]) {
+      [weak self] event in
+      guard let self else { return event }
+      if event.type == .keyDown {
+        if event.keyCode == 53 { self.endMoveDrag() }
+        return nil
+      }
+      guard event.window === self.moveWindow, event.type != .leftMouseDown else {
+        self.endMoveDrag()
+        return event
+      }
+      if event.type == .leftMouseUp {
+        self.finishMoveDrag(windowPoint: event.locationInWindow)
+        return event
+      }
+      self.positionBlockPreview(at: event.locationInWindow)
+      return nil
+    }
+    NSCursor.closedHand.push()
+    window.interaction.drag(true)
     beginMoveDrag()
-    let pasteboard = NSPasteboardItem()
-    let pasteboardType: NSPasteboard.PasteboardType
-    switch source {
-    case .media(let embed):
-      pasteboardType = .init("com.haru.editor.media-move")
-      pasteboard.setString(embed.embedID, forType: pasteboardType)
-    case .structural:
-      pasteboardType = .init("com.haru.editor.block-move")
-      pasteboard.setString("structural-block", forType: pasteboardType)
-    }
-    let item = NSDraggingItem(pasteboardWriter: pasteboard)
-    let size: NSSize
-    if let image {
-      let scale = min(1, 320 / CGFloat(image.width), 180 / CGFloat(image.height))
-      size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
-    } else {
-      size = EditorGutterView.size
-    }
-    let origin = convert(event.locationInWindow, from: nil)
-    item.setDraggingFrame(NSRect(origin: origin, size: size),
-      contents: image.map { NSImage(cgImage: $0, size: size) } ?? NSImage(size: size))
-    let session = beginDraggingSession(with: [item], event: event, source: self)
-    session.animatesToStartingPositionsOnCancelOrFail = true
+    updateMovePointer(at: point)
+  }
+
+  private func updateMovePointer(at point: NSPoint) {
+    NSCursor.closedHand.set()
+    positionBlockPreview(at: point)
+    updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: convert(point, from: nil))
   }
 
   private func finishMoveDrag(windowPoint: CGPoint) {
-    guard let source = activeMoveSource else { return }
+    guard let source = activeMoveSource, moveRevision == documentRevision,
+      window?.interaction.permits(.receiveDrop, self) == true else {
+      endMoveDrag()
+      return
+    }
     let point = convert(windowPoint, from: nil)
     let sourceBlock = currentMoveSourceBlock()
-    let gap = updateMoveGuide(sourceBlock: sourceBlock, at: point) ?? lastMoveGap
+    let gap = updateMoveGuide(sourceBlock: sourceBlock, at: point)
     let inBounds: Bool
     if let scroll = activeDocumentScrollView() {
       let ptInScroll = scroll.convert(windowPoint, from: nil)
@@ -1583,8 +1634,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     switch source {
     case .media(let embed):
       moveBlock(embed, to: gap.insertionOffset)
-    case .structural(let target):
-      moveEmbeddedRange(target.moveRange, to: gap.insertionOffset)
+    case .structural(let range):
+      moveEmbeddedRange(range, to: gap.insertionOffset)
     }
   }
 
@@ -1612,14 +1663,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         }
       }
     }
-    let localPoint = convert(windowPoint, from: nil)
-    updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: localPoint)
+    updateMovePointer(at: windowPoint)
   }
 
   private func currentMoveSourceBlock() -> NSRange {
     switch activeMoveSource {
-    case .structural(let target):
-      return target.moveRange
+    case .structural(let range):
+      return range
     case .media(let embed):
       guard let storage = textStorage else { return NSRange(location: NSNotFound, length: 0) }
       let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
@@ -1638,11 +1688,14 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func updateMoveGuide(sourceBlock: NSRange, at point: CGPoint) -> BlockDropResolver.DropGap? {
     guard isEditable, !hasMarkedText(), let window, let storage = textStorage else {
       insertionGuide?.isHidden = true
-      lastMoveGap = nil
       return nil
     }
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
-    let visibleBand = visibleTextRange(for: visibleRect.insetBy(dx: 0, dy: -160))
+    // Resolve all visible midpoints against one layout pass. A later fragment
+    // can otherwise shift when TextKit settles preceding paragraph spacing.
+    let viewport = visibleRect.insetBy(dx: 0, dy: -160)
+    textLayoutManager?.ensureLayout(for: viewport.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y))
+    let visibleBand = visibleTextRange(for: viewport)
     let gap = BlockDropResolver.resolveDropGap(
       at: point.y,
       sourceBlock: sourceBlock,
@@ -1663,7 +1716,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     )
 
-    lastMoveGap = gap
     if let gap {
       let pad = textContainer?.lineFragmentPadding ?? 0
       let guideX = textContainerOrigin.x + pad
@@ -1685,11 +1737,21 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       if finished { endMoveDrag() }
       return
     }
-    guard !finished, !nativeMoveDrag else { return }
-    if activeMoveSource == nil {
-      startMoveDrag(for: embed, image: image)
+    if finished {
+      if case .media(let active) = activeMoveSource, active === embed { finishMoveDrag(windowPoint: windowPoint) }
+      return
     }
-    _ = windowPoint
+    guard !trackingMove, let host = window?.contentView else { return }
+    selectEmbed(id: embed.embedID)
+    if let image {
+      let scale = min(1, 320 / CGFloat(image.width), 180 / CGFloat(image.height))
+      let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+      let preview = BlockPreview(frame: NSRect(origin: .zero, size: size))
+      preview.image = NSImage(cgImage: image, size: size)
+      blockPreview = (preview, NSPoint(x: -size.width / 2, y: -size.height / 2))
+      host.addSubview(preview, positioned: .above, relativeTo: nil)
+    }
+    beginLocalMove(.media(embed), at: windowPoint)
   }
 
   /// Internal structural range-move primitive shared by embedded objects, paragraph
@@ -1731,9 +1793,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     handle.onInsert = { [weak self] in self?.insertBlockAtCaret() }
     handle.wantsLayer = true
     handle.isHidden = true
-    handle.onActivate = { [weak self] event in
+    handle.onActivate = { [weak self] event, press in
       guard let self else { return }
-      if let target = self.hoveredMoveTarget { self.startStructuralDrag(target, event: event) }
+      if let target = self.hoveredMoveTarget { self.startStructuralDrag(target, event: event, press: press) }
 
     }
     addSubview(handle)
@@ -1747,8 +1809,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func showMoveHandle(for target: StructuralMoveTarget, firstLine: NSRect) {
+    let changed = hoveredMoveTarget.map { $0.blockRange.location != target.blockRange.location } ?? false
     hoveredMoveTarget = target
-    refreshUnifiedGutter(moveCenterY: firstLine.midY)
+    refreshUnifiedGutter(moveCenterY: firstLine.midY, hoverChanged: changed)
   }
 
   private func insertBlockAtCaret() {
@@ -1760,8 +1823,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     insertText("/", replacementRange: range)
   }
 
-  private func refreshUnifiedGutter(moveCenterY: CGFloat? = nil) {
-    if nativeMoveDrag, !hasMarkedText(), window?.interaction.permits(.receiveDrop, self) == true { return }
+  private var refreshingGutter = false
+  private func refreshUnifiedGutter(moveCenterY: CGFloat? = nil, hoverChanged: Bool = false) {
+    guard !refreshingGutter else { return }
+    refreshingGutter = true
+    defer { refreshingGutter = false }
+    if trackingMove, !hasMarkedText(), window?.interaction.permits(.receiveDrop, self) == true { return }
     guard unifiedGutterEnabled, let window, isEditable, richEditing, !sourceMode, !hasMarkedText(),
       activeMoveSource == nil, window.interaction.permits(.activate, self) else {
       hideUnifiedGutter(animated: false)
@@ -1790,20 +1857,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return
     }
     let frame = NSRect(x: gutterRight - size.width,
-      y: min(max(2, centerY - size.height / 2), max(2, bounds.height - size.height - 2)),
+      y: centerY - size.height / 2,
       width: size.width, height: size.height)
     let nextMode: EditorGutterView.Mode = showsPlus ? .insert : .move
     let appearing = handle.isHidden || !gutterHasTarget
-    if handle.frame != frame {
-      if appearing || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-        handle.frame = frame
-      } else {
-        NSAnimationContext.runAnimationGroup { context in
-          context.duration = 0.14
-          context.allowsImplicitAnimation = true
-          handle.animator().frame = frame
-        }
-      }
+    if handle.frame != frame || (showsPlus && handle.layer?.animation(forKey: GutterMotion.key) != nil) {
+      GutterMotion.place(handle.layer, animate: hoverChanged && !appearing
+        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) { handle.frame = frame }
     }
     handle.mode = nextMode
     gutterHasTarget = true
@@ -1822,9 +1882,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func hideUnifiedGutter(animated: Bool) {
+    if animated && !gutterHasTarget { return }
     gutterHasTarget = false
     moveHandleView?.cancelPress()
     guard let handle = moveHandleView, !handle.isHidden else { return }
+    handle.layer?.removeAnimation(forKey: GutterMotion.key)
     guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
       handle.alphaValue = 1
       handle.isHidden = true
@@ -1852,12 +1914,19 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       hideMoveHandle()
       return
     }
+    // Reveal on approach to the gutter, before the pointer reaches the grip.
+    // Keep the actual drag hit area outside the text.
+    let origin = textContainerOrigin
+    let revealInset: CGFloat = 8
+    guard point.x >= bounds.minX, point.x <= origin.x + revealInset else {
+      if hoveredMoveTarget != nil { hideMoveHandle() }
+      return
+    }
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
     guard logicalLen > 0 else {
       hideMoveHandle()
       return
     }
-    let origin = textContainerOrigin
     let local = NSPoint(x: bounds.midX - origin.x, y: point.y - origin.y)
     guard let fragment = layout.textLayoutFragment(for: local),
       local.y >= fragment.layoutFragmentFrame.minY - 1,
@@ -1904,6 +1973,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard let block = BlockDropResolver.structuralBlock(
       at: offset, in: storage, logicalLength: logicalLength, isEditable: isEditable)
     else { return nil }
+    if block.kind == .heading, !movesHeadingSections {
+      return StructuralMoveTarget(source: .node("native-node-\(block.blockRange.location)"),
+        blockRange: block.blockRange, moveRange: block.blockRange, moveUnit: .node)
+    }
     return StructuralMoveTarget(
       source: block.dragSource,
       blockRange: block.blockRange,
@@ -1912,36 +1985,33 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     )
   }
 
-  private func structuralPreviewImage(for range: NSRange, in storage: NSTextStorage) -> CGImage? {
-    let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
-    let loc = min(max(0, range.location), logicalLength)
-    let len = min(max(1, range.length), max(0, logicalLength - loc))
-    guard len > 0 else { return nil }
-    let attributed = storage.attributedSubstring(from: NSRange(location: loc, length: len))
-    let width: CGFloat = 300
-    let padding: CGFloat = 12
-    let textWidth = width - padding * 2
-    let measured = attributed.boundingRect(
-      with: NSSize(width: textWidth, height: 220),
-      options: [.usesLineFragmentOrigin, .usesFontLeading]
-    )
-    let height = min(220, max(36, ceil(measured.height) + padding * 2))
-    let size = NSSize(width: width, height: height)
-    let image = NSImage(size: size, flipped: true) { bounds in
-      NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
-      NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-      NSColor.separatorColor.withAlphaComponent(0.5).setStroke()
-      let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
-      border.lineWidth = 1
-      border.stroke()
-      attributed.draw(
-        with: NSRect(x: padding, y: padding, width: textWidth, height: height - padding * 2),
-        options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
-      )
-      return true
+  /// Capture the actual TextKit fragments and decorations at backing resolution.
+  func structuralPreview(for range: NSRange) -> (NSImage, NSRect)? {
+    layoutSubtreeIfNeeded()
+    guard let box = blockBounds(for: range), let container = textContainer else { return nil }
+    let rect = NSRect(x: textContainerOrigin.x, y: box.minY,
+      width: container.size.width, height: box.height).integral
+    guard !rect.isEmpty, let bitmap = bitmapImageRepForCachingDisplay(in: rect) else { return nil }
+    // AppKit composites the selection separately from selectedTextAttributes.
+    // Suppress it only for this synchronous paint. Bypass editing callbacks,
+    // history boundaries and selection notifications during the snapshot.
+    let ranges = selectedRanges
+    let affinity = selectionAffinity
+    let typing = typingAttributes
+    if selectedRange().length > 0 {
+      super.setSelectedRanges([NSValue(range: NSRange(location: range.location, length: 0))],
+        affinity: .downstream, stillSelecting: true)
+      defer {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: true)
+        typingAttributes = typing
+      }
+      cacheDisplay(in: rect, to: bitmap)
+    } else {
+      cacheDisplay(in: rect, to: bitmap)
     }
-    var rect = NSRect(origin: .zero, size: size)
-    return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    let image = NSImage(size: rect.size)
+    image.addRepresentation(bitmap)
+    return (image, rect)
   }
 
   /// Installs or updates native `HaruTableAttachment` views for every collapsed table
@@ -2273,7 +2343,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       projection.onStorageEdit = { [weak self] in
         // didProcessEditing still runs inside TextKit's edit transaction.
         // Invalidate the old hit target now and query fragments after it closes.
-        if let self, self.unifiedGutterEnabled, !self.nativeMoveDrag {
+        if let self, self.unifiedGutterEnabled, !self.trackingMove {
           self.hoveredMoveTarget = nil
           if self.moveHandleView?.mode == .move { self.hideUnifiedGutter(animated: false) }
           if !self.gutterRefreshPending {
@@ -2847,8 +2917,24 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         return true
       }
     }
+    let target = range.location == NSNotFound ? selectedRange() : range
+    if target.length == 0, target.location < storage.length,
+      storage.mutableString.character(at: target.location) == 10,
+      storage.attribute(RichRun.key("heading"), at: target.location, effectiveRange: nil) != nil {
+      // The empty heading's terminator carries its style. Return must leave
+      // a body paragraph, even if the user has already filled the heading.
+      if value == "\n" {
+        let body = HaruDocumentTypography.defaultTypingAttributes(base: base)
+        let terminator = NSRange(location: target.location, length: 1)
+        let next = NSRange(location: target.location + 1, length: 0)
+        applyReplacement(EditorReplacement(terminator, NSAttributedString(string: "\n\n", attributes: body), selection: next))
+        return true
+      }
+      // Let native typing apply the heading font to composed input too.
+      if !value.contains(where: \.isNewline) { return false }
+    }
     let multiCharacter = value.utf16.count > 1
-    return Formatting.input(value, in: storage, target: range.location == NSNotFound ? selectedRange() : range, projection: projection,
+    return Formatting.input(value, in: storage, target: target, projection: projection,
       replaceRich: { range, replacement in
         if multiCharacter {
           replaceRich(range, with: replacement, origin: .paste, intent: .paste, policy: .isolate)
@@ -3371,19 +3457,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   var attach: ((Data, String) -> Void)?
   var importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
-  private func acceptsLocalMove(_ sender: NSDraggingInfo) -> Bool {
-    (sender.draggingSource as? ListTextView) === self && activeMoveSource != nil
-      && moveRevision == documentRevision && isEditable && !hasMarkedText()
-      && window?.interaction.permits(.receiveDrop, self) == true
-  }
-
-  private func nativeMoveType(in pasteboard: NSPasteboard) -> NSPasteboard.PasteboardType? {
-    pasteboard.availableType(from: [.init("com.haru.editor.block-move"), .init("com.haru.editor.media-move")])
-  }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    if nativeMoveType(in: sender.draggingPasteboard) != nil {
-      return acceptsLocalMove(sender) ? .move : []
-    }
     if isEditable && attach != nil
       && sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
     {
@@ -3392,12 +3466,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return super.draggingEntered(sender)
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    if nativeMoveType(in: sender.draggingPasteboard) != nil {
-      guard acceptsLocalMove(sender) else { return [] }
-      let point = convert(sender.draggingLocation, from: nil)
-      updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: point)
-      return lastMoveGap == nil ? [] : .move
-    }
     if isEditable && attach != nil
       && sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
     {
@@ -3406,11 +3474,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return super.draggingUpdated(sender)
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    if nativeMoveType(in: sender.draggingPasteboard) != nil {
-      guard acceptsLocalMove(sender), lastMoveGap != nil else { return false }
-      finishMoveDrag(windowPoint: sender.draggingLocation)
-      return true
-    }
     if isEditable, !hasMarkedText(), let attach,
       sender.draggingPasteboard.availableType(from: [.fileURL]) != nil,
       let urls = sender.draggingPasteboard.readObjects(
@@ -3435,14 +3498,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return true
     }
     return super.performDragOperation(sender)
-  }
-  override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-    guard nativeMoveDrag else { return super.draggingSession(session, sourceOperationMaskFor: context) }
-    return context == .withinApplication ? .move : []
-  }
-  override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-    if nativeMoveDrag { endMoveDrag() }
-    else { super.draggingSession(session, endedAt: screenPoint, operation: operation) }
   }
   static let mediaPasteboardTypes: [NSPasteboard.PasteboardType] = [
     .fileURL,
@@ -4253,6 +4308,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   override func scrollWheel(with event: NSEvent) {
     super.scrollWheel(with: event)
+    moveHandleView?.layer?.removeAnimation(forKey: GutterMotion.key)
     hideMoveHandle()
   }
 
@@ -5196,7 +5252,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           hint(quote == "1" ? "Add a quote…" : "Add a callout…", at: start, font: font)
         }
       } else if ns.character(at: start) == 0x25be, span.length >= 2 {
-        if span.length == 3 { hint("Add section title…", at: start + 2, font: font) }
+        if span.length == 3, ns.character(at: start + 2) == 10 { hint("Add section title…", at: start + 2, font: font) }
         if line + 5 <= ns.length, ns.substring(with: NSRange(location: line, length: 5)) == "    \n",
           folds[start] == nil { hint("Add section content…", at: line + 4, font: font) }
       }
@@ -5318,7 +5374,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func leaveQuote(onReturn: Bool) -> Bool {
+  private func leaveContainer(onReturn: Bool) -> Bool {
     guard richEditing, !sourceMode, isEditable, !hasMarkedText(), let storage = textStorage else {
       return false
     }
@@ -5347,7 +5403,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       sanitizeTypingAttributes()
       return
     }
-    if !leaveQuote(onReturn: false), !deleteBlock(backwards: true) {
+    if !leaveContainer(onReturn: false), !deleteBlock(backwards: true) {
       removeTrailingSentinelIfTouchingEOF(selectedRange())
       activeNativeDeleteIntent = .deleteBackward
       defer { activeNativeDeleteIntent = nil }
@@ -5410,7 +5466,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     }
     if richEditing && !hasMarkedText() && isEditable {
-      if command == #selector(NSResponder.deleteBackward(_:)), leaveQuote(onReturn: false) { return }
+      if command == #selector(NSResponder.deleteBackward(_:)), leaveContainer(onReturn: false) { return }
       if command == #selector(NSResponder.insertLineBreak(_:)) {
         // Shift-Return explicitly retains a newline inside a code/Mermaid/LaTeX block.
         if handleCodeBlockReturn(allowExit: false) { return }
@@ -5422,7 +5478,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         if handleCodeBlockBoundaryNavigation(down: false) { return }
       }
       if command == #selector(NSResponder.insertNewline(_:)) {
-        if leaveQuote(onReturn: true) { return }
+        if leaveContainer(onReturn: true) { return }
         let text = string as NSString
         let row = text.lineRange(for: selectedRange())
         if singleCaret, row.length >= 3, text.character(at: row.location) == 0x25be,

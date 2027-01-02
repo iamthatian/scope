@@ -147,6 +147,13 @@ import Foundation
       currentLineEmpty = (endsNL ? currentLine.length - 1 : currentLine.length) == 0
     }
 
+    // Empty slash headings store their style on the paragraph separator.
+    if isAtLineStart, currentLineEmpty, currentLine.length == 1,
+      storage.attribute(RichRun.key("heading"), at: selection.location, effectiveRange: nil) != nil {
+      return EditorReplacement(currentLine, NSAttributedString(string: "\n", attributes: bodyAttributes),
+        selection: selection)
+    }
+
     if isAtLineStart && currentLineEmpty && selection.location > 0 {
       let currentInQuote = selection.location < limit
         && storage.attribute(quoteKey, at: selection.location, effectiveRange: nil) != nil

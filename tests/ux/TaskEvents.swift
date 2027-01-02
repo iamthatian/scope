@@ -180,6 +180,12 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
     precondition(env["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-interactions.") == true)
     if CommandLine.arguments.last == "seed" {
       if env["HARU_REPLAY"] == "1" { try InteractionBench.main() }
+      else if env["HARU_PHASES"] == "sidebar" {
+        var rows = (0..<UXWorkload.count).map { Todo(title: "Task \($0)", revision: 1) }
+        let blockers = rows[1...30].map { $0.id.uuidString }
+        rows[0].dependencies = blockers
+        try TaskAccess.create(rows)
+      }
       else if env["HARU_DENSE"] == "1" { try seedDense() }
       else if env["HARU_DATED"] == "1" {
         try TaskAccess.create((0..<UXWorkload.count).map {
@@ -617,7 +623,147 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
     return count
   }
 
+  static func accessory(_ w: TaskList, _ window: NSWindow) {
+    let session = w.accessory.session(in: w)
+    session.source = "scope.All"
+    session.criteria = SearchFilter()
+    w.highlighted = w.items.first { $0.dependencies?.count == 30 }!.id
+    window.setContentSize(CGSize(width: 1120, height: 530))
+    func panels(_ view: NSView) -> [TaskSidebarHost] {
+      if let panel = view as? TaskSidebarHost { return [panel] }
+      return view.subviews.flatMap(panels)
+    }
+    let panel = panels(window.contentView!).first { $0.shown == true }!
+    func extent(_ view: NSScrollView) -> CGFloat {
+      (view.documentView?.frame.height ?? 0) - view.contentSize.height
+    }
+    for page in SidebarPage.allCases {
+      w.accessory.select(page, in: w)
+      pump(0.4)
+      let scroll = scrolls(panel).max { extent($0) < extent($1) }!
+      print("sidebar", page, scroll.contentSize, extent(scroll))
+      fflush(stdout)
+      let step = min(96, Int(extent(scroll) / 14))
+      precondition(step > 0)
+      scroll.contentView.scroll(to: CGPoint(x: 0, y: step))
+      pump(0.2)
+      var last = scroll.documentVisibleRect.minY
+      measure("sidebar-\(page)", window: window, count: 24, settle: 0.017) { i in
+        let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+          wheel1: Int32(i < 12 ? -step : step), wheel2: 0, wheel3: 0)!
+        scroll.scrollWheel(with: NSEvent(cgEvent: event)!)
+        let limit = Date(timeIntervalSinceNow: 1)
+        repeat { pump(0.001) } while scroll.documentVisibleRect.minY == last && Date() < limit
+      } verify: { i in
+        let y = scroll.documentVisibleRect.minY
+        guard (y - last) * (i < 12 ? 1 : -1) > 0 else {
+          fatalError("Sidebar wheel failed at step \(i) from \(last) to \(y)")
+        }
+        last = y
+      }
+      guard env["HARU_SCROLL_ONLY"] != "1" else { continue }
+      scroll.contentView.scroll(to: .zero)
+      pump(0.15)
+      if page == .tasks {
+        sidebarReorder(w, window, scroll.documentView as! NSTableView)
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 680))
+        pump(0.2)
+        precondition(abs(scroll.documentVisibleRect.minY - 680) < 1)
+      } else if page == .schedule {
+        sidebarSchedule(w, panel)
+        w.accessory.select(.tasks, in: w)
+        pump(0.4)
+        let restored = scrolls(panel).first { $0.documentView is NSTableView }!
+        precondition(abs(restored.documentVisibleRect.minY - 680) < 1, "Lost sidebar offset after paging")
+      }
+    }
+  }
+
+  static func sidebarReorder(_ w: TaskList, _ window: NSWindow, _ table: NSTableView) {
+    let query = w.accessory.session(in: w).query(for: w)
+    let drag = DragSessionCoordinator.shared
+    let rows = query.sections.flatMap(\.rows)
+    precondition(rows.count == UXWorkload.count && directRows(table) > 0)
+    let coordinator = table.dataSource as! TaskTableSurface.Coordinator
+    let source = rows[3]
+    let startCount = table.numberOfRows
+    let first = coordinator.items.firstIndex(of: .task(0, rows[0].id))!
+    let point = CGPoint(x: 100, y: table.rect(ofRow: first).minY + 4)
+    let info = RowDrop(view: table, payload: source.referenceText, point: point)
+    defer { info.draggingPasteboard.releaseGlobally() }
+    for commit in [false, true] {
+      let index = coordinator.items.firstIndex(of: .task(0, source.id))!
+      let pickup = table.convert(CGPoint(x: 100, y: table.rect(ofRow: index).midY), to: nil)
+      let entry = MacDragController.shared.hitTestEntry(in: window, windowPoint: pickup)!
+      let payload = entry.payload()
+      precondition(payload == source.referenceText && entry.preview().size.width > 0)
+      entry.onBegin()
+      drag.localPayload = payload
+      precondition(drag.activeTaskIDs == [source.id] && drag.dragSourceKind == .listRow)
+      pump(0.25)
+      precondition(table.numberOfRows == startCount - 1)
+      precondition(table.draggingEntered(info) == .move)
+      pump(0.25)
+      precondition(coordinator.items[first] == .insertionSlot)
+      if commit {
+        measure("sidebar-release", window: window, settle: 0.6) { _ in
+          precondition(table.prepareForDragOperation(info) && table.performDragOperation(info))
+          table.concludeDragOperation(info)
+        } verify: { _ in
+          precondition(query.sections.first?.rows.first?.id == source.id, "Reorder did not reach projection")
+        }
+      } else {
+        table.draggingExited(info)
+        entry.onEnd(false)
+        pump(0.3)
+        precondition(query.sections.first?.rows.first?.id == rows[0].id)
+      }
+      precondition(!drag.isDragging && table.numberOfRows == startCount && !coordinator.items.contains(.insertionSlot))
+    }
+  }
+
+  static func sidebarSchedule(_ w: TaskList, _ panel: TaskSidebarHost) {
+    let drag = DragSessionCoordinator.shared
+    let row = w.visible.first!
+    for hourly in [false, true] {
+      let marker = Regions.shared.markers.allObjects.first {
+        $0.isDescendant(of: panel) && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+          && (hourly ? $0.bounds.height > 500 : $0.bounds.height < 50)
+      }!
+      var ancestor = marker.superview
+      while let view = ancestor, view.registeredDraggedTypes.isEmpty { ancestor = view.superview }
+      guard let receiver = ancestor, receiver.isDescendant(of: panel) else { fatalError("Missing Schedule receiver") }
+      let rect = marker.bounds.intersection(marker.visibleRect)
+      let info = RowDrop(view: marker, payload: row.referenceText, point: CGPoint(x: rect.midX, y: rect.midY))
+      defer { info.draggingPasteboard.releaseGlobally() }
+      if hourly {
+        // Pick up the actual all-day row created by the first drop.
+        let strip = scrolls(panel).first { $0.contentSize.height <= HaruMetrics.AccessorySidebar.allDayLimit }!
+        let pickup = strip.convert(CGPoint(x: strip.bounds.midX, y: strip.bounds.midY), to: nil)
+        let entry = MacDragController.shared.hitTestEntry(in: panel.window!, windowPoint: pickup)!
+        precondition(entry.payload() == row.referenceText)
+        entry.onBegin()
+        precondition(drag.activeTaskIDs == [row.id])
+      } else {
+        let scope = DropPresentationID(windowID: panel.window!.windowNumber, paneID: ObjectIdentifier(w), surface: "list")
+        drag.beginTaskDrag(ids: [row.id], sourceKind: .listRow, sourceScope: scope)
+      }
+      drag.localPayload = row.referenceText
+      precondition(receiver.draggingEntered(info) == .move)
+      pump(0.25)
+      let result = receiver.draggingUpdated(info)
+      precondition(result == .move && Regions.shared.current === marker)
+      measure(hourly ? "sidebar-hourly" : "sidebar-all-day", window: panel.window!, settle: 0.6) { _ in
+        precondition(receiver.performDragOperation(info))
+        if drag.isDragging { drag.endDrag(committed: true) }
+      } verify: { _ in
+        precondition(w.item(row.id)?.taskDate?.timed == hourly && Regions.shared.current == nil)
+      }
+    }
+  }
+
   static func interactions(_ w: TaskList, _ window: NSWindow) {
+    if env["HARU_PHASES"] == "sidebar" { accessory(w, window); return }
     // Points in the 1120 × 730 macOS fixture, relative to the window bottom left.
     let phases = (env["HARU_PHASES"] ?? "select fold scroll timeline board").split(separator: " ").map(String.init)
     func clickCheckbox(row: Int = 1) {
@@ -1566,7 +1712,13 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
     }
     w.selected = nil
     w.highlighted = w.sections.first?.rows.first?.id
-    let window = NSWindow(contentRect: NSRect(x: 50, y: 60, width: 1120, height: 730),
+    // The drag source requires a key window. Keep the replay local without
+    // activating the benchmark application over the user's desktop.
+    final class SidebarWindow: NSWindow {
+      override var isKeyWindow: Bool { true }
+    }
+    let windowType = env["HARU_PHASES"] == "sidebar" ? SidebarWindow.self : NSWindow.self
+    let window = windowType.init(contentRect: NSRect(x: 50, y: 60, width: 1120, height: 730),
                           styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     mountedWindow = window
     window.isReleasedWhenClosed = false
