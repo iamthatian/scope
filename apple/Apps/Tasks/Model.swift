@@ -2653,6 +2653,7 @@ enum Scope: String, CaseIterable {
     previous.body = new.body
     previous.richVersion = new.richVersion
     previous.richBlocks = new.richBlocks
+    previous.richDocumentV3 = new.richDocumentV3
     // Moving existing media through a text edit cannot change the schedule.
     if (previous.embeds ?? []).elementsEqual(new.embeds ?? [], by: { $0.id == $1.id }) {
       previous.embeds = new.embeds

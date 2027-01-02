@@ -162,7 +162,8 @@ final class EditorSession {
         }
         guard revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
         let nextRevision = max(documentJSON == nil ? 0 : revision + 1, UInt64(clamping: incoming))
-        if sameRecord, let typed, try updateParagraph(typed, revision: nextRevision) {
+        if sameRecord, let typed, try updateParagraph(typed, revision: nextRevision)
+            || updateParagraphRange(typed, revision: nextRevision) {
             document.sourceRevision = incoming
             document.installedSourceRevision = nextRevision
             document.sourceTyped = typed
@@ -211,6 +212,69 @@ final class EditorSession {
         document.documentJSON?["nodes"] = nodes
         document.replicaNeedsInput = true
         document.revision = nextRevision
+        projectedRevision = nextRevision
+        selection = nil
+        return true
+    }
+
+    /// A coalesced local edit can split or join several top-level paragraphs.
+    /// Heading ancestry stays unchanged. Shift its root offsets and reuse the
+    /// projected descriptors of all unchanged siblings, including containers.
+    private func updateParagraphRange(_ next: SemanticDocumentV3, revision nextRevision: UInt64) throws -> Bool {
+        guard next.isLocalSplice, document.installedSourceRevision == revision, projectedRevision == revision,
+              visibility == VisibilityState(), let previous = document.sourceTyped,
+              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == previous.nodes.count
+        else { return false }
+        let old = previous.nodes, new = next.nodes
+        var start = 0, end = old.count, stop = new.count
+        while start < min(end, stop), old[start] == new[start] { start += 1 }
+        while start < min(end, stop), old[end - 1] == new[stop - 1] { end -= 1; stop -= 1 }
+        if start == end || start == stop {
+            // Include a shared line to carry the trailing separator on Return.
+            if start > 0, old[start - 1]["kind"] == .string("paragraph") { start -= 1 }
+            else if end < old.count, stop < new.count { end += 1; stop += 1 }
+            else { return false }
+        }
+        guard old[start..<end].allSatisfy({ $0["kind"] == .string("paragraph") }),
+              new[start..<stop].allSatisfy({ $0["kind"] == .string("paragraph") }),
+              case .string(let first) = old[start]["id"],
+              let offset = projection.nodes.firstIndex(where: { $0.nodeID == first }),
+              offset + end - start <= projection.nodes.count else { return false }
+        let removed = offset..<(offset + end - start)
+        for (root, index) in zip(start..<end, removed) {
+            let descriptor = projection.nodes[index]
+            guard descriptor.parentID == nil, descriptor.isVisible, old[root]["id"] == .string(descriptor.nodeID)
+            else { return false }
+        }
+        guard let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Array(new[start..<stop])))
+            as? [[String: Any]] else { return false }
+        var descriptors = projection.nodes
+        let oldIDs = Set(descriptors[removed].map(\.nodeID))
+        var inserted = [ProjectedNode]()
+        var ids = Set<String>()
+        for (index, node) in raw.enumerated() {
+            guard let id = node["id"] as? String, ids.insert(id).inserted,
+                  oldIDs.contains(id) || projection.node(forID: id) == nil else { return false }
+            inserted.append(ProjectedNode(nodeID: id, preambleLength: markerLengths[id] ?? 0,
+                textLength: Self.ownTextLength(of: node, typeName: "paragraph"),
+                postambleLength: start + index == new.count - 1 ? 0 : 1))
+        }
+        descriptors.replaceSubrange(removed, with: inserted)
+        nodes.replaceSubrange(start..<end, with: raw)
+        let delta = stop - end
+        if delta != 0 {
+            document.outline = outline.map { item in
+                HeadingOutlineItem(headingID: item.headingID, level: item.level,
+                    startNodeIndex: item.startNodeIndex >= end ? item.startNodeIndex + delta : item.startNodeIndex,
+                    endNodeIndex: item.endNodeIndex >= end ? item.endNodeIndex + delta : item.endNodeIndex,
+                    directChildHeadingIDs: item.directChildHeadingIDs)
+            }
+        }
+        projection.rebuild(from: descriptors)
+        document.documentJSON?["nodes"] = nodes
+        document.replicaNeedsInput = true
+        document.revision = nextRevision
+        document.changeMap = nil
         projectedRevision = nextRevision
         selection = nil
         return true

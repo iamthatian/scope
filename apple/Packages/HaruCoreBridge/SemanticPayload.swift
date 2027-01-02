@@ -56,6 +56,9 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
   // Derived only for edited snapshots. Keep the cache out of the wire format
   // and document equality, and splice it in lockstep with the semantic roots.
   private var cachedRootIDs: [Set<String>]?
+  // Only a successful local Rust splice populates the cache. Decoded rows
+  // still require the normal session installation and validation path.
+  var isLocalSplice: Bool { cachedRootIDs != nil }
   private enum CodingKeys: String, CodingKey { case version, nodes }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
@@ -126,7 +129,7 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
         !overlapsUnaffectedBlocks(nodeRange, old: old, changed: start..<oldEnd, roots: roots) {
         let delta = try convertBlocks(Array(after), onConvertedBlockCount: onConvertedBlockCount)
         let replacement = rootSourceIDs(in: delta)
-        if coversAllSourceBlocks(after, in: replacement) {
+        if coversAllSourceBlocks(after, in: replacement[...]) {
           var updated = document
           updated.nodes.replaceSubrange(nodeRange, with: delta.nodes)
           roots.replaceSubrange(nodeRange, with: replacement)
@@ -181,18 +184,22 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
 
   private static func topLevelNodeRange(for blocks: ArraySlice<SemanticBlocks.Block>, in roots: [Set<String>]) -> Range<Int>? {
     guard !blocks.isEmpty else { return nil }
-    var affected = Set<Int>()
+    // Match the entire splice in one pass. Testing every block against
+    // every root becomes quadratic on large grouped edits.
+    var wanted = Set<String>()
     for block in blocks {
-      var found = false
-      for index in roots.indices where matches(block, ids: roots[index]) {
-        found = true
-        affected.insert(index)
-      }
-      guard found else { return nil }
+      wanted.insert(block.id)
+      for object in block.objects { wanted.insert(object.id) }
     }
-    guard let lower = affected.min(), let last = affected.max(),
-      affected.count == last - lower + 1 else { return nil }
-    return lower..<(last + 1)
+    var lower: Int?
+    var end = 0
+    for index in roots.indices where !roots[index].isDisjoint(with: wanted) {
+      if lower == nil { lower = index }
+      else if index != end { return nil }
+      end = index + 1
+    }
+    guard let lower, coversAllSourceBlocks(blocks, in: roots[lower..<end]) else { return nil }
+    return lower..<end
   }
 
   private static func overlapsUnaffectedBlocks(_ nodeRange: Range<Int>, old: [SemanticBlocks.Block],
@@ -205,10 +212,10 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
     return false
   }
 
-  private static func coversAllSourceBlocks(_ blocks: ArraySlice<SemanticBlocks.Block>, in roots: [Set<String>]) -> Bool {
-    return blocks.allSatisfy { block in
-      roots.contains { matches(block, ids: $0) }
-    }
+  private static func coversAllSourceBlocks(_ blocks: ArraySlice<SemanticBlocks.Block>, in roots: ArraySlice<Set<String>>) -> Bool {
+    var ids = Set<String>()
+    for root in roots { ids.formUnion(root) }
+    return blocks.allSatisfy { matches($0, ids: ids) }
   }
 
   private static func convertBlocks(_ blocks: [SemanticBlocks.Block],

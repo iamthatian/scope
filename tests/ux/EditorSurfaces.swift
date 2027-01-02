@@ -153,6 +153,22 @@ import UIKit
   precondition(editor.string == "☐ Native checklist")
   let snapshot = editor.projection.publication(in: editor.textStorage!)
   if ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-editor-check.") == true {
+    #if TASKS
+    let tasks = TaskList()
+    let original = Todo(title: "Schedule stability")
+    tasks.items = [original]
+    var typed = original
+    typed.body = snapshot.body
+    typed.richVersion = .v3
+    typed.richBlocks = snapshot.nativeBlocks
+    typed.richDocumentV3 = snapshot.typed
+    let revision = tasks.rowsRevision
+    tasks.recordReplaced(original, with: typed)
+    precondition(tasks.rowsRevision == revision, "Body publication rebuilt the task schedule")
+    typed.reminder = Date()
+    tasks.recordReplaced(original, with: typed)
+    precondition(tasks.rowsRevision != revision, "Reminder change skipped the task schedule")
+    #endif
     let store = Library<Note>()
     var previous = Note(title: "Refused local edit", body: "previous")
     previous.revision = 10
@@ -255,6 +271,26 @@ import UIKit
     precondition(plain.projection.nodes.count == 2)
     precondition(SemanticDocumentV3.Value.object(["text": .string("é")]) !=
       .object(["text": .string("e\u{301}")]))
+  }
+  do {
+    var requests = 0
+    let live = EditorSession(executor: { requests += 1; return haruCommand(input: $0) })
+    var prior: SemanticBlocks?
+    var priorDocument: SemanticDocumentV3?
+    for (index, text) in ["ab", "a\nb", "a\n🌱\nb", "ab"].enumerated() {
+      let body = "Start\n" + text + "\nEnd\nAfter"
+      let runs = [RichRun(kind: "heading", start: 0, length: 5, value: "1"),
+        RichRun(kind: "heading", start: 7 + text.utf16.count, length: 3, value: "2")]
+      let blocks = SemanticBlocks(body: body, runs: runs, embeds: [], previous: prior, edit: nil)
+      let doc = try! SemanticDocumentV3.converting(blocks, previous: prior, document: priorDocument)
+      try! live.synchronizeRecord(id: "splits", revision: Int64(index + 1), body: body, blocks: blocks, typed: doc)
+      let fresh = EditorSession(executor: { haruCommand(input: $0) })
+      try! fresh.install(doc.dictionary())
+      precondition(live.outline == fresh.outline && live.projection == fresh.projection && live.outline.count == 2)
+      precondition(requests == 1, "A paragraph split or join rebuilt the heading outline")
+      prior = blocks
+      priorDocument = doc
+    }
   }
   let session = EditorSession(executor: { haruCommand(input: $0) })
   let v2Blocks: [[String: Any]] = [
@@ -524,6 +560,18 @@ import UIKit
   }
   let groupedBlocks = SemanticBlocks(body: groupedText, runs: groupedRuns, embeds: [], previous: nil, edit: nil)
   let groupedV3 = try! SemanticDocumentV3.converting(groupedBlocks)
+  // A large splice touches many independent roots. Every changed source
+  // must be represented, including the roots between two distant changes.
+  let lines = (0..<256).map { "Line \($0)\n" }.joined()
+  let before = "Prefix\n" + lines + "Suffix"
+  let after = "Prefix\n" + lines.replacingOccurrences(of: "Line", with: "Body") + "Suffix"
+  let base = SemanticBlocks(body: before, runs: [], embeds: [], previous: nil, edit: nil)
+  let manyChanges = SemanticBlocks(body: after, runs: [], embeds: [], previous: base,
+    edit: EditorPositionMap(removed: NSRange(location: 7, length: lines.utf16.count), insertedLength: lines.utf16.count))
+  var convertedRoots = [Int]()
+  let spliced = try! SemanticDocumentV3.converting(manyChanges, previous: base, document: SemanticDocumentV3.converting(base),
+    onConvertedBlockCount: { convertedRoots.append($0) })
+  precondition(spliced == (try! SemanticDocumentV3.converting(manyChanges)) && convertedRoots == [256])
   let groupedSource = groupedText as NSString
   let groupedCases: [(String, Int)] = [("two", 3), ("Quote two", 2), ("Code two", 3)]
   for (needle, expectedBlockCount) in groupedCases {
