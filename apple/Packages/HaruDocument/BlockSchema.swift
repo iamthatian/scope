@@ -39,9 +39,20 @@ enum BlockSchema {
     var repositionable: Bool { moveUnit != .none }
   }
 
+  /// Typed Return-key editing policy shared across AppKit and UIKit, mirroring
+  /// Rust `editor_v3::schema::ReturnPolicy`.
+  enum ReturnPolicy: Equatable, Sendable {
+    case splitParagraph
+    case splitListItemOrLiftEmpty
+    case splitContainerOrLiftEmpty
+    case source(exitAfterTrailingBreaks: Int)
+    case insertAdjacentParagraph
+  }
+
   struct Spec: Equatable, Sendable {
     let kind: SemanticBlocks.Kind
     let editingRole: EditingRole
+    let returnPolicy: ReturnPolicy
     let capabilities: PresentationCapabilities
     /// Single selectable unit (image, video, table, equation, diagram, divider).
     var isAtomic: Bool { editingRole == .atomicObject || editingRole == .interactiveObject }
@@ -49,8 +60,6 @@ enum BlockSchema {
     let isContainer: Bool
     /// Whether inline rich marks (bold/italic/link/etc.) are permitted inside.
     let allowsInlineMarks: Bool
-    /// Whether pressing Return on an empty trailing line lifts out into a sibling paragraph.
-    let exitsOnDoubleReturn: Bool
     /// Semantic run attribute key that marks container membership, if any.
     let containerAttributeKey: String?
   }
@@ -59,54 +68,54 @@ enum BlockSchema {
     switch kind {
     case .paragraph:
       return Spec(
-        kind: kind, editingRole: .textFlow,
+        kind: kind, editingRole: .textFlow, returnPolicy: .splitParagraph,
         capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .node, collapsible: false),
-        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: true, containerAttributeKey: nil)
     case .heading:
       return Spec(
-        kind: kind, editingRole: .textFlow,
+        kind: kind, editingRole: .textFlow, returnPolicy: .splitParagraph,
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, moveUnit: .outlineSection, collapsible: true),
-        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: true, containerAttributeKey: nil)
     case .quote:
       return Spec(
-        kind: kind, editingRole: .editableContainer,
+        kind: kind, editingRole: .editableContainer, returnPolicy: .splitContainerOrLiftEmpty,
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, moveUnit: .subtree, collapsible: true),
-        isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: "quote")
+        isContainer: true, allowsInlineMarks: true, containerAttributeKey: "quote")
     case .list:
       return Spec(
-        kind: kind, editingRole: .textFlow,
+        kind: kind, editingRole: .textFlow, returnPolicy: .splitListItemOrLiftEmpty,
         capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .subtree, collapsible: false),
-        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: true, containerAttributeKey: nil)
     case .code:
       return Spec(
-        kind: kind, editingRole: .editableContainer,
+        kind: kind, editingRole: .editableContainer, returnPolicy: .source(exitAfterTrailingBreaks: 2),
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: true),
-        isContainer: true, allowsInlineMarks: false, exitsOnDoubleReturn: true, containerAttributeKey: "fence")
+        isContainer: true, allowsInlineMarks: false, containerAttributeKey: "fence")
     case .divider:
       return Spec(
-        kind: kind, editingRole: .atomicObject,
+        kind: kind, editingRole: .atomicObject, returnPolicy: .insertAdjacentParagraph,
         capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .node, collapsible: false),
-        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: false, containerAttributeKey: nil)
     case .table:
       return Spec(
-        kind: kind, editingRole: .interactiveObject,
+        kind: kind, editingRole: .interactiveObject, returnPolicy: .insertAdjacentParagraph,
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, moveUnit: .node, collapsible: false),
-        isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: true, allowsInlineMarks: true, containerAttributeKey: nil)
     case .equation:
       return Spec(
-        kind: kind, editingRole: .atomicObject,
+        kind: kind, editingRole: .atomicObject, returnPolicy: .source(exitAfterTrailingBreaks: 2),
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: false),
-        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: false, containerAttributeKey: nil)
     case .diagram:
       return Spec(
-        kind: kind, editingRole: .interactiveObject,
+        kind: kind, editingRole: .interactiveObject, returnPolicy: .source(exitAfterTrailingBreaks: 2),
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: false),
-        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: false, containerAttributeKey: nil)
     case .media, .image:
       return Spec(
-        kind: kind, editingRole: .atomicObject,
+        kind: kind, editingRole: .atomicObject, returnPolicy: .insertAdjacentParagraph,
         capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, moveUnit: .node, collapsible: false),
-        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+        isContainer: false, allowsInlineMarks: false, containerAttributeKey: nil)
     }
   }
 

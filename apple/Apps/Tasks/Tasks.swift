@@ -39,6 +39,8 @@ final class Product: DesktopSurface {
   let w: TaskList
   private var owner: TaskList { w }
   private let sidebar = DesktopSurface(HaruColors.surfaceSidebar)
+  private let splitSidebar = DesktopSurface(HaruColors.surfaceSidebar)
+  private lazy var sidebarHost = TaskSidebarHost(sidebar)
   private let outline = SidebarOutline(items: [], spacing: 2, inset: 12)
   private let rule = DesktopSurface(HaruColors.divider)
   private let workspace = TaskWorkspace()
@@ -53,9 +55,10 @@ final class Product: DesktopSurface {
   private var crowded: Bool {
     (w.accessoryVisible && bounds.width < navigationWidth + 660) || (w.secondPane != nil && bounds.width < navigationWidth + 720)
   }
-  private lazy var split = DesktopSplitController(sidebar: sidebar, content: workspace,
+  private lazy var split = DesktopSplitController(sidebar: splitSidebar, content: workspace,
     width: navigationWidth, limits: 210...290, visible: visible) { [weak self] n in
       self?.defaults.set(n, forKey: "TaskSidebarWidth")
+      self?.needsLayout = true
     }
   private lazy var history = SidebarFooter("History", icon: TaskNavigationAppearance.history.symbol, style: .task,
     tint: Kind.tasks.tint, iconTint: TaskNavigationAppearance.history.color,
@@ -68,26 +71,126 @@ final class Product: DesktopSurface {
     tooltip: "Drop tasks here to move them to Trash", selected: false,
     drop: { [weak self] in self?.trashDroppedTasks($0) ?? false }) { [weak w] in w?.activePane.browse(.trash) }
   private lazy var controls = [
-    DesktopButton("sidebar.left", label: "Toggle sidebar") { [weak self] in
+    DesktopButton("sidebar.left", label: "Toggle sidebar", tooltip: .init(title: String(localized: "Toggle sidebar"))) { [weak self] in
       guard let self else { return }
       if self.crowded { self.w.accessoryVisible = false; self.visible = true }
       else { self.visible.toggle() }
     },
-    DesktopButton("chevron.left", label: "Back") { [weak w] in
+    DesktopButton("chevron.left", label: "Back", tooltip: .init(title: String(localized: "Back"))) { [weak w] in
       guard let pane = w?.activePane else { return }
       if pane.canGoBack { pane.travel(back: true, in: pane.visible) }
       else { pane.highlighted = nil; pane.selected = nil }
     },
-    DesktopButton("chevron.right", label: "Forward") { [weak w] in
+    DesktopButton("chevron.right", label: "Forward", tooltip: .init(title: String(localized: "Forward"))) { [weak w] in
       if let pane = w?.activePane { pane.travel(back: false, in: pane.visible) }
     },
-    DesktopButton("magnifyingglass", label: "Search tasks") { [weak w] in w?.activePane.openPalette(.search) }
+    DesktopButton("magnifyingglass", label: "Search tasks", tooltip: .init(title: String(localized: "Search tasks"))) { [weak w] in w?.activePane.openPalette(.search) }
   ]
   private var renaming: String?
   private var lastContext: String?
   private var observing = false
   private var lastState: Data?
-  private var presented: NSWindow?
+  private var lastSplitState: TaskList.SplitState?
+  private var modelState: ModelState?
+  private var pendingInvalidation: WorkspaceInvalidation = []
+  private var pendingModelCheck = false
+  private var scheduled = false
+  private var observedSecond: TaskList?
+  private var githubPoll: Task<Void, Never>?
+  private weak var presentedPane: TaskList?
+
+  private struct PaneState: Equatable {
+    let id: ObjectIdentifier
+    let scope: Scope
+    let group: String
+    let namedView: String?
+    let viewKey: String
+    let viewPlaceKey: String
+    let paneLayout: TaskLayout
+    let layout: TaskLayout
+    let catalog: UUID
+    let library: UUID
+    let rows: UInt64
+    let expandedLists: Set<String>
+    let selected: UUID?
+    let selecting: Bool
+    let selection: Set<UUID>
+    let selectedHabitID: String?
+    let highlighted: UUID?
+    let editing: UUID?
+    let graphFocus: UUID?
+    let graphSelection: Set<UUID>
+    let contextual: TaskList.ContextualSelection
+    let paletteMode: PaletteMode?
+    let composerPresented: Bool
+    let composerPrompt: Bool
+    let panelID: UUID?
+    let connectionID: UUID?
+    let repeatTaskID: UUID?
+    let repeatProjectID: String?
+    let listSettingsID: String?
+    let managingLabels: Bool
+    let review: ReviewView?
+    let focusRequest: TaskList.FocusPresentationRequest?
+    let filter: SearchFilter
+    let attention: TaskList.AttentionDrilldown?
+    let isHistory: Bool
+    let ready: Bool
+    let locked: Bool
+    let canOpenBeside: Bool
+    let accessoryVisible: Bool
+
+    @MainActor init(_ pane: TaskList) {
+      id = ObjectIdentifier(pane)
+      scope = pane.scope
+      group = pane.group
+      namedView = pane.namedView
+      viewKey = pane.viewKey
+      viewPlaceKey = pane.viewPlaceKey
+      paneLayout = pane.paneLayout
+      layout = pane.layout
+      catalog = pane.catalogRevision
+      library = pane.libraryRevision
+      rows = pane.rowsRevision
+      expandedLists = pane.expandedLists
+      selected = pane.selected
+      selecting = pane.selecting
+      selection = pane.selection
+      selectedHabitID = pane.selectedHabitID
+      highlighted = pane.highlighted
+      editing = pane.editingRowID
+      graphFocus = pane.graphFocus
+      graphSelection = pane.graphSelection
+      contextual = pane.contextualSelection
+      paletteMode = pane.paletteMode
+      composerPresented = pane.composer.isPresented
+      composerPrompt = pane.composer.pendingDiscardPrompt != nil
+      panelID = pane.panel?.id
+      connectionID = pane.connection?.id
+      repeatTaskID = pane.repeatTask?.id
+      repeatProjectID = pane.repeatProject?.id
+      listSettingsID = pane.listSettingsTarget?.id
+      managingLabels = pane.managingLabels
+      review = pane.review
+      focusRequest = pane.focusRequest
+      filter = pane.filter
+      attention = pane.attentionDrilldown
+      isHistory = pane.isHistory
+      ready = pane.ready
+      locked = Privacy.shared.locked
+      canOpenBeside = pane.canOpenBeside
+      accessoryVisible = pane.accessoryVisible
+    }
+  }
+
+  private struct ModelState: Equatable {
+    let active: PaneState
+    let main: PaneState
+    let second: PaneState?
+    let secondaryActive: Bool
+    let splitRatio: Double
+    let sidebarContext: String
+  }
 
   init(w: TaskList) {
     self.w = w
@@ -96,111 +199,420 @@ final class Product: DesktopSurface {
     if let data = defaults.data(forKey: "TaskSplit.v3"), let state = try? JSONDecoder().decode(TaskList.SplitState.self, from: data) {
       w.restoreSplit(state)
       lastState = data
+      lastSplitState = state
     } else if let data = defaults.data(forKey: "TaskSplit.v2") { w.restoreLegacySplit(data) }
     defaults.removeObject(forKey: "TaskSplit.v2")
     sidebar.draggable = true
     [outline, rule, history, trash].forEach { sidebar.addSubview($0) }
     addSubview(split.view)
+    addSubview(sidebarHost)
     controls.forEach { addSubview($0) }
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).sink { [weak self] _ in
-      self?.needsLayout = true
+      guard let self else { return }
+      self.needsLayout = true
+      self.updateGitHubPoll()
+    }.store(in: &subscriptions)
+    for event in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+      NotificationCenter.default.publisher(for: event).sink { [weak self] _ in
+        self?.updateGitHubPoll()
+      }.store(in: &subscriptions)
+    }
+    Privacy.shared.$locked.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.updateGitHubPoll()
     }.store(in: &subscriptions)
     NotificationCenter.default.publisher(for: ProjectRequest.notification).sink { [weak self] note in
       guard let self, let request = note.userInfo?["request"] as? ProjectRequest,
         let pane = note.object as? TaskList, let list = pane.currentProject else { return }
       self.projectAction(request, list)
     }.store(in: &subscriptions)
-    w.composer.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.refresh() }.store(in: &subscriptions)
-    w.accessory.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.refresh() }.store(in: &subscriptions)
+    w.objectWillChange.sink { [weak self] _ in self?.scheduleModelChange() }.store(in: &subscriptions)
+    w.composer.objectWillChange.sink { [weak self] _ in self?.scheduleModelChange() }.store(in: &subscriptions)
+    w.accessory.objectWillChange.sink { [weak self] _ in
+      self?.schedule([.inspector], checkModel: true)
+    }.store(in: &subscriptions)
     refresh()
   }
   required init?(coder: NSCoder) { nil }
 
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil {
+      githubPoll?.cancel()
+      githubPoll = nil
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window != nil { refresh() }
+    if window != nil { schedule([.presentation], checkModel: true) }
+    updateGitHubPoll()
+  }
+
+  deinit { githubPoll?.cancel() }
+
+  /// Restores the removed SwiftUI `GitHubRefresh` lifecycle: poll watched
+  /// GitHub links only while the window is active and the preference is on.
+  private func updateGitHubPoll() {
+    let active = window != nil && NSApp.isActive && !Privacy.shared.locked
+    let enabled = active && UserDefaults.standard.bool(forKey: "haru.tasks.github.poll")
+    guard enabled else {
+      githubPoll?.cancel()
+      githubPoll = nil
+      return
+    }
+    guard githubPoll == nil else { return }
+    githubPoll = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self else { return }
+        await self.w.githubWatcher.refresh(self.w)
+        do { try await Task.sleep(for: .seconds(60)) } catch { return }
+      }
+    }
   }
 
   override func layout() {
     super.layout()
     let shown = visible && !crowded
-    split.update(visible: shown)
+    // The split item reserves or releases space at the endpoint immediately;
+    // the navigation itself slides on a fixed-size layer, so the editor and
+    // inspector are not remeasured on every animation tick.
+    split.update(visible: shown, reduceMotion: true)
     split.view.frame = bounds
+    let navWidth = navigationWidth
+    let rtl = userInterfaceLayoutDirection == .rightToLeft
+    sidebarHost.frame = CGRect(x: rtl ? bounds.width - navWidth : 0, y: 0,
+      width: navWidth, height: bounds.height)
+    sidebarHost.setVisible(shown, offset: rtl ? navWidth : -navWidth,
+      reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    sidebar.frame = sidebarHost.bounds
     let width = sidebar.bounds.width, height = sidebar.bounds.height
     outline.frame = CGRect(x: 0, y: 44, width: width, height: max(0, height - 122))
     rule.frame = CGRect(x: 18, y: height - 76, width: max(0, width - 36), height: 1)
     history.frame = CGRect(x: 12, y: height - 68, width: max(0, width - 24), height: 27)
     trash.frame = CGRect(x: 12, y: height - 39, width: max(0, width - 24), height: 27)
-    for (i, button) in controls.enumerated() {
-      button.frame = CGRect(x: WindowChrome.trafficLightClearance + CGFloat(i * 29), y: 9, width: 26, height: 26)
+    let compact = TaskHeaderLayout(windowWidth: window?.frame.width ?? bounds.width).compact
+    controls[1].isHidden = compact
+    controls[2].isHidden = compact
+    if compact {
+      controls[0].frame = CGRect(x: WindowChrome.trafficLightClearance, y: 8, width: 28, height: 28)
+      controls[3].frame = CGRect(x: WindowChrome.trafficLightClearance + 30, y: 8, width: 28, height: 28)
+    } else {
+      controls[0].frame = CGRect(x: WindowChrome.trafficLightClearance, y: 8, width: 28, height: 28)
+      controls[1].frame = CGRect(x: WindowChrome.trafficLightClearance + 30, y: 8, width: 28, height: 28)
+      controls[2].frame = CGRect(x: WindowChrome.trafficLightClearance + 58, y: 8, width: 28, height: 28)
+      controls[3].frame = CGRect(x: WindowChrome.trafficLightClearance + 88, y: 8, width: 28, height: 28)
     }
     workspace.needsLayout = true
   }
 
-  func refresh() {
-    let pane = w.activePane
-    if workspace.secondary?.w !== w.secondPane {
-      otherChanges.removeAll()
-      if let other = w.secondPane {
-        other.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.refresh() }.store(in: &otherChanges)
-        other.composer.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.refresh() }.store(in: &otherChanges)
-      }
-    }
-    if lastContext != w.sidebarContext { lastContext = w.sidebarContext; w.accessory.project = nil }
-    let state = w.splitState.flatMap { try? JSONEncoder().encode($0) }
-    if state != lastState { defaults.set(state, forKey: "TaskSplit.v3"); lastState = state }
-    if !observing {
-      observing = true
-      withObservationTracking {
-        _ = w.layout; _ = w.selection; _ = w.selecting
-        _ = w.secondPane?.layout; _ = w.secondPane?.selection; _ = w.secondPane?.selecting
-      } onChange: { [weak self] in
-        DispatchQueue.main.async { self?.observing = false; self?.refresh() }
-      }
-    }
-    outline.update(items: navigationItems(composerPresented: pane.composer.isPresented))
-    controls[1].isEnabled = pane.canGoBack || pane.selected != nil
-    controls[2].isEnabled = pane.canGoForward
-    controls[3].contentTintColor = pane.paletteMode == .search ? Kind.tasks.tint : HaruColors.textSecondary
-    history.update(selected: pane.isHistory)
-    trash.update(selected: pane.scope == .trash && pane.group.isEmpty)
-    workspace.update(w)
-    needsLayout = true
-    presentPending(pane)
+  private func captureModelState() -> ModelState {
+    let main = PaneState(w)
+    let second = w.secondPane.map { PaneState($0) }
+    let active = PaneState(w.activePane)
+    return ModelState(
+      active: active, main: main, second: second,
+      secondaryActive: w.secondaryActive, splitRatio: w.splitRatio,
+      sidebarContext: w.sidebarContext)
   }
 
-  private func show(_ controller: NSViewController, dismiss: @escaping () -> Void = {}) {
-    guard let window, window.attachedSheet == nil, presented == nil else { return }
-    let sheet = NSWindow(contentViewController: controller)
-    if controller.preferredContentSize.width > 0 { sheet.setContentSize(controller.preferredContentSize) }
-    presented = sheet
-    window.beginSheet(sheet) { [weak self] _ in
-      self?.presented = nil
+  private func invalidation(from old: ModelState, to new: ModelState) -> WorkspaceInvalidation {
+    guard old != new else { return [] }
+    var mask: WorkspaceInvalidation = []
+
+    let navigationStructure = old.active.catalog != new.active.catalog
+      || old.active.expandedLists != new.active.expandedLists
+      || old.active.composerPresented != new.active.composerPresented
+      || old.active.canOpenBeside != new.active.canOpenBeside
+      || (old.active.scope == .habits) != (new.active.scope == .habits)
+      || old.second?.id != new.second?.id || old.secondaryActive != new.secondaryActive
+    if navigationStructure { mask.insert(.navigation) }
+
+    let navigationSelection = old.active.id != new.active.id
+      || old.active.scope != new.active.scope || old.active.group != new.active.group
+      || old.active.namedView != new.active.namedView || old.active.viewKey != new.active.viewKey
+      || old.active.paneLayout != new.active.paneLayout || old.active.layout != new.active.layout
+    if navigationSelection { mask.insert(.navigationSelection) }
+
+    func rowsChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
+      guard let a, let b else { return a != nil || b != nil }
+      return a.rows != b.rows || a.library != b.library || a.catalog != b.catalog
+        || a.filter != b.filter || a.attention != b.attention
+        || a.viewKey != b.viewKey || a.viewPlaceKey != b.viewPlaceKey
+        || a.scope != b.scope || a.group != b.group || a.layout != b.layout
+        || a.paneLayout != b.paneLayout
+    }
+    let rows = rowsChanged(old.main, new.main) || rowsChanged(old.second, new.second)
+    if rows { mask.insert(.taskRows) }
+
+    func selectionChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
+      guard let a, let b else { return a != nil || b != nil }
+      return a.selected != b.selected || a.selecting != b.selecting || a.selection != b.selection
+        || a.highlighted != b.highlighted || a.editing != b.editing
+        || a.selectedHabitID != b.selectedHabitID || a.graphFocus != b.graphFocus
+        || a.graphSelection != b.graphSelection
+    }
+    let selection = selectionChanged(old.main, new.main) || selectionChanged(old.second, new.second)
+    if selection { mask.insert(.selection) }
+
+    let inspector = rows || selection
+      || old.sidebarContext != new.sidebarContext
+      || old.active.contextual != new.active.contextual
+      || old.main.contextual != new.main.contextual
+      || old.second?.contextual != new.second?.contextual
+      || old.active.viewKey != new.active.viewKey
+      || old.active.scope != new.active.scope || old.active.group != new.active.group
+    if inspector { mask.insert(.inspector) }
+
+    func presentationChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
+      guard let a, let b else { return a != nil || b != nil }
+      return a.paletteMode != b.paletteMode || a.composerPresented != b.composerPresented
+        || a.composerPrompt != b.composerPrompt || a.panelID != b.panelID
+        || a.connectionID != b.connectionID || a.repeatTaskID != b.repeatTaskID
+        || a.repeatProjectID != b.repeatProjectID || a.listSettingsID != b.listSettingsID
+        || a.managingLabels != b.managingLabels || a.review != b.review
+        || a.focusRequest != b.focusRequest || a.ready != b.ready || a.locked != b.locked
+        || a.canOpenBeside != b.canOpenBeside || a.accessoryVisible != b.accessoryVisible
+    }
+    let presentation = presentationChanged(old.main, new.main) || presentationChanged(old.second, new.second)
+      || old.second?.id != new.second?.id || old.secondaryActive != new.secondaryActive
+      || old.splitRatio != new.splitRatio
+    if presentation { mask.insert(.presentation) }
+
+    if old.main.locked != new.main.locked || old.main.ready != new.main.ready
+      || old.second?.locked != new.second?.locked || old.second?.ready != new.second?.ready
+    {
+      mask.insert(.appearance)
+    }
+    return mask
+  }
+
+  private func configureSecondary() {
+    let other = w.secondPane
+    guard other !== observedSecond else { return }
+    observedSecond = other
+    otherChanges.removeAll()
+    guard let other else { return }
+    other.objectWillChange.sink { [weak self] _ in self?.scheduleModelChange() }.store(in: &otherChanges)
+    other.composer.objectWillChange.sink { [weak self] _ in self?.scheduleModelChange() }.store(in: &otherChanges)
+    other.accessory.objectWillChange.sink { [weak self] _ in
+      self?.schedule([.inspector], checkModel: true)
+    }.store(in: &otherChanges)
+  }
+
+  private func installObservations() {
+    guard !observing else { return }
+    observing = true
+    withObservationTracking {
+      _ = w.layout
+      _ = w.paneLayout
+      _ = w.viewKey
+      _ = w.selection
+      _ = w.selecting
+      _ = w.secondPane?.layout
+      _ = w.secondPane?.selection
+      _ = w.secondPane?.selecting
+    } onChange: { [weak self] in
+      MainActor.assumeIsolated {
+        DispatchQueue.main.async {
+          guard let self else { return }
+          self.observing = false
+          self.scheduleModelChange()
+          self.installObservations()
+        }
+      }
+    }
+  }
+
+  private func scheduleModelChange() {
+    schedule([], checkModel: true)
+  }
+
+  private func schedule(_ invalidation: WorkspaceInvalidation, checkModel: Bool = false) {
+    if !invalidation.isEmpty { pendingInvalidation.formUnion(invalidation) }
+    if checkModel { pendingModelCheck = true }
+    guard !scheduled else { return }
+    scheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.scheduled = false
+      let requested = self.pendingInvalidation
+      self.pendingInvalidation = []
+      let check = self.pendingModelCheck
+      self.pendingModelCheck = false
+      var mask = requested
+      if check {
+        let next = self.captureModelState()
+        if let old = self.modelState {
+          mask.formUnion(self.invalidation(from: old, to: next))
+        } else {
+          mask.formUnion(.all)
+        }
+        self.modelState = next
+        self.configureSecondary()
+      }
+      if !mask.isEmpty { self.apply(mask) }
+      self.installObservations()
+    }
+  }
+
+  private func persistSplitIfNeeded() {
+    let split = w.splitState
+    guard split != lastSplitState || (split == nil && lastState != nil) else { return }
+    let data = split.flatMap { try? JSONEncoder().encode($0) }
+    if data != lastState {
+      defaults.set(data, forKey: "TaskSplit.v3")
+      lastState = data
+    }
+    lastSplitState = split
+  }
+
+  private func selectedNavigationIDs(for pane: TaskList) -> Set<String> {
+    var ids = Set<String>()
+    if pane.composer.isPresented { ids.insert("compose") }
+    if pane.paneLayout == .projects {
+      ids.insert("projects")
+    } else if !pane.group.isEmpty {
+      ids.insert("project:" + pane.group)
+    } else if pane.scope == .habits {
+      ids.insert("habits")
+    } else if pane.namedView == nil, [.inbox, .today, .upcoming, .all].contains(pane.scope) {
+      ids.insert("scope:" + pane.scope.rawValue)
+    }
+    return ids
+  }
+
+  private func refreshNavigation() {
+    let pane = w.activePane
+    outline.update(items: navigationItems(composerPresented: pane.composer.isPresented))
+  }
+
+  /// Full reconciliation used on first mount and explicit refresh requests.
+  func refresh() {
+    modelState = captureModelState()
+    configureSecondary()
+    installObservations()
+    apply(.all)
+  }
+
+  private func apply(_ invalidation: WorkspaceInvalidation) {
+    let pane = w.activePane
+    if lastContext != w.sidebarContext {
+      lastContext = w.sidebarContext
+      w.accessory.project = nil
+    }
+    if invalidation.intersects([.navigation, .navigationSelection]) {
+      window?.existingPresentations?.closeAll()
+    }
+    if invalidation.intersects([.navigation, .navigationSelection, .selection, .presentation]) {
+      persistSplitIfNeeded()
+    }
+    if invalidation.contains(.navigation) {
+      refreshNavigation()
+    } else if invalidation.contains(.navigationSelection) {
+      outline.updateSelection(selectedNavigationIDs(for: pane))
+    }
+    if invalidation.intersects([.navigation, .navigationSelection, .selection, .presentation, .appearance]) {
+      controls[1].isEnabled = pane.canGoBack || pane.selected != nil
+      controls[2].isEnabled = pane.canGoForward
+      controls[3].contentTintColor = pane.paletteMode == .search ? Kind.tasks.tint : HaruColors.textSecondary
+      history.update(selected: pane.isHistory)
+      trash.update(selected: pane.scope == .trash && pane.group.isEmpty)
+    }
+    if invalidation.contains(.geometry) {
+      needsLayout = true
+      workspace.needsLayout = true
+    }
+    if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance]) {
+      if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .presentation, .appearance]) {
+        workspace.update(w)
+      } else {
+        workspace.applyInvalidation(invalidation, for: w)
+      }
+      w.taskWindow?.syncNow(w, invalidation)
+      if let other = w.secondPane { w.taskWindow?.syncNow(other, invalidation) }
+      if invalidation.intersects([.navigation, .navigationSelection, .presentation, .geometry, .appearance]) {
+        needsLayout = true
+      }
+    }
+    if invalidation.contains(.presentation) {
+      reconcilePresentedSheet()
+      presentPending(pane)
+    }
+  }
+
+  private func show(
+    _ controller: NSViewController, owner: TaskList? = nil, key: String? = nil,
+    dismiss: @escaping () -> Void = {}
+  ) {
+    guard let window else { return }
+    let namespacedKey = key.map { "tasks.\($0)" }
+    let didPresent = window.sheetPresenter.present(controller, key: namespacedKey) { [weak self] in
+      guard let self else { return }
+      self.presentedPane = nil
       dismiss()
-      self?.refresh()
+      self.schedule([.presentation], checkModel: true)
+    }
+    if didPresent { presentedPane = owner }
+  }
+
+  private func pendingPresentationKey(for pane: TaskList) -> String? {
+    if let panel = pane.panel { return "panel.\(panel.id.uuidString)" }
+    if let connection = pane.connection { return "connection.\(connection.id.uuidString)" }
+    if let task = pane.repeatTask { return "repeatTask.\(task.id.uuidString)" }
+    if let project = pane.repeatProject { return "repeatProject.\(project.id)" }
+    if let list = pane.listSettingsTarget { return "listSettings.\(list.id)" }
+    if pane.managingLabels { return "labels" }
+    if let review = pane.review { return "review.\(String(describing: review))" }
+    return nil
+  }
+
+  private func reconcilePresentedSheet() {
+    guard let window, let presenter = window.existingSheetPresenter,
+      presenter.presentedKey?.hasPrefix("tasks.") == true,
+      let owner = presentedPane else { return }
+    let expected = pendingPresentationKey(for: owner).map { "tasks.\($0)" }
+    if presenter.presentedKey != expected {
+      presentedPane = nil
+      presenter.dismiss(ifKeyNotEqualTo: expected)
     }
   }
 
   private func presentPending(_ pane: TaskList) {
-    guard let window, presented == nil, window.attachedSheet == nil, !Privacy.shared.locked else { return }
+    guard let window, !window.sheetPresenter.isPresenting, !Privacy.shared.locked else { return }
     if pane.composer.isPresented || pane.composer.pendingDiscardPrompt != nil {
-      show(TaskComposerView(w: pane, coordinator: pane.composer)) { if pane.composer.isPresented { pane.composer.dismiss() } }
+      // TaskWindowContent owns the pane's TaskComposerHost; the composer is
+      // presented through NativeModalHost so it blocks workspace interaction.
+      return
     } else if let panel = pane.panel {
-      show(TaskChooser(w: pane, panel: panel, tool: panel.tool)) { if pane.panel?.id == panel.id { pane.panel = nil } }
+      show(
+        TaskChooser(w: pane, panel: panel, tool: panel.tool),
+        owner: pane, key: "panel.\(panel.id.uuidString)"
+      ) { if pane.panel?.id == panel.id { pane.panel = nil } }
     } else if let panel = pane.connection {
-      show(TaskConnectionPicker(w: pane, rows: panel.rows, tool: panel.tool) { [weak window] in
-        if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
-      }) { pane.connection = nil }
+      show(
+        TaskConnectionPicker(w: pane, rows: panel.rows, tool: panel.tool) { [weak window] in
+          if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
+        },
+        owner: pane, key: "connection.\(panel.id.uuidString)"
+      ) { pane.connection = nil }
     } else if let task = pane.repeatTask {
-      show(RepeatEditor(w: pane, task: task)) { pane.repeatTask = nil }
+      show(RepeatEditor(w: pane, task: task), owner: pane, key: "repeatTask.\(task.id.uuidString)") {
+        pane.repeatTask = nil
+      }
     } else if let list = pane.repeatProject {
-      show(RepeatEditor(w: pane, group: list)) { pane.repeatProject = nil }
+      show(RepeatEditor(w: pane, group: list), owner: pane, key: "repeatProject.\(list.id)") {
+        pane.repeatProject = nil
+      }
     } else if let list = pane.listSettingsTarget {
-      show(ListSettingsSheet(w: pane, list: list)) { pane.listSettingsTarget = nil }
+      show(ListSettingsSheet(w: pane, list: list), owner: pane, key: "listSettings.\(list.id)") {
+        pane.listSettingsTarget = nil
+      }
     } else if pane.managingLabels {
-      show(TaskLabelManagement(library: pane)) { pane.managingLabels = false }
+      show(TaskLabelManagement(library: pane), owner: pane, key: "labels") { pane.managingLabels = false }
     } else if let mode = pane.review {
-      show(TaskReview(w: pane, mode: mode)) { pane.review = nil }
+      show(TaskReview(w: pane, mode: mode), owner: pane, key: "review.\(String(describing: mode))") {
+        pane.review = nil
+      }
     }
   }
 
@@ -345,7 +757,7 @@ final class Product: DesktopSurface {
         item.editor = .init(initial: list.name, placeholder: String(localized: "List name")) { [weak self] value in
           self?.renaming = nil
           if let value, value != list.name, let current = w.catalog.activeGroup(list.id) { w.renameProject(current, to: value) }
-          self?.refresh()
+          self?.refreshNavigation()
         }
       }
       item.menu = { [weak self] close in
@@ -354,7 +766,7 @@ final class Product: DesktopSurface {
           menu.add("Project properties", "info.circle") { w.inspectProject(list.id) }
           menu.add("Open beside", "rectangle.split.2x1") { w.openBeside(.collection(.all, group: list.id)) }
         }
-        menu.add("Rename", "pencil") { self?.renaming = list.id; self?.refresh() }
+        menu.add("Rename", "pencil") { self?.renaming = list.id; self?.refreshNavigation() }
         menu.add("New task", "plus.circle") { w.browse(group: list.id); w.openComposer() }
         menu.add("Create sublist", "folder.badge.plus", enabled: w.catalog.canCreateChildList(under: list.id)) { self?.newList(list.id) }
         menu.add("Icon & color", "paintpalette") { self?.projectAction(.appearance, list) }

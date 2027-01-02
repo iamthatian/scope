@@ -357,12 +357,40 @@
     session.rebuildProjection()
   }
 
-  /// Adopt pending native typing before a structural command. Keep actual block
-  /// identities, marks and objects while the V2 compatibility projection is live.
+  /// Adopt pending native typing before a structural command. Uses the live V3
+  /// document directly when synchronized, falling back to V2 migration only when
+  /// converting an unmigrated trigger or reconciling out-of-sync native text.
   func prepareListCommand(in storage: NSTextStorage, at offset: Int, converting: Bool) throws -> (String, EditorSession) {
     guard supportsEditing, session.projectedRevision == nil || session.projectedRevision == session.revision
     else { throw CocoaError(.coderInvalidValue) }
     let body = HaruBlockSentinel.logicalString(of: storage)
+
+    // Fast path: when not converting a newly typed trigger and the live V3 session
+    // already matches `storage`, reuse the authoritative V3 tree without `migrateV2`.
+    if !converting,
+      let docDict = session.documentJSON,
+      let existingBlocks = blocks,
+      session.projection.totalUTF16Length == body.utf16.count,
+      existingBlocks.blocks.map(\.text).joined() == body
+    {
+      var markers: [String: Int] = [:]
+      var cursor = 0
+      var matchedID: String?
+      for block in existingBlocks.blocks {
+        if cursor == offset { matchedID = block.id }
+        if block.kind == .list, let marker = ListProjection.at(cursor, in: storage) {
+          markers[block.id + ":p"] = marker.preamble.length
+        }
+        cursor += block.text.utf16.count
+      }
+      if let matchedID {
+        let draft = session.draftForNativeInput()
+        draft.markerLengths = markers
+        try draft.install(docDict, revision: session.revision)
+        return (matchedID, draft)
+      }
+    }
+
     let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: embeds(in: storage),
       previous: blocks, edit: nil)
     let data = try JSONEncoder().encode(current)

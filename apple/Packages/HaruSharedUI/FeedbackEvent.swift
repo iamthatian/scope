@@ -11,8 +11,14 @@ enum FeedbackPresentation: Equatable, Sendable {
   case toast
   case actionableError
   case contextualNotice
+  /// Inline validation or correction inside the field or document being edited.
+  case inline
   case statusIndicator
+  /// Persistent synchronization status shown until the condition clears.
+  case persistentStatus
   case nativeAlert
+  /// Blocking condition requiring acknowledgement outside a feature view.
+  case blocking
   case progress
 }
 
@@ -36,9 +42,14 @@ enum FeedbackFeature: String, Hashable, Sendable {
 }
 
 /// Presentation scope for a feedback item.
-enum FeedbackScope: Equatable, Sendable {
+enum FeedbackScope: Hashable, Sendable {
   case window
   case feature(FeedbackFeature)
+  case library
+  case synchronization
+  case workspace
+  case document(UUID)
+  case operation(String)
 }
 
 /// Standardized message lifetimes.
@@ -81,9 +92,9 @@ enum FeedbackStatus: Equatable, Sendable {
   var title: String {
     switch self {
     case .idle: ""
-    case .offline: "Offline"
-    case .syncing: "Syncing"
-    case .synced: "Synced"
+    case .offline: String(localized: "Offline")
+    case .syncing: String(localized: "Syncing")
+    case .synced: String(localized: "Synced")
     }
   }
 
@@ -163,6 +174,11 @@ enum FeedbackEvent {
   case linkCopied(count: Int = 1)
   case documentExported(title: String, showInFinder: (@MainActor () -> Void)? = nil)
   case focusSessionFinished(title: String)
+  /// A committed task operation completed without a more specific event.
+  case taskOperationSucceeded(
+    title: String, detail: String? = nil, undo: (@MainActor () -> Void)? = nil,
+    receipt: UndoReceipt? = nil
+  )
 
   // Operation-scoped recoverable errors (persist until dismissed or resolved)
   case attachmentUploadFailed(
@@ -174,12 +190,35 @@ enum FeedbackEvent {
   case rawSystemError(
     id: String = "system.error", String, retry: (@MainActor () -> Void)? = nil
   )
+  /// A task move rejected or failed; scoped to the move operation rather than the board.
+  case taskMoveFailed(
+    operationID: String? = nil, count: Int = 1, detail: String? = nil,
+    retry: (@MainActor () -> Void)? = nil
+  )
+
+  // Inline property validation
+  case invalidPropertyInput(documentID: UUID? = nil, field: String? = nil, message: String)
+  case invalidPropertyResolved(documentID: UUID? = nil, field: String? = nil)
 
   // Persistent contextual notices (inside the affected feature)
   case notificationsDenied(feature: FeedbackFeature, openSettings: @MainActor () -> Void)
   case notificationsAllowed(feature: FeedbackFeature)
   case syncConflict(detail: String, resolve: (@MainActor () -> Void)? = nil)
   case syncConflictResolved
+  /// Document-scoped recovery notice; presented where the document is shown.
+  case documentRecoveryRequired(
+    documentID: UUID, detail: String? = nil, recover: (@MainActor () -> Void)? = nil
+  )
+  case documentRecoveryResolved(documentID: UUID)
+
+  // Synchronization status
+  /// An Apple Account change paused sync. Keep a persistent synchronization status visible.
+  case syncAccountChanged(detail: String? = nil, action: FeedbackAction? = nil)
+  /// Sync is temporarily unavailable; the status indicator is primary with an optional single toast.
+  case syncUnavailable(
+    detail: String? = nil, toast: Bool = false, retry: (@MainActor () -> Void)? = nil
+  )
+  case syncAvailable
 
   // Passive status indicators
   case statusChanged(FeedbackStatus)

@@ -422,15 +422,47 @@ extension EditorReplacement {
     case exitSource(block: NSRange, language: String, trimmedSource: String)
   }
 
+  /// Marks whitespace inserted automatically by source-block auto-indent so
+  /// triple-Return exit only discards editor-generated indentation and never
+  /// destroys deliberate user-typed whitespace.
+  static let autoIndentAttribute = NSAttributedString.Key("haru.autoIndent")
+
+  /// Outcome of routing a structural keyboard command through the shared semantic router.
+  enum CommandOutcome: Equatable {
+    case handled
+    case nativeFallback
+    case rejected
+  }
+
+  private static func isDisposableBlankSourceLine(
+    _ range: NSRange,
+    in storage: NSAttributedString,
+    text: NSString
+  ) -> Bool {
+    guard range.length > 0 else { return true }
+    let endsNL = text.character(at: NSMaxRange(range) - 1) == 10
+    let contentLen = endsNL ? range.length - 1 : range.length
+    if contentLen == 0 { return true }
+    for idx in range.location..<(range.location + contentLen) {
+      let ch = text.character(at: idx)
+      guard ch == 32 || ch == 9 else { return false }
+      guard storage.attribute(autoIndentAttribute, at: idx, effectiveRange: nil) as? Bool == true else {
+        return false
+      }
+    }
+    return true
+  }
+
   /// Handles `Return` (and `Shift-Return` with `allowExit: false`) inside a fenced
-  /// code, Mermaid, or LaTeX source block.
+  /// code, Mermaid, or LaTeX source block using `BlockSchema.ReturnPolicy.source`.
   ///
-  /// - `allowExit == true` on an empty (or whitespace-only) **final** line of a
-  ///   multi-line block exits cleanly into ordinary body prose (stripping the
-  ///   empty trailing line from the block and removing `fence` from the separator
-  ///   newline). Meaningful blank lines in the middle of a block are preserved.
-  /// - For `mermaid-source` / `latex-source`, exiting signals `.exitSource` so the
-  ///   view can render the preview while preserving the source.
+  /// - First and second Returns at the end of content stay inside the block.
+  /// - Third Return (when `exitAfterTrailingBreaks` trailing blank lines already exist)
+  ///   atomically removes the trailing blank lines and exits into one prose paragraph.
+  /// - Preserves interior blank lines, deliberate user whitespace, and an initially empty card.
+  /// - For `mermaid-source` / `latex-source`, exiting signals `.exitSource` with the
+  ///   exact block range, language, and trimmed source so the host renders preview without
+  ///   re-resolving block boundaries.
   /// - `allowExit == false` (Shift-Return) always inserts a newline inside the block.
   static func codeReturnAction(
     in storage: NSAttributedString,
@@ -445,63 +477,92 @@ extension EditorReplacement {
     else { return nil }
     let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
 
-    if allowExit, BlockSchema.spec(for: .code).exitsOnDoubleReturn, selection.length == 0, limit > 0 {
+    let requiredTrailingBreaks: Int
+    if case .source(let count) = BlockSchema.spec(for: .code).returnPolicy {
+      requiredTrailingBreaks = count
+    } else {
+      requiredTrailingBreaks = 0
+    }
+
+    if allowExit, requiredTrailingBreaks > 0, selection.length == 0, limit > 0 {
       let probe = selection.location < limit ? selection.location : limit - 1
       if let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit) {
         let isSourcePreview = language == "mermaid-source" || language == "latex-source"
+        let blockEnd = NSMaxRange(block)
+        let blockEndsWithNL = blockEnd > block.location && text.character(at: blockEnd - 1) == 10
 
-        // Subcase 1: Caret at EOF right after a fenced `\n` (empty final line at EOF).
-        if selection.location == limit, limit > block.location, text.character(at: limit - 1) == 10 {
-          if isSourcePreview {
-            var source = text.substring(with: block)
-            if source.hasSuffix("\n") { source.removeLast() }
-            return .exitSource(block: block, language: language, trimmedSource: source)
-          }
-          let sep = NSAttributedString(string: "\n", attributes: bodyAttributes)
-          return .replace(EditorReplacement(
-            NSRange(location: limit - 1, length: 1),
-            sep,
-            selection: NSRange(location: limit, length: 0)
-          ))
+        // Partition `block` into logical line ranges (plus a virtual trailing empty
+        // line at EOF when the block ends with `\n` at `limit`).
+        var lines: [NSRange] = []
+        var cursor = block.location
+        while cursor < blockEnd {
+          let raw = text.lineRange(for: NSRange(location: cursor, length: 0))
+          let end = min(NSMaxRange(raw), blockEnd)
+          lines.append(NSRange(location: raw.location, length: max(0, end - raw.location)))
+          guard end > cursor else { break }
+          cursor = end
+        }
+        let hasVirtualEOFLine = blockEnd == limit && blockEndsWithNL
+        if hasVirtualEOFLine {
+          lines.append(NSRange(location: limit, length: 0))
         }
 
-        // Subcase 2: Caret on an actual final line of the block (including EOF on a
-        // whitespace-only indented line) that is empty or whitespace-only and preceded
-        // by another line in the same block.
-        let anchor = min(selection.location, limit - 1)
-        let rawLine = text.lineRange(for: NSRange(location: anchor, length: 0))
-        let lineEnd = min(NSMaxRange(rawLine), limit)
-        let line = NSRange(location: rawLine.location, length: max(0, lineEnd - rawLine.location))
-        let isFinalLine = NSMaxRange(line) >= NSMaxRange(block)
-        let hasPrecedingLine = line.location > block.location && text.character(at: line.location - 1) == 10
-        let endsNL = line.length > 0 && text.character(at: NSMaxRange(line) - 1) == 10
-        let contentLen = endsNL ? line.length - 1 : line.length
-        let content = contentLen > 0 ? text.substring(with: NSRange(location: line.location, length: contentLen)) : ""
-        let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
-
-        if isFinalLine && hasPrecedingLine && isBlank {
-          if isSourcePreview {
-            let sourceRange = NSRange(location: block.location, length: (line.location - 1) - block.location)
-            let source = text.substring(with: sourceRange)
-            return .exitSource(block: block, language: language, trimmedSource: source)
-          }
-          let replaceRange = NSRange(location: line.location - 1, length: 1 + line.length)
-          if endsNL {
-            // Mid-document: separator `\n` + blank body line `\n`, caret on blank body line.
-            let out = NSAttributedString(string: "\n\n", attributes: bodyAttributes)
-            return .replace(EditorReplacement(
-              replaceRange,
-              out,
-              selection: NSRange(location: line.location, length: 0)
-            ))
+        if let lastLine = lines.last {
+          let caretOnFinalLine: Bool
+          if hasVirtualEOFLine {
+            caretOnFinalLine = selection.location == limit
           } else {
-            // EOF (e.g. indented empty final line): strip indentation and terminate with plain `\n`.
-            let out = NSAttributedString(string: "\n", attributes: bodyAttributes)
-            return .replace(EditorReplacement(
-              replaceRange,
-              out,
-              selection: NSRange(location: line.location, length: 0)
-            ))
+            caretOnFinalLine = selection.location >= lastLine.location && selection.location <= NSMaxRange(lastLine)
+          }
+
+          if caretOnFinalLine {
+            // Count consecutive disposable blank lines from the end of the block.
+            var trailingBlanks = 0
+            for line in lines.reversed() {
+              if isDisposableBlankSourceLine(line, in: storage, text: text) {
+                trailingBlanks += 1
+              } else {
+                break
+              }
+            }
+            // Exit when we have at least `requiredTrailingBreaks` trailing blank lines
+            // AND at least one line remains before them (preserving an initially empty card
+            // as 1 row when exiting after 3 Returns).
+            if trailingBlanks >= requiredTrailingBreaks && lines.count > requiredTrailingBreaks {
+              let firstRemovedLine = lines[lines.count - requiredTrailingBreaks]
+              let keptEnd = firstRemovedLine.location
+              // `keptEnd` is immediately after the `\n` terminating the last kept line.
+              let precedingNL = keptEnd > block.location && text.character(at: keptEnd - 1) == 10
+                ? keptEnd - 1
+                : keptEnd
+
+              if isSourcePreview {
+                let sourceLen = max(0, precedingNL - block.location)
+                let source = sourceLen > 0
+                  ? text.substring(with: NSRange(location: block.location, length: sourceLen))
+                  : ""
+                return .exitSource(block: block, language: language, trimmedSource: source)
+              }
+
+              let replaceRange = NSRange(location: precedingNL, length: blockEnd - precedingNL)
+              if blockEnd < limit {
+                // Mid-document: plain separator `\n` + blank body line `\n`, caret on blank body line.
+                let out = NSAttributedString(string: "\n\n", attributes: bodyAttributes)
+                return .replace(EditorReplacement(
+                  replaceRange,
+                  out,
+                  selection: NSRange(location: precedingNL + 1, length: 0)
+                ))
+              } else {
+                // EOF: plain separator `\n`, caret on trailing prose paragraph.
+                let out = NSAttributedString(string: "\n", attributes: bodyAttributes)
+                return .replace(EditorReplacement(
+                  replaceRange,
+                  out,
+                  selection: NSRange(location: precedingNL + 1, length: 0)
+                ))
+              }
+            }
           }
         }
       }
@@ -518,16 +579,35 @@ extension EditorReplacement {
     }
     let prefix = text.substring(with: NSRange(location: start, length: selection.location - start))
     if selection.length == 0, ["```", "~~~"].contains(prefix) { return nil }
-    let indent = prefix.prefix { $0 == " " || $0 == "\t" }
+    let indent = String(prefix.prefix { $0 == " " || $0 == "\t" })
     // Keep semantic block identity on new lines inside the same fenced block.
     var lineAttributes = attributes(language)
+    lineAttributes.removeValue(forKey: autoIndentAttribute)
     if limit > 0 {
       let probe = min(max(0, selection.location), limit - 1)
       if let blockId = storage.attribute(RichRun.key("blockId"), at: probe, effectiveRange: nil) as? String {
         lineAttributes[RichRun.key("blockId")] = blockId
       }
     }
-    return .replace(EditorReplacement(selection, NSAttributedString(string: "\n" + indent, attributes: lineAttributes)))
+
+    // If the current line only contains editor-generated auto-indent, clear that
+    // auto-indent before inserting the next newline so blank lines stay clean while
+    // preserving auto-indent on the newly created line.
+    var targetRange = selection
+    if selection.length == 0 && !prefix.isEmpty {
+      let prefixRange = NSRange(location: start, length: selection.location - start)
+      if isDisposableBlankSourceLine(prefixRange, in: storage, text: text) {
+        targetRange = prefixRange
+      }
+    }
+
+    let insertion = NSMutableAttributedString(string: "\n", attributes: lineAttributes)
+    if !indent.isEmpty {
+      var indentAttrs = lineAttributes
+      indentAttrs[autoIndentAttribute] = true
+      insertion.append(NSAttributedString(string: indent, attributes: indentAttrs))
+    }
+    return .replace(EditorReplacement(targetRange, insertion))
   }
 
   // A block mark can include its terminator or end just before it. Insert

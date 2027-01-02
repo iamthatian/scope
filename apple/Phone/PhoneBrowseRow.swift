@@ -73,6 +73,11 @@ struct PhoneListEntry: Identifiable {
     }
     required init?(coder: NSCoder) { nil }
 
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window == nil { invalidateHint() }
+    }
+
     func configure(_ row: PhoneBrowseRow, tooltip: TooltipCoordinator?) {
       let previous = value
       if previous?.title != row.title || previous?.expanded != row.expanded || !isUserInteractionEnabled {
@@ -241,6 +246,7 @@ final class PhoneDirectory: UITableViewController {
     title.text = group.title.uppercased()
     title.font = .preferredFont(forTextStyle: .footnote)
     title.textColor = .secondaryLabel
+    title.accessibilityTraits = .header
     let add = UIButton(type: .system, primaryAction: action)
     add.setTitle(nil, for: .normal)
     add.accessibilityLabel = action.title
@@ -293,6 +299,18 @@ final class PhoneDirectory: UITableViewController {
       field.rightViewMode = .always
     }
     required init?(coder: NSCoder) { nil }
+
+    override func prepareForReuse() {
+      super.prepareForReuse()
+      row.invalidateHint()
+      if field.isFirstResponder { field.resignFirstResponder() }
+      field.isHidden = true
+      commit = nil
+      preview?.removeFromSuperview()
+      preview = nil
+      row.isHidden = false
+    }
+
     func update(_ entry: Entry, tooltip: TooltipCoordinator?, library: AppModel?) {
       depth = CGFloat(entry.depth) * 14
       row.configure(entry.value, tooltip: tooltip)
@@ -301,8 +319,13 @@ final class PhoneDirectory: UITableViewController {
       field.text = entry.draft
       field.placeholder = entry.placeholder
       separatorInset.left = 52
-      if !field.isHidden {
-        DispatchQueue.main.async { [weak field] in if field?.isHidden == false { field?.becomeFirstResponder() } }
+      if !field.isHidden, !field.isFirstResponder {
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.field.isHidden, self.field.window != nil,
+            !self.field.isFirstResponder, self.commit != nil
+          else { return }
+          self.field.becomeFirstResponder()
+        }
       }
       if let record = entry.record, let library {
         let preview = preview ?? PhoneRecordCell(frame: .zero)

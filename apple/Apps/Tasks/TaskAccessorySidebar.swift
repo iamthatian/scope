@@ -116,143 +116,475 @@ enum SidebarPage: Int, CaseIterable {
   }
 }
 
+// Only phased, horizontal trackpad events that began inside this host qualify.
+// Leave pointer drags, unphased wheels and horizontal child scroll views alone.
 private final class SidebarSwipe: NSView {
-    var changed: ((CGFloat, Bool) -> Void)?
-    private var monitor: Any?
-    private var horizontal: Bool? = false
-    private var delta = CGPoint.zero
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func viewDidMoveToWindow() {
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-      guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-        MainActor.assumeIsolated { self?.consume(event) == true } ? nil : event
-      }
-    }
-    private func consume(_ event: NSEvent) -> Bool {
-      guard event.window === window, event.hasPreciseScrollingDeltas else { return false }
-      if !event.momentumPhase.isEmpty { return horizontal == true }
-      guard !event.phase.isEmpty else { return false }
-      if event.phase.contains(.began) {
-        horizontal = false
-        guard !isHiddenOrHasHiddenAncestor, bounds.contains(convert(event.locationInWindow, from: nil)),
-          !DragSessionCoordinator.shared.isDragging, NSEvent.pressedMouseButtons == 0 else { return false }
-        var child = window?.contentView?.hitTest(event.locationInWindow)
-        while let view = child {
-          if let scroll = view as? NSScrollView, scroll.hasHorizontalScroller,
-             (scroll.documentView?.frame.width ?? 0) > scroll.contentSize.width + 1 { return false }
-          child = view.superview
-        }
-        horizontal = nil
-        delta = .zero
-      }
-      guard horizontal != false else { return false }
-      delta.x -= event.scrollingDeltaX
-      delta.y += event.scrollingDeltaY
-      if horizontal == nil, max(abs(delta.x), abs(delta.y)) >= 3 {
-        horizontal = abs(delta.x) > abs(delta.y)
-      }
-      guard horizontal == true else { return false }
-      let finished = !event.phase.intersection([.ended, .cancelled]).isEmpty
-      let fraction = min(1, max(-1, delta.x / max(1, bounds.width * 0.7)))
-      changed?(event.phase.contains(.cancelled) ? 0 : fraction, finished)
-      return true
+  var changed: ((CGFloat, Bool) -> Void)?
+  var isEnabled = true {
+    didSet {
+      guard !isEnabled else { return }
+      horizontal = false
+      delta = .zero
     }
   }
+  private var monitor: Any?
+  private var horizontal: Bool? = false
+  private var delta = CGPoint.zero
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { stopMonitoring() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+  override func viewDidMoveToWindow() {
+    stopMonitoring()
+    guard window != nil else { return }
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+      MainActor.assumeIsolated { self?.consume(event) == true } ? nil : event
+    }
+  }
+  private func stopMonitoring() {
+    if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+  }
+  private func consume(_ event: NSEvent) -> Bool {
+    guard isEnabled, event.window === window, event.hasPreciseScrollingDeltas else { return false }
+    if !event.momentumPhase.isEmpty { return horizontal == true }
+    guard !event.phase.isEmpty else { return false }
+    if event.phase.contains(.began) {
+      horizontal = false
+      guard !isHiddenOrHasHiddenAncestor, bounds.contains(convert(event.locationInWindow, from: nil)),
+        !DragSessionCoordinator.shared.isDragging, NSEvent.pressedMouseButtons == 0 else { return false }
+      var child = window?.contentView?.hitTest(event.locationInWindow)
+      while let view = child {
+        if let scroll = view as? NSScrollView, scroll.hasHorizontalScroller,
+           (scroll.documentView?.frame.width ?? 0) > scroll.contentSize.width + 1 { return false }
+        child = view.superview
+      }
+      horizontal = nil
+      delta = .zero
+    }
+    guard horizontal != false else { return false }
+    delta.x -= event.scrollingDeltaX
+    delta.y += event.scrollingDeltaY
+    if horizontal == nil, max(abs(delta.x), abs(delta.y)) >= 3 {
+      horizontal = abs(delta.x) > abs(delta.y)
+    }
+    guard horizontal == true else { return false }
+    let finished = !event.phase.intersection([.ended, .cancelled]).isEmpty
+    let fraction = min(1, max(-1, delta.x / max(1, bounds.width * 0.7)))
+    changed?(event.phase.contains(.cancelled) ? 0 : fraction, finished)
+    return true
+  }
+}
+
+private final class AccessorySidebarClipView: DesktopSurface {
+  init() {
+    super.init(.clear)
+    clipsToBounds = true
+    wantsLayer = true
+    layer?.masksToBounds = true
+  }
+  required init?(coder: NSCoder) { nil }
+}
+
+private final class AccessorySidebarTrackView: NSView {
+  override var isFlipped: Bool { true }
+  override init(frame frameRect: NSRect = .zero) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.masksToBounds = false
+  }
+  required init?(coder: NSCoder) { nil }
+}
 
 final class TaskAccessorySidebar: DesktopSurface {
   private let w: TaskList
-  private let switcher = NSSegmentedControl()
+  private let switcher = AccessorySidebarSwitcher()
+  private let clip = AccessorySidebarClipView()
+  private let track = AccessorySidebarTrackView()
   private let swipe = SidebarSwipe()
-  private var content: NSView?
-  private var controller: NSViewController?
-  private var identity = ""
+  private var pages: [SidebarPage: NSView] = [:]
+  private var contextPages: [String: [SidebarPage: NSView]] = [:]
+  private var contextOrder: [String] = []
+  private var activeContext: String?
+  private var currentPage: SidebarPage = .properties
+  private var logicalPosition: CGFloat = 0
+  private var interactiveProgress: CGFloat = 0
+  private var transitionRevision = 0
+  private var subscriptions = Set<AnyCancellable>()
+  private static let trackAnimationKey = "accessorySidebarTrack"
+
   init(_ w: TaskList) {
     self.w = w
     super.init(HaruColors.surfaceSidebar)
     clipsToBounds = true
-    switcher.segmentCount = SidebarPage.allCases.count
-    switcher.segmentStyle = .separated
-    switcher.trackingMode = .selectOne
-    for page in SidebarPage.allCases {
-      switcher.setImage(NSImage(systemSymbolName: page.icon, accessibilityDescription: page.title), forSegment: page.rawValue)
-      switcher.setToolTip(page.title, forSegment: page.rawValue)
-      switcher.setWidth(HaruMetrics.AccessorySidebar.segmentWidth, forSegment: page.rawValue)
-    }
-    switcher.target = self
-    switcher.action = #selector(select)
-    swipe.changed = { [weak self] fraction, ended in
-      guard let self else { return }
-      let offset = self.userInterfaceLayoutDirection == .rightToLeft ? -fraction : fraction
-      if ended {
-        self.content?.layer?.setAffineTransform(.identity)
-        if let page = SidebarPage(rawValue: self.switcher.selectedSegment + Int(offset.rounded())) {
-          w.accessory.select(page, in: w)
-        }
-      } else { self.content?.layer?.setAffineTransform(.init(translationX: -fraction * self.bounds.width, y: 0)) }
-    }
+    clip.addSubview(track)
+    addSubview(clip)
+    switcher.onSelect = { [weak self] page in self?.select(page) }
     addSubview(switcher)
+    swipe.changed = { [weak self] fraction, finished in self?.swipeChanged(fraction, finished) }
     addSubview(swipe)
+    w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      guard let self, self.window != nil, !self.isHiddenOrHasHiddenAncestor else { return }
+      self.refresh()
+    }.store(in: &subscriptions)
+    w.accessory.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      guard let self, self.window != nil, !self.isHiddenOrHasHiddenAncestor else { return }
+      self.refresh()
+    }.store(in: &subscriptions)
   }
   required init?(coder: NSCoder) { nil }
-  @objc private func select() {
-    if let page = SidebarPage(rawValue: switcher.selectedSegment) { w.accessory.select(page, in: w) }
+
+  private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+  private var isRTL: Bool { userInterfaceLayoutDirection == .rightToLeft }
+
+  private func visualPosition(_ logical: CGFloat) -> CGFloat {
+    isRTL ? CGFloat(SidebarPage.allCases.count - 1) - logical : logical
   }
+
   func refresh() {
-    let state = w.accessory, page = state.page(in: w), session = state.session(in: w)
-    switcher.selectedSegment = page.rawValue
-    switcher.isHidden = w.restrictedSidebar
-    let selection = state.project.map(TaskList.ContextualSelection.project) ?? w.contextualSelection
-    let key = w.sidebarContext + String(page.rawValue) + (page == .properties ? String(describing: selection) : "")
-    guard key != identity else { (content as? TaskSidebarTasks)?.refresh(); return }
-    identity = key
-    content?.removeFromSuperview()
-    controller = nil
-    content = nil
+    guard !w.showsTaskDetail else { return }
+    let state = w.accessory
+    let page = state.page(in: w)
+    let session = state.session(in: w)
+    let context = w.sidebarContext
+    if context != activeContext {
+      transitionRevision &+= 1
+      switchContext(to: context)
+      currentPage = page
+      logicalPosition = CGFloat(page.rawValue)
+      interactiveProgress = 0
+      switcher.setSelection(page, progress: CGFloat(page.rawValue), animated: false)
+      ensurePage(page, session: session)
+      updatePageVisibility()
+      needsLayout = true
+      applyRestingLayoutIfPossible()
+    } else if page != currentPage {
+      if currentPage == .properties { dismissPropertiesPresentations() }
+      transitionRevision &+= 1
+      currentPage = page
+      logicalPosition = CGFloat(page.rawValue)
+      interactiveProgress = 0
+      ensurePage(page, session: session)
+      updatePageVisibility()
+      switcher.setSelection(page, progress: CGFloat(page.rawValue), animated: false)
+      needsLayout = true
+      applyRestingLayoutIfPossible()
+    } else {
+      ensurePage(page, session: session)
+    }
+    switcher.setRestricted(w.restrictedSidebar)
+    swipe.isEnabled = !w.restrictedSidebar
+    refreshPage(page, session: session)
+  }
+
+  private func refreshPage(_ page: SidebarPage, session: SidebarSession) {
     switch page {
-    case .tasks: content = TaskSidebarTasks(w: w, session: session)
+    case .properties:
+      let override = w.accessory.project.flatMap {
+        w.catalog.activeGroup($0) != nil && !w.restrictedSidebar ? $0 : nil
+      }
+      (pages[.properties] as? AccessorySidebarPropertiesPage)?
+        .refresh(projectOverride: override, restricted: w.restrictedSidebar)
+    case .tasks:
+      (pages[.tasks] as? TaskSidebarTasks)?.refresh()
     case .schedule:
       session.anchor(w)
-      content = CalendarPanel(w: w, calendar: session.calendar)
-    case .properties:
-      if case .task(let id) = selection, let row = w.item(id) {
-        controller = TaskPropertiesInspector(w: w, row: row)
-      } else {
-        let summary = TaskFormController()
-        let w = self.w
-        switch selection {
-        case .tasks(let ids):
-          summary.form.label("\(ids.count) tasks selected", heading: true)
-          summary.form.append(BatchBar(w: w), height: 40)
-        case .habit:
-          if let habit = w.selectedHabit {
-            summary.form.label(habit.name, heading: true)
-            summary.form.button("Habit properties", "info.circle") { w.habitPropertiesPresented = true }
-          }
-        case .project(let id):
-          if let list = w.catalog.activeGroup(id) {
-            if state.project != nil { summary.form.button("Follow selection") { state.project = nil } }
-            summary.form.label(list.name, heading: true)
-            let tasks = w.items.filter { !$0.trashed && $0.collectionID == list.id }
-            summary.form.label("\(tasks.filter { $0.completed != nil }.count) of \(tasks.count) completed")
-            summary.form.button("List settings", "gearshape") { w.listSettingsTarget = list }
-            summary.form.button("Repeat", "repeat") { w.repeatProject = list }
-            summary.form.button("Open overview", "doc.text") { w.browse(group: id); w.openProjectOverview() }
-          }
-        default: summary.form.label("Select a task to see its properties.")
-        }
-        controller = summary
-      }
-      content = controller?.view
     }
-    if let content { content.wantsLayer = true; addSubview(content, positioned: .below, relativeTo: swipe) }
+  }
+
+  private func ensurePage(_ page: SidebarPage, session: SidebarSession) {
+    guard pages[page] == nil else { return }
+    let view: NSView
+    switch page {
+    case .properties:
+      view = AccessorySidebarPropertiesPage(w: w, session: session)
+    case .tasks:
+      view = TaskSidebarTasks(w: w, session: session)
+    case .schedule:
+      session.anchor(w)
+      view = AccessorySidebarSchedulePage(w: w, session: session)
+    }
+    pages[page] = view
+    view.isHidden = page != currentPage
+    track.addSubview(view)
     needsLayout = true
   }
+
+  private func dismissPropertiesPresentations() {
+    (pages[.properties] as? AccessorySidebarPropertiesPage)?.dismissPresentations()
+  }
+
+  private func switchContext(to next: String) {
+    dismissPropertiesPresentations()
+    transitionRevision &+= 1
+    if let activeContext {
+      for view in pages.values {
+        view.isHidden = true
+        view.setAccessibilityHidden(true)
+      }
+      contextPages[activeContext] = pages
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    track.layer?.removeAnimation(forKey: Self.trackAnimationKey)
+    track.layer?.transform = CATransform3DIdentity
+    CATransaction.commit()
+    activeContext = next
+    pages = contextPages[next] ?? [:]
+    contextOrder.removeAll { $0 == next }
+    contextOrder.append(next)
+    while contextOrder.count > 6 {
+      let evicted = contextOrder.removeFirst()
+      if evicted == next { continue }
+      if let stale = contextPages.removeValue(forKey: evicted) {
+        for view in stale.values { view.removeFromSuperview() }
+      }
+    }
+  }
+
+  private func updatePageVisibility(extra: Set<SidebarPage> = []) {
+    for (page, view) in pages {
+      let visible = page == currentPage || extra.contains(page)
+      if view.isHidden != !visible {
+        view.isHidden = !visible
+        if visible { view.needsLayout = true }
+      }
+      view.setAccessibilityHidden(page != currentPage)
+    }
+  }
+
+  private func select(_ page: SidebarPage) {
+    guard !w.restrictedSidebar || page == .properties else { return }
+    guard !DragSessionCoordinator.shared.isDragging else { return }
+    guard page != currentPage || interactiveProgress != 0 else { return }
+    settle(to: page, animated: !reduceMotion)
+  }
+
+  private func swipeChanged(_ fraction: CGFloat, _ finished: Bool) {
+    guard !w.restrictedSidebar, !DragSessionCoordinator.shared.isDragging else { return }
+    let sign: CGFloat = isRTL ? -1 : 1
+    let base = CGFloat(currentPage.rawValue)
+    let session = w.accessory.session(in: w)
+    let value = min(2, max(0, base + sign * fraction))
+    if finished {
+      let destination = SidebarPage(rawValue: Int(value.rounded())) ?? currentPage
+      if destination != currentPage { settle(to: destination, animated: !reduceMotion) }
+      else { snapBack() }
+      return
+    }
+    guard !reduceMotion else { return }
+    let width = clip.bounds.width
+    guard width > 0 else { return }
+    transitionRevision &+= 1
+    if let lower = SidebarPage(rawValue: Int(floor(value))) { ensurePage(lower, session: session) }
+    if let upper = SidebarPage(rawValue: Int(ceil(value))) { ensurePage(upper, session: session) }
+    let low = max(0, Int(floor(value)))
+    let high = min(2, Int(ceil(value)))
+    var visible = Set<SidebarPage>()
+    for index in low...high {
+      if let page = SidebarPage(rawValue: index) { visible.insert(page) }
+    }
+    visible.remove(currentPage)
+    updatePageVisibility(extra: visible)
+    layoutPages()
+    logicalPosition = value
+    interactiveProgress = value - base
+    let resting = -visualPosition(base) * width
+    if abs(track.frame.origin.x - resting) > 0.01 {
+      track.frame = CGRect(x: resting, y: 0, width: width * CGFloat(SidebarPage.allCases.count),
+        height: clip.bounds.height)
+    }
+    let delta = -(visualPosition(value) - visualPosition(base)) * width
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    track.layer?.removeAnimation(forKey: Self.trackAnimationKey)
+    track.layer?.transform = CATransform3DMakeTranslation(delta, 0, 0)
+    CATransaction.commit()
+    switcher.setProgress(value, animated: false)
+  }
+
+  private func snapBack() {
+    let base = CGFloat(currentPage.rawValue)
+    logicalPosition = base
+    interactiveProgress = 0
+    transitionRevision &+= 1
+    let revision = transitionRevision
+    let currentTx = track.layer?.presentation()?.transform.m41 ?? track.layer?.transform.m41 ?? 0
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    track.layer?.removeAnimation(forKey: Self.trackAnimationKey)
+    track.layer?.transform = CATransform3DIdentity
+    CATransaction.commit()
+    if !reduceMotion, abs(currentTx) > 0.5 {
+      let slide = CABasicAnimation(keyPath: "transform.translation.x")
+      slide.fromValue = currentTx
+      slide.toValue = 0
+      slide.duration = 0.18
+      slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.72, 0.22, 1)
+      CATransaction.begin()
+      CATransaction.setCompletionBlock { [weak self] in
+        MainActor.assumeIsolated { self?.finishTransition(revision) }
+      }
+      track.layer?.add(slide, forKey: Self.trackAnimationKey)
+      CATransaction.commit()
+    } else {
+      finishTransition(revision)
+    }
+    switcher.setSelection(currentPage, progress: base, animated: !reduceMotion)
+  }
+
+  private func settle(to destination: SidebarPage, animated: Bool) {
+    guard !w.restrictedSidebar || destination == .properties else { return }
+    guard !DragSessionCoordinator.shared.isDragging else { return }
+    let session = w.accessory.session(in: w)
+    let oldPage = currentPage
+    ensurePage(destination, session: session)
+    updatePageVisibility()
+    guard bounds.width > 0 else {
+      transitionRevision &+= 1
+      currentPage = destination
+      logicalPosition = CGFloat(destination.rawValue)
+      interactiveProgress = 0
+      updatePageVisibility()
+      w.accessory.select(destination, in: w)
+      switcher.setSelection(destination, progress: CGFloat(destination.rawValue), animated: false)
+      return
+    }
+    layoutPages()
+    let width = clip.bounds.width
+    let currentTx = track.layer?.presentation()?.transform.m41 ?? track.layer?.transform.m41 ?? 0
+    let currentOrigin = track.frame.minX + currentTx
+    let targetOrigin = -visualPosition(CGFloat(destination.rawValue)) * width
+    let targetLogical = CGFloat(destination.rawValue)
+    let from = currentOrigin - targetOrigin
+    if destination != .properties { dismissPropertiesPresentations() }
+    currentPage = destination
+    logicalPosition = targetLogical
+    interactiveProgress = 0
+    updatePageVisibility(extra: [oldPage])
+    w.accessory.select(destination, in: w)
+    transitionRevision &+= 1
+    let revision = transitionRevision
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    track.frame.origin.x = targetOrigin
+    track.layer?.removeAnimation(forKey: Self.trackAnimationKey)
+    track.layer?.transform = CATransform3DIdentity
+    CATransaction.commit()
+    if animated, !reduceMotion, abs(from) > 0.5 {
+      let slide = CABasicAnimation(keyPath: "transform.translation.x")
+      slide.fromValue = from
+      slide.toValue = 0
+      slide.duration = 0.18
+      slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.72, 0.22, 1)
+      CATransaction.begin()
+      CATransaction.setCompletionBlock { [weak self] in
+        MainActor.assumeIsolated { self?.finishTransition(revision) }
+      }
+      track.layer?.add(slide, forKey: Self.trackAnimationKey)
+      CATransaction.commit()
+    } else {
+      finishTransition(revision)
+    }
+    switcher.setSelection(destination, progress: targetLogical, animated: animated && !reduceMotion)
+    refreshPage(destination, session: session)
+    needsLayout = true
+  }
+
+  private func applyRestingLayoutIfPossible() {
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    layoutTrackResting()
+    layoutPages()
+    if let active = pages[currentPage] {
+      active.needsLayout = true
+      active.layoutSubtreeIfNeeded()
+    }
+  }
+
+  private func finishTransition(_ revision: Int) {
+    guard transitionRevision == revision else { return }
+    updatePageVisibility()
+  }
+
+  private func layoutPages() {
+    let width = clip.bounds.width
+    let height = clip.bounds.height
+    guard width > 0, height > 0 else { return }
+    for (page, view) in pages {
+      let frame = CGRect(x: visualPosition(CGFloat(page.rawValue)) * width, y: 0, width: width, height: height)
+      if view.frame != frame {
+        view.frame = frame
+        view.needsLayout = true
+      }
+    }
+  }
+
+  private func layoutTrackResting() {
+    let width = clip.bounds.width
+    let height = clip.bounds.height
+    guard width > 0, height > 0 else { return }
+    let restingOrigin = -visualPosition(CGFloat(currentPage.rawValue)) * width
+    let target = CGRect(x: restingOrigin, y: 0, width: width * CGFloat(SidebarPage.allCases.count), height: height)
+    let frameChanged = track.frame != target
+    let settling = track.layer?.animation(forKey: Self.trackAnimationKey) != nil
+    if frameChanged || (interactiveProgress == 0 && !settling) {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      track.frame = target
+      if interactiveProgress == 0 {
+        track.layer?.removeAnimation(forKey: Self.trackAnimationKey)
+        track.layer?.transform = CATransform3DIdentity
+      } else {
+        let delta = -(visualPosition(logicalPosition) - visualPosition(CGFloat(currentPage.rawValue))) * width
+        track.layer?.transform = CATransform3DMakeTranslation(delta, 0, 0)
+      }
+      CATransaction.commit()
+    } else if interactiveProgress != 0 {
+      let delta = -(visualPosition(logicalPosition) - visualPosition(CGFloat(currentPage.rawValue))) * width
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      track.layer?.transform = CATransform3DMakeTranslation(delta, 0, 0)
+      CATransaction.commit()
+    }
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { dismissPropertiesPresentations() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    needsLayout = true
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+    switcher.needsDisplay = true
+    switcher.needsLayout = true
+  }
+
   override func layout() {
     super.layout()
-    let size = switcher.intrinsicContentSize
-    switcher.frame = CGRect(x: (bounds.width - size.width) / 2, y: 10, width: size.width, height: 26)
-    content?.frame = CGRect(x: 0, y: 44, width: bounds.width, height: max(0, bounds.height - 44))
+    let switcherSize = CGSize(
+      width: HaruMetrics.AccessorySidebar.segmentWidth * CGFloat(SidebarPage.allCases.count)
+        + HaruMetrics.AccessorySidebar.switcherInset * 2,
+      height: HaruMetrics.AccessorySidebar.segmentHeight + HaruMetrics.AccessorySidebar.switcherInset * 2)
+    switcher.frame = CGRect(
+      x: floor((bounds.width - switcherSize.width) / 2),
+      y: floor((WindowChrome.barHeight - switcherSize.height) / 2),
+      width: switcherSize.width,
+      height: switcherSize.height)
+    let top = WindowChrome.barHeight
+    clip.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+    layoutTrackResting()
+    layoutPages()
+    if let active = pages[currentPage] {
+      active.needsLayout = true
+      active.layoutSubtreeIfNeeded()
+    }
     swipe.frame = bounds
+    AccessorySidebarProbe.record("switcher", switcher)
   }
 }

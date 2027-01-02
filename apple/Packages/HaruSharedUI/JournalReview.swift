@@ -157,6 +157,7 @@
       private let previewLabel = NSTextField(wrappingLabelWithString: "")
       private let metaLabel = NSTextField(labelWithString: "")
       private let thumbView = NSImageView()
+      private var thumbTask: Task<Void, Never>?
       private var hasPreview = false
       private var hasMeta = false
       private var hasThumb = false
@@ -222,10 +223,11 @@
           thumbView.layer?.masksToBounds = true
           thumbView.layer?.backgroundColor = HaruColors.primaryTone(opacity: 0.06).cgColor
           thumbView.imageScaling = .scaleProportionallyUpOrDown
-          Task { @MainActor [weak self] in
-            if let data = try? w.file(imageKey, for: entry.id), let img = NSImage(data: data) {
-              self?.thumbView.image = img
-            }
+          let scale = NSScreen.main?.backingScaleFactor ?? 2
+          thumbTask = Task { @MainActor [weak thumbView] in
+            let image = await EntryThumbnail.load(imageKey, id: entry.id, from: w, scale: scale)
+            guard !Task.isCancelled, let image, let thumbView else { return }
+            thumbView.image = NSImage(cgImage: image, size: NSSize(width: 44, height: 44))
           }
         } else {
           thumbView.isHidden = true
@@ -237,6 +239,15 @@
       }
 
       required init?(coder: NSCoder) { nil }
+
+      deinit {
+        thumbTask?.cancel()
+      }
+
+      override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { thumbTask?.cancel() }
+        super.viewWillMove(toWindow: newWindow)
+      }
 
       var preferredHeight: CGFloat {
         var h: CGFloat = 20
@@ -273,6 +284,8 @@
     }
   #else
     @MainActor final class EntryPreview: UIView {
+      private var thumbTask: Task<Void, Never>?
+
       init(w: Diary, entry: Entry) {
         super.init(frame: .zero)
         let row = UIStackView()
@@ -396,16 +409,25 @@
             thumb.widthAnchor.constraint(equalToConstant: 44),
             thumb.heightAnchor.constraint(equalToConstant: 44),
           ])
-          Task { @MainActor [weak thumb] in
-            if let data = try? w.file(imageKey, for: entry.id), let img = UIImage(data: data) {
-              thumb?.image = img
-            }
+          thumbTask = Task { @MainActor [weak thumb] in
+            let image = await EntryThumbnail.load(imageKey, id: entry.id, from: w, scale: 2)
+            guard !Task.isCancelled, let image, let thumb else { return }
+            thumb.image = UIImage(cgImage: image)
           }
           row.addArrangedSubview(thumb)
         }
       }
 
       required init?(coder: NSCoder) { nil }
+
+      deinit {
+        thumbTask?.cancel()
+      }
+
+      override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { thumbTask?.cancel() }
+      }
     }
   #endif
 
@@ -680,6 +702,8 @@
             : HaruColors.primaryTone(opacity: 0.08)
           card.radius = 12
           card.toolTip = day.formatted(date: .complete, time: .omitted)
+          card.setAccessibilityLabel(day.formatted(date: .complete, time: .omitted))
+          card.setAccessibilityValue(String(localized: "\(dayEntries.count) entries"))
           card.frame = CGRect(x: x + CGFloat(i) * (cardW + gap), y: y, width: cardW, height: cardH)
 
           let wd = NSTextField(labelWithString: day.formatted(.dateTime.weekday(.abbreviated)))
@@ -911,6 +935,8 @@
               ? HaruColors.secondaryTone(opacity: 0.11)
               : Kind.journal.tint.withAlphaComponent(min(1.0, 0.35 + Double(n) * 0.2))
             sq.toolTip = "\(day.formatted(date: .abbreviated, time: .omitted)) · \(n) entries"
+            sq.setAccessibilityLabel(day.formatted(date: .abbreviated, time: .omitted))
+            sq.setAccessibilityValue(String(localized: "\(n) entries"))
             sq.frame = CGRect(
               x: 12 + CGFloat(c) * (sqW + cellGap),
               y: 34 + CGFloat(r) * (sqH + cellGap),
@@ -1110,13 +1136,19 @@
         let displayEntries = (period == .year || hasFilter) ? periodEntries : selectedDayEntries
 
         var cy = y
+        let newW: CGFloat = 86
+        let printW: CGFloat = 58
+        let pdfW: CGFloat = 132
+        let mdW: CGFloat = 122
+        let controlsW = newW + (periodEntries.isEmpty ? 0 : printW + pdfW + mdW + 18)
         let headingText = (period == .year || hasFilter)
           ? "Entries (\(displayEntries.count))"
           : selectedDay.formatted(.dateTime.weekday(.wide).month(.wide).day())
         let heading = NSTextField(labelWithString: headingText)
         heading.font = .systemFont(ofSize: 15, weight: .semibold)
         heading.textColor = HaruColors.textPrimary
-        heading.frame = CGRect(x: x, y: cy + 2, width: max(120, width - 360), height: 20)
+        heading.frame = CGRect(
+          x: x, y: cy + 2, width: max(0, width - controlsW - 14), height: 20)
         docView.addSubview(heading)
 
         var rightX = x + width
@@ -1130,7 +1162,6 @@
         newBtn.contentTintColor = HaruColors.onPrimaryAction
         newBtn.fillColor = Kind.journal.stamp
         newBtn.radius = 6
-        let newW: CGFloat = 86
         rightX -= newW
         newBtn.frame = CGRect(x: rightX, y: cy, width: newW, height: 24)
         docView.addSubview(newBtn)
@@ -1149,10 +1180,35 @@
           printBtn.contentTintColor = HaruColors.textPrimary
           printBtn.fillColor = HaruColors.surfaceSecondary
           printBtn.radius = 6
-          let printW: CGFloat = 58
           rightX -= printW + 6
           printBtn.frame = CGRect(x: rightX, y: cy, width: printW, height: 24)
           docView.addSubview(printBtn)
+
+          let pdfBtn = ReviewTapButton { [weak self] in
+            guard let self else { return }
+            do {
+              let doc = try PrintDocument(PrintDocument.pages(for: periodEntries))
+              SettingsUI.exportData(
+                from: self, data: doc.data, filename: "Haru Journal.pdf", type: .pdf
+              ) { [weak self] result in
+                if case .failure(let error) = result {
+                  self?.message = error.localizedDescription
+                  self?.rebuild()
+                }
+              }
+            } catch {
+              self.message = error.localizedDescription
+              self.rebuild()
+            }
+          }
+          pdfBtn.title = String(localized: "Export text PDF…")
+          pdfBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+          pdfBtn.contentTintColor = HaruColors.textPrimary
+          pdfBtn.fillColor = HaruColors.surfaceSecondary
+          pdfBtn.radius = 6
+          rightX -= pdfW + 6
+          pdfBtn.frame = CGRect(x: rightX, y: cy, width: pdfW, height: 24)
+          docView.addSubview(pdfBtn)
 
           let mdBtn = ReviewTapButton { [weak self] in
             guard let self, !self.exporting else { return }
@@ -1173,7 +1229,6 @@
           mdBtn.contentTintColor = HaruColors.textPrimary
           mdBtn.fillColor = HaruColors.surfaceSecondary
           mdBtn.radius = 6
-          let mdW: CGFloat = 122
           rightX -= mdW + 6
           mdBtn.frame = CGRect(x: rightX, y: cy, width: mdW, height: 24)
           docView.addSubview(mdBtn)
@@ -1230,10 +1285,14 @@
       private var exporting = false
       private var message: String?
       private var loadedKey: String?
+      private var needsRefresh = false
+      private var isVisible = false
       private var cancellables = Set<AnyCancellable>()
+      private var sections = [UIView]()
 
       private let scrollView = UIScrollView()
       private let stack = UIStackView()
+      private let daySuggestions = DaySuggestions(day: Date())
 
       init(w: Diary, open: @escaping (Entry) -> Void, write: @escaping (Date) -> Void) {
         self.w = w
@@ -1268,26 +1327,48 @@
           stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
         ])
 
+        daySuggestions.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(daySuggestions)
         restoreCalendar()
 
         w.objectWillChange
           .receive(on: DispatchQueue.main)
           .sink { [weak self] _ in
             guard let self else { return }
-            if self.loadedKey != self.w.viewKey {
-              self.rememberCalendar()
-              self.restoreCalendar()
+            if !self.isVisible || self.viewIfLoaded?.window == nil {
+              self.needsRefresh = true
             } else {
-              self.loadReport(resetFilters: false)
-              self.rebuild()
+              self.modelChanged()
             }
           }
           .store(in: &cancellables)
       }
 
+      override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isVisible = true
+        if needsRefresh {
+          needsRefresh = false
+          modelChanged()
+        }
+        daySuggestions.resume()
+      }
+
       override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isVisible = false
         rememberCalendar()
+        daySuggestions.cancelPending()
+      }
+
+      private func modelChanged() {
+        if loadedKey != w.viewKey {
+          rememberCalendar()
+          restoreCalendar()
+        } else {
+          loadReport(resetFilters: false)
+          rebuild()
+        }
       }
 
       private func rememberCalendar() {
@@ -1355,7 +1436,8 @@
       }
 
       private func rebuild() {
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for view in sections { view.removeFromSuperview() }
+        sections.removeAll(keepingCapacity: true)
 
         let span = calendar.dateInterval(of: period.component, for: focusDate)
         let selectedSpan = calendar.dateInterval(of: .day, for: selectedDay)
@@ -1365,19 +1447,25 @@
         }
         let entriesByDay = Dictionary(grouping: scoped) { calendar.startOfDay(for: $0.date) }
 
-        stack.addArrangedSubview(makeHeader())
+        addSection(makeHeader())
 
         switch period {
         case .week:
-          stack.addArrangedSubview(makeWeekGrid(entriesByDay))
+          addSection(makeWeekGrid(entriesByDay))
         case .month:
-          stack.addArrangedSubview(makeMonthGrid(entriesByDay))
+          addSection(makeMonthGrid(entriesByDay))
         case .year:
-          stack.addArrangedSubview(makeYearGrid(entriesByDay))
+          addSection(makeYearGrid(entriesByDay))
         }
 
-        stack.addArrangedSubview(makeInsightsSection())
-        stack.addArrangedSubview(makeEntriesSection(entriesByDay))
+        addSection(makeInsightsSection())
+        addSection(makeEntriesSection(entriesByDay))
+        daySuggestions.setDay(selectedDay)
+      }
+
+      private func addSection(_ view: UIView) {
+        stack.insertArrangedSubview(view, at: sections.count)
+        sections.append(view)
       }
 
       private func makeHeader() -> UIView {
@@ -1467,6 +1555,9 @@
             ? Kind.journal.tint.withAlphaComponent(0.55)
             : HaruColors.primaryTone(opacity: 0.08)).cgColor
 
+          card.accessibilityLabel = day.formatted(date: .complete, time: .omitted)
+          card.accessibilityValue = String(localized: "\(dayEntries.count) entries")
+
           let inner = UIStackView()
           inner.axis = .vertical
           inner.alignment = .center
@@ -1497,6 +1588,28 @@
           inner.addArrangedSubview(wd)
           inner.addArrangedSubview(num)
           inner.addArrangedSubview(cnt)
+
+          let distinctMoods = Array(dayEntries.flatMap(\.resolvedMoods))
+          for obs in distinctMoods.prefix(3) {
+            let chip = UILabel()
+            chip.text = " \(obs.mood) "
+            chip.font = .systemFont(ofSize: 9.5, weight: .medium)
+            chip.textColor = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
+            chip.backgroundColor = selected
+              ? HaruColors.onDarkSurface.withAlphaComponent(0.22)
+              : Kind.journal.tint.withAlphaComponent(0.12)
+            chip.layer.cornerRadius = 6
+            chip.clipsToBounds = true
+            chip.lineBreakMode = .byTruncatingTail
+            inner.addArrangedSubview(chip)
+          }
+          if distinctMoods.count > 3 {
+            let more = UILabel()
+            more.text = "+\(distinctMoods.count - 3) more"
+            more.font = .systemFont(ofSize: 9)
+            more.textColor = selected ? HaruColors.onDarkSurfaceMuted : HaruColors.textSecondary
+            inner.addArrangedSubview(more)
+          }
           row.addArrangedSubview(card)
         }
         return row
@@ -1573,38 +1686,49 @@
               ? Kind.journal.tint.withAlphaComponent(0.55)
               : HaruColors.primaryTone(opacity: 0.05)).cgColor
             btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 58).isActive = true
+
+            let cell = UIStackView()
+            cell.axis = .vertical
+            cell.alignment = .center
+            cell.spacing = 1
+            cell.isUserInteractionEnabled = false
+            cell.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(cell)
+            NSLayoutConstraint.activate([
+              cell.topAnchor.constraint(equalTo: btn.topAnchor, constant: 5),
+              cell.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 2),
+              cell.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -2),
+              cell.bottomAnchor.constraint(lessThanOrEqualTo: btn.bottomAnchor, constant: -4),
+            ])
 
             let num = UILabel()
             num.text = day.formatted(.dateTime.day())
             num.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: (selected || isToday || n > 0) ? .semibold : .regular)
             num.textColor = selected ? HaruColors.onPrimaryAction : (isToday ? Kind.journal.tint : HaruColors.textPrimary)
             num.textAlignment = .center
-            num.isUserInteractionEnabled = false
-            num.translatesAutoresizingMaskIntoConstraints = false
-            btn.addSubview(num)
-            NSLayoutConstraint.activate([
-              num.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
-              num.topAnchor.constraint(equalTo: btn.topAnchor, constant: 6),
-            ])
+            cell.addArrangedSubview(num)
 
-            if n > 0 {
-              let dots = UILabel()
-              dots.text = String(repeating: "•", count: min(n, 3))
-              dots.font = .systemFont(ofSize: 10, weight: .bold)
-              dots.textColor = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
-              dots.textAlignment = .center
-              dots.isUserInteractionEnabled = false
-              dots.translatesAutoresizingMaskIntoConstraints = false
-              btn.addSubview(dots)
-              NSLayoutConstraint.activate([
-                dots.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
-                dots.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -4),
-              ])
+            let dots = UILabel()
+            dots.text = n > 0 ? String(repeating: "•", count: min(n, 3)) : " "
+            dots.font = .systemFont(ofSize: 10, weight: .bold)
+            dots.textColor = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
+            dots.textAlignment = .center
+            cell.addArrangedSubview(dots)
+
+            let moods = dayEntries.flatMap(\.resolvedMoods)
+            if let first = moods.first {
+              let mood = UILabel()
+              mood.text = moods.count > 1 ? "\(first.mood) +\(moods.count - 1)" : first.mood
+              mood.font = .systemFont(ofSize: 9.5)
+              mood.textColor = selected ? HaruColors.onDarkSurfaceFullText : HaruColors.textSecondary
+              mood.textAlignment = .center
+              mood.lineBreakMode = .byTruncatingTail
+              cell.addArrangedSubview(mood)
             }
 
             btn.accessibilityLabel = day.formatted(date: .complete, time: .omitted)
-            btn.accessibilityValue = "\(n) entries"
+            btn.accessibilityValue = String(localized: "\(n) entries")
             row.addArrangedSubview(btn)
           }
           grid.addArrangedSubview(row)
@@ -1635,42 +1759,96 @@
               let days = (0..<count).compactMap { calendar.date(byAdding: .day, value: $0, to: monthStart) }
               let total = days.reduce(0) { $0 + (entriesByDay[calendar.startOfDay(for: $1)]?.count ?? 0) }
 
-              let btn = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
-                self?.focusDate = monthStart
-                self?.selectedDay = monthStart
-                self?.period = .month
-                self?.loadReport(resetFilters: true)
-                self?.rebuild()
-              })
-              btn.backgroundColor = HaruColors.surfaceSidebar
-              btn.layer.cornerRadius = 10
-              btn.layer.borderWidth = 1
-              btn.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+              let card = UIView()
+              card.backgroundColor = HaruColors.surfaceSidebar
+              card.layer.cornerRadius = 10
+              card.layer.borderWidth = 1
+              card.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+              card.translatesAutoresizingMaskIntoConstraints = false
 
-              let inner = UIStackView()
-              inner.axis = .horizontal
-              inner.isUserInteractionEnabled = false
-              inner.translatesAutoresizingMaskIntoConstraints = false
-              btn.addSubview(inner)
+              let column = UIStackView()
+              column.axis = .vertical
+              column.spacing = 8
+              column.translatesAutoresizingMaskIntoConstraints = false
+              card.addSubview(column)
               NSLayoutConstraint.activate([
-                inner.topAnchor.constraint(equalTo: btn.topAnchor, constant: 12),
-                inner.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 12),
-                inner.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -12),
-                inner.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -12),
+                card.heightAnchor.constraint(equalToConstant: 138),
+                column.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+                column.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+                column.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+                column.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -12),
               ])
 
-              let name = UILabel()
-              name.text = monthDate.formatted(.dateTime.month(.wide))
-              name.font = .preferredFont(forTextStyle: .subheadline)
-              name.textColor = HaruColors.textPrimary
+              let header = UIStackView()
+              header.axis = .horizontal
+              header.alignment = .center
+              header.distribution = .equalSpacing
+              let name = UIButton(type: .system)
+              name.setTitle(monthDate.formatted(.dateTime.month(.wide)), for: .normal)
+              name.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+              name.setTitleColor(HaruColors.textPrimary, for: .normal)
+              name.contentHorizontalAlignment = .leading
+              name.accessibilityLabel = monthDate.formatted(.dateTime.month(.wide).year())
+              name.addAction(
+                UIAction { [weak self] _ in
+                  self?.focusDate = monthStart
+                  self?.selectedDay = monthStart
+                  self?.period = .month
+                  self?.loadReport(resetFilters: true)
+                  self?.rebuild()
+                }, for: .touchUpInside)
               let cnt = UILabel()
               cnt.text = total > 0 ? "\(total)" : ""
               cnt.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
               cnt.textColor = Kind.journal.tint
               cnt.setContentHuggingPriority(.required, for: .horizontal)
-              inner.addArrangedSubview(name)
-              inner.addArrangedSubview(cnt)
-              row.addArrangedSubview(btn)
+              header.addArrangedSubview(name)
+              header.addArrangedSubview(cnt)
+              column.addArrangedSubview(header)
+
+              let grid = UIStackView()
+              grid.axis = .vertical
+              grid.spacing = 2
+              let monthLeading = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
+              let totalSlots = monthLeading + days.count
+              let totalRows = (totalSlots + 6) / 7
+              for r in 0..<totalRows {
+                let gridRow = UIStackView()
+                gridRow.axis = .horizontal
+                gridRow.spacing = 2
+                gridRow.distribution = .fillEqually
+                for c in 0..<7 {
+                  let slot = r * 7 + c
+                  let dayIdx = slot - monthLeading
+                  guard dayIdx >= 0 && dayIdx < days.count else {
+                    gridRow.addArrangedSubview(UIView())
+                    continue
+                  }
+                  let day = days[dayIdx]
+                  let n = entriesByDay[calendar.startOfDay(for: day)]?.count ?? 0
+                  let btn = UIButton(type: .custom)
+                  btn.backgroundColor = n == 0
+                    ? HaruColors.secondaryTone(opacity: 0.11)
+                    : Kind.journal.tint.withAlphaComponent(min(1.0, 0.35 + Double(n) * 0.2))
+                  btn.layer.cornerRadius = 2.5
+                  btn.translatesAutoresizingMaskIntoConstraints = false
+                  btn.heightAnchor.constraint(equalToConstant: 12).isActive = true
+                  btn.accessibilityLabel = day.formatted(date: .abbreviated, time: .omitted)
+                  btn.accessibilityValue = String(localized: "\(n) entries")
+                  btn.addAction(
+                    UIAction { [weak self] _ in
+                      self?.selectedDay = day
+                      self?.focusDate = day
+                      self?.rebuild()
+                    }, for: .touchUpInside)
+                  gridRow.addArrangedSubview(btn)
+                }
+                grid.addArrangedSubview(gridRow)
+              }
+              column.addArrangedSubview(grid)
+              row.addArrangedSubview(card)
+            } else {
+              row.addArrangedSubview(UIView())
             }
           }
           outer.addArrangedSubview(row)
@@ -1876,6 +2054,37 @@
         newBtn.setContentHuggingPriority(.required, for: .horizontal)
         header.addArrangedSubview(newBtn)
         section.addArrangedSubview(header)
+
+        if !periodEntries.isEmpty {
+          let actions = UIStackView()
+          actions.axis = .horizontal
+          actions.spacing = 8
+          var mdConfig = UIButton.Configuration.tinted()
+          mdConfig.title = String(localized: "Export Markdown…")
+          mdConfig.image = UIImage(systemName: "square.and.arrow.up")
+          mdConfig.imagePadding = 6
+          mdConfig.buttonSize = .small
+          let mdBtn = UIButton(configuration: mdConfig, primaryAction: UIAction { [weak self] _ in
+            guard let self, !self.exporting else { return }
+            self.exporting = true
+            Task { @MainActor [weak self] in
+              guard let self else { return }
+              defer { self.exporting = false }
+              do {
+                _ = try await self.w.exportMarkdown(
+                  periodEntries, named: "Journal-\(self.period.title)")
+              } catch {
+                self.message = error.localizedDescription
+                self.rebuild()
+              }
+            }
+          })
+          mdBtn.accessibilityLabel = String(localized: "Export Markdown…")
+          actions.addArrangedSubview(mdBtn)
+          actions.addArrangedSubview(UIView())
+          section.addArrangedSubview(actions)
+          section.addArrangedSubview(PrintExport(rows: periodEntries))
+        }
 
         if displayEntries.isEmpty {
           let empty = UILabel()

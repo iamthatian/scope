@@ -40,9 +40,10 @@ import UIKit
     var entries: [Entry] = []
 
     func eligible(in window: NSWindow) -> Entry? {
-      entries.first {
+      guard let interaction = window.existingInteraction else { return nil }
+      return entries.first {
         guard let overlay = $0.overlay, overlay.window === window, $0.coordinator != nil else { return false }
-        return window.interaction.permits(.tooltip, overlay)
+        return interaction.permits(.tooltip, overlay)
       }
     }
     func suspendHelp() {
@@ -59,7 +60,7 @@ import UIKit
   }
 
   private static func entry(in window: NSWindow) -> Entry? {
-    (window.interaction.help as? Registry)?.eligible(in: window)
+    (window.existingInteraction?.help as? Registry)?.eligible(in: window)
   }
 
   static func register(window: NSWindow, coordinator: TooltipCoordinator, overlay: NSView, container: CGRect) {
@@ -79,7 +80,7 @@ import UIKit
   }
 
   static func unregister(window: NSWindow, coordinator: TooltipCoordinator, overlay: NSView) {
-    guard let registry = window.interaction.help as? Registry else { return }
+    guard let registry = window.existingInteraction?.help as? Registry else { return }
     registry.entries.removeAll { $0.overlay === overlay && $0.coordinator === coordinator }
     coordinator.dismiss(reason: .anchorInvalidated)
   }
@@ -134,7 +135,7 @@ extension NSView {
     groupID: String? = nil,
     coordinator overrideCoordinator: TooltipCoordinator? = nil
   ) -> Bool {
-    guard window?.interaction.permits(.tooltip, self) == true, !content.isEmpty else {
+    guard window?.existingInteraction?.permits(.tooltip, self) == true, !content.isEmpty else {
       haruInvalidateTooltip(id: id, coordinator: overrideCoordinator)
       return false
     }

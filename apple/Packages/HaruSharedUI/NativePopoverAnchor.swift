@@ -30,11 +30,31 @@ import Foundation
     var popup: NSPopover?
     var preferredEdge: NSRectEdge = .minY
     var dismissed: (() -> Void)?
+    private var peer: HaruPresentationCoordinator.Peer?
+    private var peerObserver: UUID?
+    private weak var peerCoordinator: HaruPresentationCoordinator?
+    private let peerID = "popoverAnchor.\(UUID().uuidString)"
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+      if let window, window !== newWindow { close() }
+      super.viewWillMove(toWindow: newWindow)
+    }
+
     func show(_ controller: NSViewController, preferredEdge: NSRectEdge = .minY, onDismiss: (() -> Void)? = nil) {
       close()
+      haruDismissTooltips()
+      let coordinator = window?.presentations
+      let token = coordinator?.open(peerID: peerID)
+      peer = token
+      peerCoordinator = coordinator
+      if let coordinator, let token {
+        peerObserver = coordinator.observe { [weak self] active in
+          guard let self, active != token else { return }
+          self.close()
+        }
+      }
       self.preferredEdge = preferredEdge
       self.dismissed = onDismiss
       let popover = NSPopover()
@@ -71,15 +91,29 @@ import Foundation
       }
     }
 
+    private func releasePeer() {
+      if let observer = peerObserver {
+        peerCoordinator?.removeObserver(observer)
+        peerObserver = nil
+      }
+      if let token = peer {
+        peerCoordinator?.close(token)
+        peer = nil
+      }
+      peerCoordinator = nil
+    }
+
     func popoverDidClose(_ notification: Notification) {
       guard let closed = notification.object as? NSPopover, closed === popup else { return }
       popup = nil
+      releasePeer()
       let callback = dismissed
       dismissed = nil
       callback?()
     }
 
     func close() {
+      releasePeer()
       dismissed = nil
       popup?.delegate = nil
       popup?.close()

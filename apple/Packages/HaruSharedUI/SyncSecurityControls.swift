@@ -41,6 +41,8 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
     private var busy = false
     private var removing: Data?
     private var cancellables = Set<AnyCancellable>()
+    private weak var authorizeButton: SettingsActionButton?
+    private weak var recoverButton: SettingsActionButton?
 
     private let dynamicContainer = NSStackView()
     private let incomingField = NSTextField()
@@ -74,10 +76,12 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
       headerRow.addArrangedSubview(title)
 
       incomingField.placeholderString = String(localized: "Public enrollment key")
+      incomingField.setAccessibilityLabel(String(localized: "Public enrollment key"))
       incomingField.delegate = self
       incomingField.translatesAutoresizingMaskIntoConstraints = false
 
       recoveryField.placeholderString = String(localized: "Original owner recovery key")
+      recoveryField.setAccessibilityLabel(String(localized: "Original owner recovery key"))
       recoveryField.delegate = self
       recoveryField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -109,14 +113,32 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if window == nil { recoveryField.stringValue = "" }
+      if window == nil {
+        recoveryField.stringValue = ""
+        updateDerivedControls()
+      }
     }
 
     func controlTextDidChange(_ obj: Notification) {
-      rebuild()
+      updateDerivedControls()
+    }
+
+    private func updateDerivedControls() {
+      if let authorizeButton {
+        let bytes = Data(base64Encoded: incomingField.stringValue) ?? Data()
+        let valid = bytes.isEmpty ? nil : bytes
+        authorizeButton.isHidden = valid == nil
+        if let valid {
+          authorizeButton.title = "Authorize " + syncSecurityFingerprint(valid)
+        }
+        authorizeButton.isEnabled = !busy && valid != nil
+      }
+      recoverButton?.isEnabled = !busy && !recoveryField.stringValue.isEmpty
     }
 
     private func rebuild() {
+      authorizeButton = nil
+      recoverButton = nil
       for view in dynamicContainer.arrangedSubviews {
         dynamicContainer.removeArrangedSubview(view)
         view.removeFromSuperview()
@@ -152,7 +174,9 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
 
       if let manifest {
         let policyHeader = SettingsUI.label(
-          "Key generation \(manifest.policy.epoch) · Policy \(manifest.policy.generation)")
+          String(
+            localized:
+              "Key generation \(manifest.policy.epoch) · Policy \(manifest.policy.generation)"))
         let policyNote = SettingsUI.label(
           manifest.policy.epoch == 1
             ? String(
@@ -194,14 +218,11 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
             dynamicContainer.addArrangedSubview(incomingField)
             incomingField.widthAnchor.constraint(equalTo: dynamicContainer.widthAnchor).isActive = true
 
-            if let bytes = Data(base64Encoded: incomingField.stringValue), !bytes.isEmpty {
-              let authBtn = SettingsUI.button("Authorize " + syncSecurityFingerprint(bytes)) {
-                [weak self] in
-                self?.request("Authorize device")
-              }
-              authBtn.isEnabled = !busy
-              dynamicContainer.addArrangedSubview(authBtn)
+            let authBtn = SettingsUI.button("") { [weak self] in
+              self?.request("Authorize device")
             }
+            dynamicContainer.addArrangedSubview(authBtn)
+            authorizeButton = authBtn
 
             for recipient in manifest.recipients {
               let revokeBtn = SettingsUI.button(
@@ -250,8 +271,8 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
         ) { [weak self] in
           self?.run("recover")
         }
-        recoverBtn.isEnabled = !busy && !recoveryField.stringValue.isEmpty
         dynamicContainer.addArrangedSubview(recoverBtn)
+        recoverButton = recoverBtn
       }
 
       if busy {
@@ -262,6 +283,7 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
 
       messageLabel.stringValue = message
       messageLabel.isHidden = message.isEmpty
+      updateDerivedControls()
     }
 
     private func request(_ action: String, removing: Data? = nil) {
@@ -361,6 +383,8 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
     private var busy = false
     private var removing: Data?
     private var cancellables = Set<AnyCancellable>()
+    private weak var authorizeButton: UIButton?
+    private weak var recoverButton: UIButton?
 
     private let dynamicContainer = UIStackView()
     private let incomingField = UITextField()
@@ -378,12 +402,14 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
       translatesAutoresizingMaskIntoConstraints = false
 
       incomingField.placeholder = String(localized: "Public enrollment key")
+      incomingField.accessibilityLabel = String(localized: "Public enrollment key")
       incomingField.borderStyle = .roundedRect
       incomingField.autocorrectionType = .no
       incomingField.autocapitalizationType = .none
       incomingField.addTarget(self, action: #selector(fieldChanged), for: .editingChanged)
 
       recoveryField.placeholder = String(localized: "Original owner recovery key")
+      recoveryField.accessibilityLabel = String(localized: "Original owner recovery key")
       recoveryField.borderStyle = .roundedRect
       recoveryField.isSecureTextEntry = true
       recoveryField.addTarget(self, action: #selector(fieldChanged), for: .editingChanged)
@@ -412,14 +438,34 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
 
     override func didMoveToWindow() {
       super.didMoveToWindow()
-      if window == nil { recoveryField.text = "" }
+      if window == nil {
+        recoveryField.text = ""
+        updateDerivedControls()
+      }
     }
 
     @objc private func fieldChanged() {
-      rebuild()
+      updateDerivedControls()
+    }
+
+    private func updateDerivedControls() {
+      if let authorizeButton {
+        let bytes = Data(base64Encoded: incomingField.text ?? "") ?? Data()
+        let valid = bytes.isEmpty ? nil : bytes
+        authorizeButton.isHidden = valid == nil
+        if let valid {
+          var config = authorizeButton.configuration ?? .filled()
+          config.title = "Authorize " + syncSecurityFingerprint(valid)
+          authorizeButton.configuration = config
+        }
+        authorizeButton.isEnabled = !busy && valid != nil
+      }
+      recoverButton?.isEnabled = !busy && !(recoveryField.text ?? "").isEmpty
     }
 
     private func rebuild() {
+      authorizeButton = nil
+      recoverButton = nil
       for view in dynamicContainer.arrangedSubviews {
         dynamicContainer.removeArrangedSubview(view)
         view.removeFromSuperview()
@@ -453,7 +499,9 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
       if let manifest {
         dynamicContainer.addArrangedSubview(
           SettingsUI.label(
-            "Key generation \(manifest.policy.epoch) · Policy \(manifest.policy.generation)"))
+            String(
+              localized:
+                "Key generation \(manifest.policy.epoch) · Policy \(manifest.policy.generation)")))
         dynamicContainer.addArrangedSubview(
           SettingsUI.label(
             manifest.policy.epoch == 1
@@ -491,14 +539,11 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
             incomingField.isEnabled = !busy
             dynamicContainer.addArrangedSubview(incomingField)
 
-            if let bytes = Data(base64Encoded: incomingField.text ?? ""), !bytes.isEmpty {
-              let authBtn = SettingsUI.button("Authorize " + syncSecurityFingerprint(bytes)) {
-                [weak self] in
-                self?.request("Authorize device")
-              }
-              authBtn.isEnabled = !busy
-              dynamicContainer.addArrangedSubview(authBtn)
+            let authBtn = SettingsUI.button("") { [weak self] in
+              self?.request("Authorize device")
             }
+            dynamicContainer.addArrangedSubview(authBtn)
+            authorizeButton = authBtn
 
             for recipient in manifest.recipients {
               let revokeBtn = SettingsUI.button(
@@ -546,8 +591,8 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
         ) { [weak self] in
           self?.run("recover")
         }
-        recoverBtn.isEnabled = !busy && !(recoveryField.text ?? "").isEmpty
         dynamicContainer.addArrangedSubview(recoverBtn)
+        recoverButton = recoverBtn
       }
 
       if busy {
@@ -558,6 +603,7 @@ private func syncSecurityConfirmationMessage(for action: String) -> String {
 
       messageLabel.text = message
       messageLabel.isHidden = message.isEmpty
+      updateDerivedControls()
     }
 
     private func request(_ action: String, removing: Data? = nil) {

@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 #if SIDEBAR_MODULE
 @testable import HaruBench
 #endif
@@ -96,8 +95,10 @@ import SwiftUI
           let bounds = panel.convert(panel.bounds, to: window.contentView!)
           precondition(panel.bounds.width == width)
           precondition(track.size == CGSize(width: 120, height: 30) && abs(track.midX - bounds.midX) < 1)
-          precondition(track.midY == 22 && header.minX == bounds.minX + 16 && header.width == width - 32)
-          precondition(header.minY == 56 && header.height == 28)
+          precondition(track.midY == 22 && header.minX == bounds.minX + 16 && header.width == width - 32,
+            "page=\(page) width=\(width) bounds=\(bounds) track=\(track) header=\(header)")
+          precondition(header.minY == 56 && header.height == 28,
+            "page=\(page) width=\(width) header=\(header)")
         }
         let today = frame("today")
         precondition(today.height == 24 && today.midY == frame("schedule").midY)

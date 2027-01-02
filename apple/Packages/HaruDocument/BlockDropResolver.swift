@@ -558,7 +558,8 @@ import Foundation
     at offset: Int,
     in storage: NSAttributedString,
     logicalLength: Int,
-    isEditable: Bool = true
+    isEditable: Bool = true,
+    projectionIndex: ProjectionIndex? = nil
   ) -> StructuralBlock? {
     guard logicalLength > 0, isEditable else { return nil }
     let text = (storage as? NSTextStorage)?.mutableString ?? (storage.string as NSString)
@@ -594,10 +595,26 @@ import Foundation
     } else if let attrLoc,
       storage.attribute(RichRun.key("tableHeader"), at: attrLoc, effectiveRange: nil) != nil
         || storage.attribute(RichRun.key("tableRow"), at: attrLoc, effectiveRange: nil) != nil
-        || (storage.attribute(RichRun.key("payload"), at: attrLoc, effectiveRange: nil) != nil
-          && text.character(at: attrLoc) == 0xFFFC)
     {
       kind = .table
+      moveUnit = .node
+    } else if let attrLoc,
+      let payload = storage.attribute(RichRun.key("payload"), at: attrLoc, effectiveRange: nil),
+      text.character(at: attrLoc) == 0xFFFC
+    {
+      if HaruTablePayload.table(in: payload) != nil {
+        kind = .table
+      } else if storage.attribute(RichRun.key("math"), at: attrLoc, effectiveRange: nil) != nil {
+        kind = .equation
+      } else if let lang = storage.attribute(RichRun.key("fence"), at: attrLoc, effectiveRange: nil) as? String,
+        ["math", "mathjax", "tex", "latex"].contains(lang.lowercased())
+      {
+        kind = .equation
+      } else if storage.attribute(RichRun.key("image"), at: attrLoc, effectiveRange: nil) != nil {
+        kind = .image
+      } else {
+        kind = .diagram
+      }
       moveUnit = .node
     } else if let attrLoc,
       storage.attribute(RichRun.key("quote"), at: attrLoc, effectiveRange: nil) != nil
@@ -647,7 +664,9 @@ import Foundation
       kind: kind, text: trimmed, isEditable: isEditable, hasConflictingInteraction: false),
       moveRange.length > 0
     else { return nil }
-    let id = "native-\(tag)-\(blockRange.location)"
+    let semanticID = projectionIndex?.semanticPoint(forNativeOffset: blockRange.location)?.nodeID
+      ?? attrLoc.flatMap { storage.attribute(RichRun.key("blockId"), at: $0, effectiveRange: nil) as? String }
+    let id = semanticID ?? "native-\(tag)-\(blockRange.location)"
     let source: BlockSchema.StructuralDragSource
     switch moveUnit {
     case .outlineSection: source = .section(id)

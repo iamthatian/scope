@@ -27,13 +27,36 @@ struct TimelineExtent {
 }
 
 extension CALayer {
+  static let sidebarSlideDuration: CFTimeInterval = 0.18
+
   static func sidebarTranslation(from start: CGFloat, to end: CGFloat) -> CABasicAnimation {
     let slide = CABasicAnimation(keyPath: "transform.translation.x")
     slide.fromValue = start
     slide.toValue = end
-    slide.duration = 0.18
+    slide.duration = sidebarSlideDuration
     slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.72, 0.22, 1)
     return slide
+  }
+
+  /// Evaluates the cubic-bezier curve `(0.22, 0.72, 0.22, 1)` used by
+  /// `sidebarTranslation(from:to:)` at normalized time `t` in `0...1`.
+  static func sidebarSlideProgress(at t: Double) -> CGFloat {
+    if t <= 0 { return 0 }
+    if t >= 1 { return 1 }
+    let cx = 3.0 * 0.22
+    let bx = 3.0 * (0.22 - 0.22) - cx
+    let ax = 1.0 - cx - bx
+    var u = t
+    for _ in 0..<6 {
+      let x = ((ax * u + bx) * u + cx) * u - t
+      let dx = (3.0 * ax * u + 2.0 * bx) * u + cx
+      if abs(dx) < 1e-6 { break }
+      u = min(1, max(0, u - x / dx))
+    }
+    let cy = 3.0 * 0.72
+    let by = 3.0 * (1.0 - 0.72) - cy
+    let ay = 1.0 - cy - by
+    return CGFloat(((ay * u + by) * u + cy) * u)
   }
 
   func slideFromPreviousOrigin(_ delta: CGFloat) {

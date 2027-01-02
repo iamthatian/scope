@@ -137,7 +137,7 @@ import AppKit
     override func viewWillMove(toWindow next: NSWindow?) {
       if let window, window !== next {
         layer?.contents = nil
-        window.interaction.releasePress(self)
+        window.existingInteraction?.releasePress(self)
         WindowPointerRouter.detach(self, from: window)
         clearHover()
         haruInvalidateTooltip(id: tipID)

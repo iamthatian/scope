@@ -374,7 +374,11 @@
       loadTask = Task { @MainActor [weak self] in
         do {
           let data = try w.file(key, for: noteID)
-          let decoded = await Task.detached { BoardThumbnailDecoder.thumbnail(data) }.value
+          let decode = Task.detached(priority: .utility) {
+            BoardThumbnailDecoder.thumbnail(data)
+          }
+          let decoded = await withTaskCancellationHandler(
+            operation: { await decode.value }, onCancel: { decode.cancel() })
           guard !Task.isCancelled, let self else { return }
           #if os(macOS)
             self.spinner.stopAnimation(nil)
@@ -410,8 +414,15 @@
   // MARK: - BoardTileView
 
   private final class BoardTileView: ChartSurface {
-    private let key: String
-    private let isInk: Bool
+    let key: String
+    private let w: Notebook
+    private let noteID: UUID
+    private var node: GraphSnapshot.Node
+    private var card: BoardCard?
+    private var zoom: CGFloat
+    private var isInk: Bool
+    private var active: Bool
+    private var activeBorder: CAShapeLayer?
     private let onSelect: () -> Void
     private let onDoubleTap: () -> Void
     private let onDragUpdate: (CGSize) -> Void
@@ -419,9 +430,20 @@
     private var dragOrigin = CGPoint.zero
     private var dragging = false
 
-    #if os(macOS)
-      private var handleView: NSView?
-    #endif
+    private struct ContentKey: Equatable {
+      let title: String
+      let isInk: Bool
+      let ink: [[CGFloat]]?
+      let weight: CGFloat?
+      let pigment: String?
+      let pressure: [CGFloat]?
+      let note: String?
+      let image: String?
+      let width: CGFloat?
+      let height: CGFloat?
+      let large: Bool
+    }
+    private var contentKey: ContentKey?
 
     init(
       w: Notebook,
@@ -436,27 +458,86 @@
       onDragEnd: @escaping (CGSize) -> Void
     ) {
       self.key = node.key
+      self.w = w
+      self.noteID = noteID
+      self.node = node
+      self.card = card
+      self.zoom = zoom
       self.isInk = node.stroke != nil
+      self.active = active
       self.onSelect = onSelect
       self.onDoubleTap = onDoubleTap
       self.onDragUpdate = onDragUpdate
       self.onDragEnd = onDragEnd
       super.init(frame: .zero)
-      build(w: w, noteID: noteID, node: node, card: card, active: active, zoom: zoom)
+      configure(node: node, card: card, active: active, zoom: zoom)
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func configure(node: GraphSnapshot.Node, card: BoardCard?, active: Bool, zoom: CGFloat) {
+      self.node = node
+      self.card = card
+      self.zoom = zoom
+      let next = ContentKey(
+        title: node.title,
+        isInk: node.stroke != nil,
+        ink: card?.ink ?? node.ink,
+        weight: card?.weight ?? node.weight,
+        pigment: card?.pigment ?? node.pigment,
+        pressure: card?.pressure ?? node.pressure,
+        note: card?.note,
+        image: card?.image,
+        width: node.objectWidth,
+        height: node.objectHeight,
+        large: zoom < 0.6
+      )
+      let contentChanged = next != contentKey
+      let activeChanged = active != self.active
+      self.active = active
+      if contentChanged {
+        contentKey = next
+        rebuildContent()
+      } else if activeChanged {
+        applyActive()
+      }
+    }
+
     #if os(macOS)
       override var isFlipped: Bool { true }
+
+      /// Subviews only receive events they actually handle (the retry button).
+      /// Everything else selects or drags through the tile.
+      override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit is NSButton ? hit : self
+      }
     #endif
 
-    private func build(
-      w: Notebook, noteID: UUID, node: GraphSnapshot.Node, card: BoardCard?, active: Bool,
-      zoom: CGFloat
-    ) {
-      if node.stroke != nil {
-        let drawing = NativeDrawing { context, _, _ in CanvasPaint.ink(node, in: context) }
+    private func rebuildContent() {
+      for view in subviews { view.removeFromSuperview() }
+      activeBorder?.removeFromSuperlayer()
+      activeBorder = nil
+      #if !os(macOS)
+        for gesture in gestureRecognizers ?? [] { removeGestureRecognizer(gesture) }
+      #endif
+      isInk = node.stroke != nil
+
+      if isInk {
+        #if os(macOS)
+          wantsLayer = true
+          layer?.backgroundColor = nil
+          layer?.borderWidth = 0
+          layer?.cornerRadius = 0
+          layer?.shadowOpacity = 0
+        #else
+          backgroundColor = .clear
+          layer.borderWidth = 0
+          layer.cornerRadius = 0
+          layer.shadowOpacity = 0
+        #endif
+        let source = node
+        let drawing = NativeDrawing { context, _, _ in CanvasPaint.ink(source, in: context) }
         drawing.translatesAutoresizingMaskIntoConstraints = false
         addSubview(drawing)
         NSLayoutConstraint.activate([
@@ -465,22 +546,6 @@
           drawing.leadingAnchor.constraint(equalTo: leadingAnchor),
           drawing.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
-        if active {
-          let border = CAShapeLayer()
-          border.strokeColor = Kind.notes.tint.cgColor
-          border.fillColor = nil
-          border.lineDashPattern = [4, 3]
-          border.lineWidth = 1.5
-          #if os(macOS)
-            wantsLayer = true
-            layer?.addSublayer(border)
-          #else
-            layer.addSublayer(border)
-          #endif
-          border.frame = CGRect(
-            x: 0, y: 0, width: node.objectWidth ?? 220, height: node.objectHeight ?? 154)
-          border.path = CGPath(rect: border.bounds, transform: nil)
-        }
         #if os(macOS)
           setAccessibilityLabel("Ink stroke")
           setAccessibilityRole(.button)
@@ -493,26 +558,15 @@
           addGestureRecognizer(tap)
           addGestureRecognizer(pan)
         #endif
+        applyActive()
         return
       }
 
       // Standard / pinned / image card
-      let fill: ChartColor =
-        card?.note == nil
-        ? (HaruColors.namedColor("yellow") ?? HaruColors.textSecondary).withAlphaComponent(0.18)
-        : Kind.notes.tint.withAlphaComponent(0.14)
-      let stroke: ChartColor = active ? Kind.notes.tint : HaruColors.secondaryTone(opacity: 0.22)
-
       #if os(macOS)
         wantsLayer = true
-        layer?.backgroundColor = fill.cgColor
+        layer?.backgroundColor = cardFill.cgColor
         layer?.cornerRadius = 12
-        layer?.borderWidth = active ? 2 : 1
-        layer?.borderColor = stroke.cgColor
-        layer?.shadowColor = HaruColors.blackOverlay(opacity: active ? 0.14 : 0.06).cgColor
-        layer?.shadowOpacity = 1
-        layer?.shadowRadius = active ? 6 : 3
-        layer?.shadowOffset = CGSize(width: 0, height: -2)
 
         let grip = NSImageView()
         if let img = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Drag")
@@ -522,7 +576,6 @@
           grip.image = img.withSymbolConfiguration(cfg)
         }
         grip.translatesAutoresizingMaskIntoConstraints = false
-        handleView = grip
         addSubview(grip)
 
         let bodyView: NSView
@@ -551,14 +604,8 @@
           bodyView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
         ])
       #else
-        backgroundColor = fill
+        backgroundColor = cardFill
         layer.cornerRadius = 12
-        layer.borderWidth = active ? 2 : 1
-        layer.borderColor = stroke.cgColor
-        layer.shadowColor = HaruColors.blackOverlay(opacity: active ? 0.14 : 0.06).cgColor
-        layer.shadowOpacity = 1
-        layer.shadowRadius = active ? 6 : 3
-        layer.shadowOffset = CGSize(width: 0, height: 2)
 
         let grip = UIImageView(image: UIImage(systemName: "line.3.horizontal"))
         grip.tintColor = HaruColors.textSecondary
@@ -605,6 +652,70 @@
         singleTap.require(toFail: doubleTap)
         addGestureRecognizer(doubleTap)
         addGestureRecognizer(singleTap)
+      #endif
+      applyActive()
+    }
+
+    private var cardFill: ChartColor {
+      card?.note == nil
+        ? (HaruColors.namedColor("yellow") ?? HaruColors.textSecondary).withAlphaComponent(0.18)
+        : Kind.notes.tint.withAlphaComponent(0.14)
+    }
+
+    func refreshAppearance() {
+      if isInk {
+        activeBorder?.strokeColor = Kind.notes.tint.cgColor
+        return
+      }
+      #if os(macOS)
+        layer?.backgroundColor = cardFill.cgColor
+      #else
+        backgroundColor = cardFill
+      #endif
+      applyActive()
+    }
+
+    private func applyActive() {
+      if isInk {
+        if active, activeBorder == nil {
+          let border = CAShapeLayer()
+          border.strokeColor = Kind.notes.tint.cgColor
+          border.fillColor = nil
+          border.lineDashPattern = [4, 3]
+          border.lineWidth = 1.5
+          #if os(macOS)
+            wantsLayer = true
+            layer?.addSublayer(border)
+          #else
+            layer.addSublayer(border)
+          #endif
+          border.frame = CGRect(
+            x: 0, y: 0, width: node.objectWidth ?? 220, height: node.objectHeight ?? 154)
+          border.path = CGPath(rect: border.bounds, transform: nil)
+          activeBorder = border
+        } else if !active {
+          activeBorder?.removeFromSuperlayer()
+          activeBorder = nil
+        }
+        return
+      }
+      let stroke: ChartColor =
+        active ? Kind.notes.tint : HaruColors.secondaryTone(opacity: 0.22)
+      #if os(macOS)
+        wantsLayer = true
+        layer?.borderWidth = active ? 2 : 1
+        layer?.borderColor = stroke.cgColor
+        layer?.shadowColor = HaruColors.blackOverlay(opacity: active ? 0.14 : 0.06).cgColor
+        layer?.shadowOpacity = 1
+        layer?.shadowRadius = active ? 6 : 3
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+      #else
+        layer.borderWidth = active ? 2 : 1
+        layer.borderColor = stroke.cgColor
+        layer.shadowColor = HaruColors.blackOverlay(opacity: active ? 0.14 : 0.06).cgColor
+        layer.shadowOpacity = 1
+        layer.shadowRadius = active ? 6 : 3
+        layer.shadowOffset = CGSize(width: 0, height: 2)
       #endif
     }
 
@@ -870,7 +981,7 @@
   // MARK: - NoteBoard
 
   #if os(macOS)
-    final class NoteBoard: NSViewController {
+    final class NoteBoard: NSViewController, PHPickerViewControllerDelegate {
       let w: Notebook
       let id: UUID
       let embedded: Bool
@@ -904,6 +1015,7 @@
       private var statusContainer = NSView()
       private var statusStack = NSStackView()
       private var activeSheet: NSWindow?
+      private let tileViews = NSHashTable<BoardTileView>.weakObjects()
 
       private var zoom: CGFloat { min(2, max(0.25, scale * magnification)) }
       private var cards: [String: BoardCard] { w.item(id)?.board ?? [:] }
@@ -933,6 +1045,7 @@
           guard let self else { return }
           self.statusContainer.layer?.backgroundColor = HaruColors.surfaceSidebar.cgColor
           self.statusContainer.layer?.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+          for tile in self.tileViews.allObjects { tile.refreshAppearance() }
           self.refreshBoard()
         }
         view = root
@@ -1142,7 +1255,7 @@
         let imageBtn = BoardActionButton(
           title: "Image", symbol: "photo", tooltip: String(localized: "Image")
         ) { [weak self] in
-          self?.chooseImageFile()
+          self?.showImageMenu()
         }
 
         let pinBtn = BoardActionButton(
@@ -1339,6 +1452,48 @@
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
       }
 
+      private func showImageMenu() {
+        let menu = NSMenu(title: String(localized: "Image"))
+        menu.addItem(
+          MenuClosureItem(title: String(localized: "Photo Library")) { [weak self] in
+            self?.presentPhotoPicker()
+          })
+        menu.addItem(
+          MenuClosureItem(title: String(localized: "Choose file…")) { [weak self] in
+            self?.chooseImageFile()
+          })
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+      }
+
+      private func presentPhotoPicker() {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        presentAsSheet(picker)
+      }
+
+      func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        dismiss(picker)
+        guard let provider = results.first?.itemProvider,
+          provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        else { return }
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) {
+          [weak self] data, error in
+          Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let error {
+              self.w.error = error.localizedDescription
+            } else if let data {
+              await self.addImage(data, "Photo")
+            } else {
+              self.w.error = "Unable to load the selected photo."
+            }
+          }
+        }
+      }
+
       private func chooseImageFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
@@ -1484,13 +1639,24 @@
           ])
           viewport = vp
         }
+        refreshTiles(for: snapshot)
+      }
+
+      private func refreshTiles(for snapshot: GraphSnapshot) {
+        let nodes = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.key, $0) })
+        let activeKeys = selectionKeys
+        for tile in tileViews.allObjects {
+          guard let node = nodes[tile.key] else { continue }
+          tile.configure(
+            node: node, card: cards[tile.key], active: activeKeys.contains(tile.key), zoom: zoom)
+        }
       }
 
       private func makeTile(_ node: GraphSnapshot.Node) -> ChartSurface {
         let key = node.key
         let original = cards[key]
         let active = selectionKeys.contains(key)
-        return BoardTileView(
+        let tile = BoardTileView(
           w: w,
           noteID: id,
           node: node,
@@ -1503,12 +1669,13 @@
           },
           onDoubleTap: { [weak self] in
             guard let self else { return }
-            if let note = original?.note,
+            let current = self.cards[key]
+            if let note = current?.note,
               let row = self.w.item(UUID(uuidString: note)), !row.trashed
             {
               if !self.embedded { self.closeBoard() }
               self.w.reveal(row)
-            } else if let card = original, card.ink == nil, card.image == nil {
+            } else if let card = current, card.ink == nil, card.image == nil {
               self.presentCardEditor(CardDraft(id: key, original: card, text: card.text))
             }
           },
@@ -1523,6 +1690,8 @@
             self.commitDrag(key: key, translation: delta)
           }
         )
+        tileViews.add(tile)
+        return tile
       }
 
       private func refreshStatusBar() {
@@ -1883,7 +2052,9 @@
           w.error = "Unsupported image."
           return
         }
-        guard !Task.isCancelled, !privacy.locked, let row = w.item(id), !row.trashed else { return }
+        guard !Task.isCancelled, view.window != nil, !privacy.locked,
+          let row = w.item(id), !row.trashed
+        else { return }
         do {
           var card = newCard()
           card.image = String(try w.stageFile(data, for: id).dropFirst("haru-file:".count))
@@ -2048,6 +2219,7 @@
       private let statusContainer = UIView()
       private let statusScroll = UIScrollView()
       private let statusStack = UIStackView()
+      private let tileViews = NSHashTable<BoardTileView>.weakObjects()
 
       private var zoom: CGFloat { min(2, max(0.25, scale * magnification)) }
       private var cards: [String: BoardCard] { w.item(id)?.board ?? [:] }
@@ -2227,6 +2399,18 @@
             self.refreshAll()
           }
           .store(in: &cancellables)
+      }
+
+      override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        guard previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle
+        else { return }
+        let traits = traitCollection
+        traits.performAsCurrent {
+          statusContainer.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+          for tile in tileViews.allObjects { tile.refreshAppearance() }
+        }
+        refreshControls()
       }
 
       @objc private func closeBoard() { dismiss(animated: true) }
@@ -2656,13 +2840,24 @@
           ])
           viewport = vp
         }
+        refreshTiles(for: snapshot)
+      }
+
+      private func refreshTiles(for snapshot: GraphSnapshot) {
+        let nodes = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.key, $0) })
+        let activeKeys = selectionKeys
+        for tile in tileViews.allObjects {
+          guard let node = nodes[tile.key] else { continue }
+          tile.configure(
+            node: node, card: cards[tile.key], active: activeKeys.contains(tile.key), zoom: zoom)
+        }
       }
 
       private func makeTile(_ node: GraphSnapshot.Node) -> ChartSurface {
         let key = node.key
         let original = cards[key]
         let active = selectionKeys.contains(key)
-        return BoardTileView(
+        let tile = BoardTileView(
           w: w,
           noteID: id,
           node: node,
@@ -2675,12 +2870,13 @@
           },
           onDoubleTap: { [weak self] in
             guard let self else { return }
-            if let note = original?.note,
+            let current = self.cards[key]
+            if let note = current?.note,
               let row = self.w.item(UUID(uuidString: note)), !row.trashed
             {
               if !self.embedded { self.dismiss(animated: true) }
               self.w.reveal(row)
-            } else if let card = original, card.ink == nil, card.image == nil {
+            } else if let card = current, card.ink == nil, card.image == nil {
               self.presentCardEditor(CardDraft(id: key, original: card, text: card.text))
             }
           },
@@ -2695,6 +2891,8 @@
             self.commitDrag(key: key, translation: delta)
           }
         )
+        tileViews.add(tile)
+        return tile
       }
 
       private func refreshStatusBar() {
@@ -3069,7 +3267,9 @@
           w.error = "Unsupported image."
           return
         }
-        guard !Task.isCancelled, !privacy.locked, let row = w.item(id), !row.trashed else { return }
+        guard !Task.isCancelled, view.window != nil, !privacy.locked,
+          let row = w.item(id), !row.trashed
+        else { return }
         do {
           var card = newCard()
           card.image = String(try w.stageFile(data, for: id).dropFirst("haru-file:".count))

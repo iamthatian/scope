@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 #if os(macOS)
 import AppKit
 #else
@@ -551,6 +552,12 @@ final class DragSessionCoordinator: ObservableObject {
   }
 }
 
+// MARK: - Standardized Visual Primitives
+
+/// Native drop target hook used by `NativeStringDropView` and `Region.Marker`.
+/// The SwiftUI `DropDelegate` conformance and `DropInsertionGapView` were
+/// replaced by native AppKit targets and per-surface gap views
+/// (`DragInsertionSlotCell`, `BoardGap`, `CalendarSlotView`).
 struct SpatialStringDropDelegate {
   let onEntered: (CGPoint) -> Void
   let onUpdated: (CGPoint) -> DropProposalResult
@@ -1011,9 +1018,18 @@ struct SpatialStringDropDelegate {
     #if TASKS
     nonisolated func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
       let key = ObjectIdentifier(session)
-      Task { @MainActor in
-        guard self.activeSessions[key] != nil else { return }
-        DragCard.shared.move(screen: screenPoint)
+      // AppKit drives the dragging callbacks on the main thread. Move the
+      // floating card in place instead of allocating a Task per mouse move.
+      if Thread.isMainThread {
+        MainActor.assumeIsolated {
+          guard activeSessions[key] != nil else { return }
+          DragCard.shared.move(screen: screenPoint)
+        }
+      } else {
+        Task { @MainActor in
+          guard self.activeSessions[key] != nil else { return }
+          DragCard.shared.move(screen: screenPoint)
+        }
       }
     }
     #endif
@@ -1047,8 +1063,12 @@ struct SpatialStringDropDelegate {
     ) {
       let key = ObjectIdentifier(session)
       let committed = operation != []
-      Task { @MainActor in
-        self.completeSession(key: key, committed: committed)
+      if Thread.isMainThread {
+        MainActor.assumeIsolated { self.completeSession(key: key, committed: committed) }
+      } else {
+        Task { @MainActor in
+          self.completeSession(key: key, committed: committed)
+        }
       }
     }
   }

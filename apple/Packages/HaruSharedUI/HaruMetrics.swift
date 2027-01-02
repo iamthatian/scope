@@ -39,21 +39,22 @@ enum HaruMetrics {
     }
     static let iconSize: CGFloat = 16
     static let textSize: CGFloat = 13
-    static let iconTextSpacing: CGFloat = 7
+    static let iconTextSpacing: CGFloat = 8
     static let hierarchyIndent: CGFloat = 18
     static let padding: CGFloat = 6
     static var cornerRadius: CGFloat {
       #if os(macOS)
-        20
+        12
       #else
         12
       #endif
     }
     static let maxHeight: CGFloat = 360
     static let rowSpacing: CGFloat = 0
+    static let sectionSpacing: CGFloat = 10
     static var rowInset: CGFloat {
       #if os(macOS)
-        10
+        8
       #else
         HaruMetrics.inputHorizontalPadding
       #endif
@@ -82,15 +83,46 @@ enum HaruMetrics {
   static let documentWidth: CGFloat = 680
 
   enum TaskDetail {
-    static let columnWidth: CGFloat = 248
-    static let columnGap: CGFloat = 40
-    static let minimumGap: CGFloat = 24
+    // Page geometry (pre-migration task detail layout)
     static let compactThreshold: CGFloat = 720
     static let outerPadding: CGFloat = 40
     static let minimumPadding: CGFloat = 24
+    static let topPadding: CGFloat = 36
+    static let compactTopPadding: CGFloat = 28
+    static let bottomPadding: CGFloat = 64
+
+    // Columns
+    static let columnWidth: CGFloat = 248
+    static let columnGap: CGFloat = 40
+    static let minimumGap: CGFloat = 24
+
+    // Title and completion
+    static let completionSlotWidth: CGFloat = 24
+    static let completionIconSize: CGFloat = 20
+    static let completionGap: CGFloat = 12
+    static let minimumTitleHeight: CGFloat = 30
+
+    // Vertical rhythm
+    static let titleToDescription: CGFloat = 16
+    static let descriptionToSubtasks: CGFloat = 24
+    static let subtasksToComments: CGFloat = 32
+    static let noticeToTitle: CGFloat = 24
+
+    // Subtasks
+    static let subtaskRowHeight: CGFloat = 32
+    static let subtaskIndent: CGFloat = 24
+    static let subtaskAccessoryWidth: CGFloat = 24
+    static let subtaskAccessoryGap: CGFloat = 8
+
+    // Properties
     static let rowHeight: CGFloat = 30
     static let iconWidth: CGFloat = 16
+    static let propertyIconGap: CGFloat = 8
     static let metadataSpacing: CGFloat = 22
+
+    static var titleGutter: CGFloat {
+      completionSlotWidth + completionGap
+    }
   }
   static let documentTitle: CGFloat = 23
   static let sectionGap: CGFloat = 22

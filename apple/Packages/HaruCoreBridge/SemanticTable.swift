@@ -289,6 +289,36 @@ struct HaruTableBlock: Codable, Equatable, Hashable, Sendable {
     pastingCells(grid.map { $0.map { HaruTableCell($0) } }, atRow: startRow, col: startCol)
   }
 
+  /// Pastes a rectangular grid of cells strictly into an explicit selected cell
+  /// rectangle (`minRow...maxRow`, `minCol...maxCol`), repeating (tiling) a smaller
+  /// source or clipping a larger source without modifying neighboring cells or
+  /// expanding table dimensions (ProseMirror / Audit A22 rectangular paste policy).
+  func pastingCells(
+    _ grid: [[HaruTableCell]],
+    into selection: (minRow: Int, maxRow: Int, minCol: Int, maxCol: Int)
+  ) -> Self {
+    guard !grid.isEmpty else { return self }
+    let srcRows = grid.count
+    let srcCols = grid.map(\.count).max() ?? 0
+    guard srcCols > 0 else { return self }
+    var copy = self
+    let loRow = max(0, selection.minRow)
+    let hiRow = min(copy.totalRowCount - 1, selection.maxRow)
+    let loCol = max(0, selection.minCol)
+    let hiCol = min(copy.columnCount - 1, selection.maxCol)
+    guard loRow <= hiRow, loCol <= hiCol else { return self }
+    for row in loRow...hiRow {
+      let srcRow = grid[(row - loRow) % srcRows]
+      for col in loCol...hiCol {
+        let srcColIdx = (col - loCol) % srcCols
+        let value = srcColIdx < srcRow.count ? srcRow[srcColIdx] : HaruTableCell("")
+        if row == 0 { copy.header.cells[col] = value }
+        else { copy.rows[row - 1].cells[col] = value }
+      }
+    }
+    return copy
+  }
+
   func pastingCells(_ grid: [[HaruTableCell]], atRow startRow: Int, col startCol: Int) -> Self {
     guard !grid.isEmpty else { return self }
     let gridCols = grid.map(\.count).max() ?? 0

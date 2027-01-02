@@ -97,12 +97,16 @@ final class PhoneWorkspace: UIViewController, UINavigationControllerDelegate {
 
   func navigationController(_ navigationController: UINavigationController,
                             willShow viewController: UIViewController, animated: Bool) {
-    transitioning = animated
+    transitioning = split == nil && animated
   }
 
   func navigationController(_ navigationController: UINavigationController,
                             didShow viewController: UIViewController, animated: Bool) {
     transitioning = false
+    guard split == nil else {
+      pending = nil
+      return
+    }
     let depth = stack.viewControllers.count - 1
     if depth >= 0 && depth < routes.count && (pending == nil || pending == routes) {
       pending = nil

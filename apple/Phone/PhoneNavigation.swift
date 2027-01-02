@@ -50,6 +50,8 @@ final class PhoneCollection: UIViewController {
   private var batch: UIView?
   private var strip: UIView?
   private var history: UIView?
+  private weak var model: AppModel?
+  private var segmentsConfigured = false
   var disappeared: (() -> Void)?
 
   override func viewDidLoad() {
@@ -96,8 +98,10 @@ final class PhoneCollection: UIViewController {
     func display(_ key: String, inset: CGFloat = 0, _ build: () -> UIViewController) {
       guard identity != key else { return }
       loadViewIfNeeded()
+      let showingList = list?.superview != nil
       list?.removeFromSuperview()
       removeLayout()
+      if showingList { disappeared?() }
       identity = key
       let page = build()
       layout = page
@@ -115,6 +119,7 @@ final class PhoneCollection: UIViewController {
 
     func updateTop(_ w: AppModel) {
       loadViewIfNeeded()
+      model = w
       if w.canUseViews && strip == nil {
         let row = UIStackView(arrangedSubviews: [TaskViewStrip(w: w)])
         row.isLayoutMarginsRelativeArrangement = true
@@ -123,12 +128,17 @@ final class PhoneCollection: UIViewController {
         strip = row
       } else if !w.canUseViews { strip?.removeFromSuperview(); strip = nil }
       if w.isHistory {
-        if history == nil {
+        if !segmentsConfigured {
+          segmentsConfigured = true
           segments.accessibilityLabel = String(localized: "History")
           segments.addAction(UIAction { [weak self] _ in
-            guard let self, scopes.indices.contains(segments.selectedSegmentIndex) else { return }
-            w.browse(scopes[segments.selectedSegmentIndex])
+            guard let self, let model = self.model,
+              self.scopes.indices.contains(self.segments.selectedSegmentIndex)
+            else { return }
+            model.browse(self.scopes[self.segments.selectedSegmentIndex])
           }, for: .valueChanged)
+        }
+        if history == nil {
           let review = UIButton(type: .system)
           review.setImage(UIImage(systemName: "chart.bar.doc.horizontal"), for: .normal)
           review.tintColor = .secondaryLabel
@@ -146,7 +156,6 @@ final class PhoneCollection: UIViewController {
         }
         segments.selectedSegmentIndex = scopes.firstIndex(of: w.scope) ?? -1
       } else if let history {
-        segments.removeTarget(nil, action: nil, for: .valueChanged)
         history.removeFromSuperview()
         self.history = nil
       }
@@ -213,8 +222,11 @@ private final class PhoneSheet: UINavigationController {
   }
 
   func finish() {
-    for (key, page) in active where !requested.contains(key) && !page.isBeingDismissed && !page.isBeingPresented {
-      page.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+    let dismissing = active.compactMap { key, page in
+      !requested.contains(key) && !page.isBeingDismissed && !page.isBeingPresented ? key : nil
+    }
+    for key in dismissing {
+      active[key]?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
     }
   }
 }

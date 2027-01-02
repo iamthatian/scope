@@ -142,6 +142,9 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     private let library: Library<Record>
     private let id: UUID
     private var cancellables = Set<AnyCancellable>()
+    private var renderedDraftBodies: [String]?
+    private var renderedStatusKey: Int?
+    private var rendered = false
 
     init(library: Library<Record>, id: UUID) {
       self.library = library
@@ -172,13 +175,22 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     }
 
     private func rebuild() {
+      let source = library.sourceLibrary ?? library
+      let drafts = source.conflictingEditorDrafts(for: id)
+      let status = library.recoveryStatus(for: id)
+      let draftBodies = drafts.map(\.body)
+      let statusKey = status == .libraryReadOnly ? 1 : status.isReadOnly ? 2 : 0
+      guard !rendered || draftBodies != renderedDraftBodies || statusKey != renderedStatusKey
+      else { return }
+      rendered = true
+      renderedDraftBodies = draftBodies
+      renderedStatusKey = statusKey
+
       for view in arrangedSubviews {
         removeArrangedSubview(view)
         view.removeFromSuperview()
       }
 
-      let source = library.sourceLibrary ?? library
-      let drafts = source.conflictingEditorDrafts(for: id)
       if !drafts.isEmpty {
         let card = makeNoticeCard(
           icon: nil,
@@ -191,8 +203,6 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
         addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
       }
-
-      let status = library.recoveryStatus(for: id)
       if status.isReadOnly {
         let text =
           status == .libraryReadOnly
@@ -343,6 +353,8 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     private var backupFiles = [URL]()
     private var message: String?
     private var encryptedBackup: Data?
+    private weak var restoreBackupButton: NSButton?
+    private var lastHasDrafts: Bool
 
     private let subtitleLabel = SettingsUI.label(
       "", font: HaruTypography.supporting, color: HaruColors.textSecondary)
@@ -364,11 +376,19 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     init(library: Library<Record>, initialEntityID: UUID? = nil) {
       self.library = library
       self.initialEntityID = initialEntityID
+      self.lastHasDrafts = library.hasDrafts
       super.init(nibName: nil, bundle: nil)
       self.title = String(localized: "Library Recovery")
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func viewDidDisappear() {
+      super.viewDidDisappear()
+      recoveryCodeField.stringValue = ""
+      encryptedBackup = nil
+      restoreBackupButton = nil
+    }
 
     private var selectedEntry: RecoveryTicket? {
       entries.first { $0.ticket == selectedTicket } ?? entries.first
@@ -380,6 +400,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       root.frame = NSRect(origin: .zero, size: preferredContentSize)
 
       recoveryCodeField.placeholderString = String(localized: "Original device recovery key")
+      recoveryCodeField.setAccessibilityLabel(String(localized: "Original device recovery key"))
       recoveryCodeField.delegate = self
       recoveryCodeField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -473,15 +494,29 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
 
       NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in self?.recoveryCodeField.stringValue = "" }
+        .sink { [weak self] _ in
+          guard let self else { return }
+          self.recoveryCodeField.stringValue = ""
+          self.updateRestoreActionState()
+        }
         .store(in: &cancellables)
+
+      library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        guard let self, self.lastHasDrafts != self.library.hasDrafts else { return }
+        self.rebuildBody()
+      }.store(in: &cancellables)
 
       view = root
       load()
     }
 
     func controlTextDidChange(_ obj: Notification) {
-      rebuildBody()
+      updateRestoreActionState()
+    }
+
+    private func updateRestoreActionState() {
+      restoreBackupButton?.isEnabled =
+        !library.hasDrafts && !recoveryCodeField.stringValue.isEmpty
     }
 
     private var subtitleText: String {
@@ -501,6 +536,8 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     }
 
     private func rebuildBody() {
+      restoreBackupButton = nil
+      lastHasDrafts = library.hasDrafts
       subtitleLabel.stringValue = subtitleText
       retryButton.isEnabled = !library.hasDrafts
       toggleBackupButton.isHidden = library.restoredCopy
@@ -643,17 +680,35 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     private func makeEmptySelectionView() -> NSView {
       let container = NSView()
       container.translatesAutoresizingMaskIntoConstraints = false
+      let icon = NSImageView()
+      icon.image = NSImage(
+        systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)
+      icon.contentTintColor = HaruColors.textSecondary
+      let heading = SettingsUI.label(
+        String(localized: "Select a document"),
+        font: .systemFont(ofSize: 14, weight: .semibold),
+        color: HaruColors.textPrimary,
+        wrapping: false
+      )
+      heading.alignment = .center
       let label = SettingsUI.label(
         String(localized: "Choose a document on the left to review available versions."),
-        font: HaruTypography.input,
+        font: HaruTypography.supporting,
         color: HaruColors.textSecondary
       )
       label.alignment = .center
-      container.addSubview(label)
+      let stack = NSStackView(views: [icon, heading, label])
+      stack.orientation = .vertical
+      stack.alignment = .centerX
+      stack.spacing = 8
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      container.addSubview(stack)
       NSLayoutConstraint.activate([
-        label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-        label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-        label.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+        stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+        stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
+        stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24),
+        label.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -48),
       ])
       return container
     }
@@ -688,7 +743,8 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       var metaParts: [String] = []
       if let loc = collectionName(for: entry) { metaParts.append(loc) }
       if let date = entry.modifiedDate {
-        metaParts.append("Modified \(date.formatted(date: .abbreviated, time: .shortened))")
+        metaParts.append(
+          String(localized: "Modified \(date.formatted(date: .abbreviated, time: .shortened))"))
       }
       if !metaParts.isEmpty {
         addFull(
@@ -880,7 +936,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       card.translatesAutoresizingMaskIntoConstraints = false
       let stack = NSStackView(views: [
         SettingsUI.label(
-          "− Previous version    + Local version",
+          String(localized: "− Previous version    + Local version"),
           font: HaruTypography.supporting, color: HaruColors.textSecondary),
         SettingsUI.label(
           diffText.isEmpty ? String(localized: "Visible title and text are identical.") : diffText,
@@ -956,15 +1012,24 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
         btn.isEnabled = !library.hasDrafts
         stack.addArrangedSubview(btn)
       } else {
+        stack.alignment = .centerX
+        stack.edgeInsets = NSEdgeInsets(top: 32, left: 0, bottom: 32, right: 0)
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
+        icon.contentTintColor = HaruColors.textSecondary
+        stack.addArrangedSubview(icon)
         stack.addArrangedSubview(
           SettingsUI.label(
             String(localized: "No documents need attention"),
-            font: .systemFont(ofSize: 15, weight: .semibold), color: HaruColors.textPrimary))
-        stack.addArrangedSubview(
-          SettingsUI.label(
-            String(
-              localized: "All documents in this library are verified and syncing normally."),
-            font: HaruTypography.input, color: HaruColors.textSecondary))
+            font: .systemFont(ofSize: 15, weight: .semibold), color: HaruColors.textPrimary,
+            wrapping: false))
+        let detail = SettingsUI.label(
+          String(localized: "All documents in this library are verified and syncing normally."),
+          font: HaruTypography.input, color: HaruColors.textSecondary)
+        detail.alignment = .center
+        stack.addArrangedSubview(detail)
+        detail.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -48).isActive =
+          true
       }
       return stack
     }
@@ -999,6 +1064,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
             }
           }
           btn.controlSize = .small
+          btn.isEnabled = !library.hasDrafts
           stack.addArrangedSubview(btn)
         }
       }
@@ -1008,7 +1074,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
         guard let self else { return }
         SettingsUI.pickFiles(from: self.view, types: [.data], allowsMultiple: false) { result in
           do {
-            guard let url = try result.get().first else { return }
+            guard let url = try result.get().first, self.view.window != nil else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             self.encryptedBackup = try Data(contentsOf: url)
@@ -1020,11 +1086,13 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
         }
       }
       chooseBtn.controlSize = .small
+      chooseBtn.isEnabled = !library.hasDrafts
       stack.addArrangedSubview(chooseBtn)
 
       if let encryptedBackup {
         stack.addArrangedSubview(recoveryCodeField)
         recoveryCodeField.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        recoveryCodeField.isEnabled = !library.hasDrafts
         let restoreBtn = SettingsUI.button(
           String(localized: "Restore local copy"), style: .primary
         ) { [weak self] in
@@ -1043,8 +1111,9 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
           }
         }
         restoreBtn.controlSize = .small
-        restoreBtn.isEnabled = !recoveryCodeField.stringValue.isEmpty
         stack.addArrangedSubview(restoreBtn)
+        restoreBackupButton = restoreBtn
+        updateRestoreActionState()
       }
       return stack
     }
@@ -1160,6 +1229,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       super.init(frame: .zero)
       isBordered = false
       self.title = ""
+      setAccessibilityLabel(title + ", " + badge)
       target = self
       action = #selector(clicked)
       wantsLayer = true
@@ -1231,6 +1301,9 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     private let library: Library<Record>
     private let id: UUID
     private var cancellables = Set<AnyCancellable>()
+    private var renderedDraftBodies: [String]?
+    private var renderedStatusKey: Int?
+    private var rendered = false
 
     init(library: Library<Record>, id: UUID) {
       self.library = library
@@ -1254,13 +1327,22 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     required init(coder: NSCoder) { fatalError("Programmatic recovery notice") }
 
     private func rebuild() {
+      let source = library.sourceLibrary ?? library
+      let drafts = source.conflictingEditorDrafts(for: id)
+      let status = library.recoveryStatus(for: id)
+      let draftBodies = drafts.map(\.body)
+      let statusKey = status == .libraryReadOnly ? 1 : status.isReadOnly ? 2 : 0
+      guard !rendered || draftBodies != renderedDraftBodies || statusKey != renderedStatusKey
+      else { return }
+      rendered = true
+      renderedDraftBodies = draftBodies
+      renderedStatusKey = statusKey
+
       for view in arrangedSubviews {
         removeArrangedSubview(view)
         view.removeFromSuperview()
       }
 
-      let source = library.sourceLibrary ?? library
-      let drafts = source.conflictingEditorDrafts(for: id)
       if !drafts.isEmpty {
         addArrangedSubview(
           makeNoticeCard(
@@ -1272,8 +1354,6 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
             SettingsUI.presentSheet(EditorDraftReviewController(drafts: drafts), from: self)
           })
       }
-
-      let status = library.recoveryStatus(for: id)
       if status.isReadOnly {
         let text =
           status == .libraryReadOnly
@@ -1425,15 +1505,27 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
     private let stack = UIStackView()
     private let recoveryCodeField = UITextField()
     private var cancellables = Set<AnyCancellable>()
+    private weak var restoreBackupButton: UIButton?
+    private var lastHasDrafts: Bool
 
     init(library: Library<Record>, initialEntityID: UUID? = nil) {
       self.library = library
       self.initialEntityID = initialEntityID
+      self.lastHasDrafts = library.hasDrafts
       super.init(nibName: nil, bundle: nil)
       self.title = String(localized: "Library Recovery")
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic library recovery") }
+
+    override func viewDidDisappear(_ animated: Bool) {
+      super.viewDidDisappear(animated)
+      if isBeingDismissed || isMovingFromParent || navigationController?.isBeingDismissed == true {
+        recoveryCodeField.text = ""
+        encryptedBackup = nil
+        restoreBackupButton = nil
+      }
+    }
 
     override func viewDidLoad() {
       super.viewDidLoad()
@@ -1444,6 +1536,7 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       )
 
       recoveryCodeField.placeholder = String(localized: "Original device recovery key")
+      recoveryCodeField.accessibilityLabel = String(localized: "Original device recovery key")
       recoveryCodeField.isSecureTextEntry = true
       recoveryCodeField.borderStyle = .roundedRect
       recoveryCodeField.addTarget(self, action: #selector(codeChanged), for: .editingChanged)
@@ -1476,17 +1569,33 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
 
       NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in self?.recoveryCodeField.text = "" }
+        .sink { [weak self] _ in
+          guard let self else { return }
+          self.recoveryCodeField.text = ""
+          self.updateRestoreActionState()
+        }
         .store(in: &cancellables)
+
+      library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        guard let self, self.lastHasDrafts != self.library.hasDrafts else { return }
+        self.rebuild()
+      }.store(in: &cancellables)
 
       load()
     }
 
     @objc private func codeChanged() {
-      rebuild()
+      updateRestoreActionState()
+    }
+
+    private func updateRestoreActionState() {
+      restoreBackupButton?.isEnabled =
+        !library.hasDrafts && !(recoveryCodeField.text ?? "").isEmpty
     }
 
     private func rebuild() {
+      restoreBackupButton = nil
+      lastHasDrafts = library.hasDrafts
       for view in stack.arrangedSubviews {
         stack.removeArrangedSubview(view)
         view.removeFromSuperview()
@@ -1621,37 +1730,42 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
 
       for file in backupFiles {
         if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
-          box.addArrangedSubview(
-            SettingsUI.button("Restore " + Date(timeIntervalSince1970: stamp).formatted()) {
-              [weak self] in
-              guard let self else { return }
-              do { try self.restoreBackup(DailyBackup.readable(file, kind: self.library.kind)) } catch {
-                self.message = error.localizedDescription
-                self.rebuild()
-              }
-            })
-        }
-      }
-
-      box.addArrangedSubview(
-        SettingsUI.button(String(localized: "Choose encrypted backup…")) { [weak self] in
-          guard let self else { return }
-          SettingsUI.pickFiles(from: self.view, types: [.data], allowsMultiple: false) { result in
-            do {
-              guard let url = try result.get().first else { return }
-              let access = url.startAccessingSecurityScopedResource()
-              defer { if access { url.stopAccessingSecurityScopedResource() } }
-              self.encryptedBackup = try Data(contentsOf: url)
-              self.rebuild()
-            } catch {
+          let restore = SettingsUI.button(
+            "Restore " + Date(timeIntervalSince1970: stamp).formatted()
+          ) { [weak self] in
+            guard let self else { return }
+            do { try self.restoreBackup(DailyBackup.readable(file, kind: self.library.kind)) } catch {
               self.message = error.localizedDescription
               self.rebuild()
             }
           }
-        })
+          restore.isEnabled = !library.hasDrafts
+          box.addArrangedSubview(restore)
+        }
+      }
+
+      let chooseBtn = SettingsUI.button(String(localized: "Choose encrypted backup…")) {
+        [weak self] in
+        guard let self else { return }
+        SettingsUI.pickFiles(from: self.view, types: [.data], allowsMultiple: false) { result in
+          do {
+            guard let url = try result.get().first, self.view.window != nil else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            self.encryptedBackup = try Data(contentsOf: url)
+            self.rebuild()
+          } catch {
+            self.message = error.localizedDescription
+            self.rebuild()
+          }
+        }
+      }
+      chooseBtn.isEnabled = !library.hasDrafts
+      box.addArrangedSubview(chooseBtn)
 
       if let encryptedBackup {
         box.addArrangedSubview(recoveryCodeField)
+        recoveryCodeField.isEnabled = !library.hasDrafts
         let restoreBtn = SettingsUI.button(
           String(localized: "Restore local copy"), style: .primary
         ) { [weak self] in
@@ -1669,8 +1783,9 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
             self.rebuild()
           }
         }
-        restoreBtn.isEnabled = !(recoveryCodeField.text ?? "").isEmpty
         box.addArrangedSubview(restoreBtn)
+        restoreBackupButton = restoreBtn
+        updateRestoreActionState()
       }
       return box
     }
@@ -1818,7 +1933,8 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
       var metaParts: [String] = []
       if let location { metaParts.append(location) }
       if let date = entry.modifiedDate {
-        metaParts.append("Modified \(date.formatted(date: .abbreviated, time: .shortened))")
+        metaParts.append(
+          String(localized: "Modified \(date.formatted(date: .abbreviated, time: .shortened))"))
       }
       if !metaParts.isEmpty {
         stack.addArrangedSubview(
@@ -1898,7 +2014,8 @@ private func recoveryUnifiedDiff(from oldText: String, to newText: String) -> St
           )
           let card = UIStackView(arrangedSubviews: [
             SettingsUI.label(
-              "− Previous version    + Local version", font: HaruTypography.supporting,
+              String(localized: "− Previous version    + Local version"),
+              font: HaruTypography.supporting,
               color: HaruColors.textSecondary),
             diffLabel,
           ])

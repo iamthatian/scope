@@ -187,7 +187,7 @@ public struct ExtensionRegistry: Sendable {
 
     static func listShortcut(_ prefix: String) -> (kind: String, number: UInt32)? {
       switch prefix {
-      case "- [ ]", "• [ ]", "• [x]", "- [x]": return ("checklist", 1)
+      case "[]", "[ ]", "[x]", "- [ ]", "• [ ]", "• [x]", "- [x]": return ("checklist", 1)
       case "-", "*", "+": return ("bullet", 1)
       default:
         guard prefix.hasSuffix("."), prefix.utf16.count <= 10,
@@ -222,7 +222,13 @@ public struct ExtensionRegistry: Sendable {
                 return String(prefix.utf16.count)
             },
             .line("quote", trigger: " ", command: "setQuote") { $0 == ">" ? "1" : nil },
+            .line("callout", priority: 100, trigger: " ", command: "setCallout") {
+                ($0 == "!!" || $0 == "> [!NOTE]") ? "NOTE" : nil
+            },
             .line("list", trigger: " ", command: "wrapInList") { listShortcut($0) == nil ? nil : $0 },
+            .line("codeFenceSpace", priority: 80, trigger: " ", command: "insertCodeBlock") { prefix in
+                (prefix == "```" || prefix == "~~~") ? "" : nil
+            },
             .line("codeFence", priority: 80, trigger: "\n", command: "insertCodeBlock") { prefix in
                 guard prefix.hasPrefix("```") || prefix.hasPrefix("~~~") else { return nil }
                 let language = String(prefix.dropFirst(3)).trimmingCharacters(in: .whitespaces)

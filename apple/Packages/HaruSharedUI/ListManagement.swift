@@ -1333,18 +1333,39 @@
         if let parent = parentList, inheritRules {
           let source = inheritedSource(for: .rules) ?? parent
           let ip = source.planning ?? ProjectPlan()
-          let scaleLabel = ip.scale == "Fibonacci" ? "Fibonacci (1–13)" : "Linear (1–5)"
-          let leadLabel = (ip.deadlineLead ?? 0) == 0 ? "Off" : "\(ip.deadlineLead ?? 0)d"
-          let summary = """
-            Using rules from \(source.name):
-            • Focus timer on In progress: \(ip.startFocus ? "On" : "Off")
-            • Move to Todo when unblocked: \(ip.readyOnUnblock ? "On" : "Off")
-            • Estimate scale: \(scaleLabel) · Deadline lead: \(leadLabel)
-            """
+          let scaleLabel =
+            ip.scale == "Fibonacci"
+            ? String(localized: "Fibonacci (1–13)")
+            : String(localized: "Linear (1–5)")
+          let leadLabel =
+            (ip.deadlineLead ?? 0) == 0
+            ? String(localized: "Off")
+            : String(localized: "\(ip.deadlineLead ?? 0)d")
+          let summary = [
+            String(localized: "Using rules from \(source.name):"),
+            String(
+              localized:
+                "• Focus timer on In progress: \(ip.startFocus ? String(localized: "On") : String(localized: "Off"))"
+            ),
+            String(
+              localized:
+                "• Move to Todo when unblocked: \(ip.readyOnUnblock ? String(localized: "On") : String(localized: "Off"))"
+            ),
+            String(localized: "• Estimate scale: \(scaleLabel) · Deadline lead: \(leadLabel)"),
+          ].joined(separator: "\n")
           let lbl = NSTextField(wrappingLabelWithString: summary)
           lbl.font = HaruTypography.supporting
           lbl.textColor = HaruColors.textSecondary
           ruleViews.append(lbl)
+          let inheritedRules = ip.automations ?? []
+          if !inheritedRules.isEmpty {
+            let editor = ProjectRulesEditor(
+              stages: ip.stages,
+              rules: inheritedRules,
+              isEditable: false
+            ) { _ in }
+            ruleViews.append(editor)
+          }
         } else {
           ruleViews.append(makeCheckbox(String(localized: "Start focus timer when entering In progress"), on: plan.startFocus) { [weak self] on in
             self?.plan.startFocus = on
@@ -1361,7 +1382,10 @@
           let scaleSpacer = NSView()
           scaleSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
           let scalePopup = HaruBoardPopup()
-          scalePopup.options = ["Linear (1–5)", "Fibonacci (1–13)"]
+          scalePopup.options = [
+            String(localized: "Linear (1–5)"),
+            String(localized: "Fibonacci (1–13)"),
+          ]
           scalePopup.selection = plan.scale == "Fibonacci" ? 1 : 0
           scalePopup.onChange = { [weak self] idx in
             self?.plan.scale = idx == 1 ? "Fibonacci" : nil
@@ -1380,7 +1404,9 @@
           let leadSpacer = NSView()
           leadSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
           let leadPopup = HaruBoardPopup()
-          leadPopup.options = (0...7).map { $0 == 0 ? String(localized: "Off") : "\($0)d" }
+          leadPopup.options = (0...7).map {
+            $0 == 0 ? String(localized: "Off") : String(localized: "\($0)d")
+          }
           leadPopup.selection = min(7, max(0, plan.deadlineLead ?? 0))
           leadPopup.onChange = { [weak self] idx in
             self?.plan.deadlineLead = idx == 0 ? nil : idx
@@ -1391,6 +1417,16 @@
           leadRow.addArrangedSubview(leadSpacer)
           leadRow.addArrangedSubview(leadPopup)
           ruleViews.append(leadRow)
+
+          let rulesEditor = ProjectRulesEditor(
+            stages: plan.stages,
+            rules: plan.automations ?? [],
+            isEditable: true
+          ) { [weak self] rules in
+            self?.plan.automations = rules.isEmpty ? nil : rules
+            self?.persist()
+          }
+          ruleViews.append(rulesEditor)
         }
         let ruleSec = makeSection(
           String(localized: "Rules"),
@@ -1836,6 +1872,7 @@
       private var prefix: String
       private var showIdentifiers: Bool
       private var identifierError: String?
+      private var inheritRules: Bool
 
       init(w: TaskList, list: CollectionRecord) {
         self.w = w
@@ -1853,11 +1890,27 @@
         self.prefix = list.identifierPrefixes?.first ?? (suggestion.isEmpty ? "TASK" : suggestion)
         self.identifiersEnabled = list.identifierPrefixes != nil && list.identifiersDisabled != true
         self.showIdentifiers = list.showIdentifiers ?? (list.identifierPrefixes == nil)
+        self.inheritRules = list.inheritSettings?.rules == true
         super.init(nibName: nil, bundle: nil)
         title = String(localized: "List settings")
       }
 
       required init?(coder: NSCoder) { fatalError("Programmatic ListSettingsSheet") }
+
+      private var parentList: CollectionRecord? {
+        list.parentID.flatMap { w.catalog.activeGroup($0) }
+      }
+
+      private func inheritedSource(for setting: Catalog.InheritableListSetting) -> CollectionRecord? {
+        list.parentID.flatMap { w.catalog.effectiveProject(for: $0, setting: setting) } ?? parentList
+      }
+
+      private func applyInheritance(to record: inout CollectionRecord) {
+        guard parentList != nil else { return }
+        var inheritance = record.inheritSettings ?? ListInheritance()
+        inheritance.rules = inheritRules ? true : nil
+        record.inheritSettings = inheritance.isEmpty ? nil : inheritance
+      }
 
       override func viewDidLoad() {
         super.viewDidLoad()
@@ -1875,6 +1928,7 @@
 
       private func saveIdentifiers() -> Bool {
         guard var latest = w.catalog.activeGroup(list.id) else { return false }
+        applyInheritance(to: &latest)
         if identifiersEnabled {
           let normalized = prefix.uppercased()
           prefix = normalized
@@ -1902,6 +1956,7 @@
         guard var latest = w.catalog.activeGroup(list.id) else { return }
         latest.planning = plan
         latest.sequential = sequential ? true : nil
+        applyInheritance(to: &latest)
         _ = w.saveGroup(latest)
       }
 
@@ -1951,15 +2006,99 @@
         }
 
         form.label(String(localized: "Rules"), heading: true)
-        form.button(String(localized: "Start focus timer when entering In progress"), plan.startFocus ? "checkmark.circle.fill" : "circle") { [weak self] in
-          self?.plan.startFocus.toggle()
-          self?.persist()
-          self?.rebuild()
+        if let parent = parentList {
+          form.button(
+            String(localized: "Inherit from \(parent.name)"),
+            inheritRules ? "checkmark.circle.fill" : "circle"
+          ) { [weak self] in
+            guard let self else { return }
+            self.inheritRules.toggle()
+            self.persist()
+            self.rebuild()
+          }
         }
-        form.button(String(localized: "Move task to Todo when blockers finish"), plan.readyOnUnblock ? "checkmark.circle.fill" : "circle") { [weak self] in
-          self?.plan.readyOnUnblock.toggle()
-          self?.persist()
-          self?.rebuild()
+        if let parent = parentList, inheritRules {
+          let source = inheritedSource(for: .rules) ?? parent
+          let ip = source.planning ?? ProjectPlan()
+          let scaleLabel =
+            ip.scale == "Fibonacci"
+            ? String(localized: "Fibonacci (1–13)")
+            : String(localized: "Linear (1–5)")
+          let leadLabel =
+            (ip.deadlineLead ?? 0) == 0
+            ? String(localized: "Off")
+            : String(localized: "\(ip.deadlineLead ?? 0)d")
+          form.label(
+            [
+              String(localized: "Using rules from \(source.name):"),
+              String(
+                localized:
+                  "• Focus timer on In progress: \(ip.startFocus ? String(localized: "On") : String(localized: "Off"))"
+              ),
+              String(
+                localized:
+                  "• Move to Todo when unblocked: \(ip.readyOnUnblock ? String(localized: "On") : String(localized: "Off"))"
+              ),
+              String(localized: "• Estimate scale: \(scaleLabel) · Deadline lead: \(leadLabel)"),
+            ].joined(separator: "\n")
+          )
+          let inheritedRules = ip.automations ?? []
+          if !inheritedRules.isEmpty {
+            form.append(
+              ProjectRulesEditor(
+                stages: ip.stages,
+                rules: inheritedRules,
+                isEditable: false
+              ) { _ in }
+            )
+          }
+        } else {
+          form.button(
+            String(localized: "Start focus timer when entering In progress"),
+            plan.startFocus ? "checkmark.circle.fill" : "circle"
+          ) { [weak self] in
+            self?.plan.startFocus.toggle()
+            self?.persist()
+            self?.rebuild()
+          }
+          form.button(
+            String(localized: "Move task to Todo when blockers finish"),
+            plan.readyOnUnblock ? "checkmark.circle.fill" : "circle"
+          ) { [weak self] in
+            self?.plan.readyOnUnblock.toggle()
+            self?.persist()
+            self?.rebuild()
+          }
+          form.label(String(localized: "Estimate scale"))
+          form.choice(
+            String(localized: "Estimate scale"),
+            [String(localized: "Linear (1–5)"), String(localized: "Fibonacci (1–13)")],
+            index: plan.scale == "Fibonacci" ? 1 : 0
+          ) { [weak self] idx in
+            self?.plan.scale = idx == 1 ? "Fibonacci" : nil
+            self?.persist()
+          }
+          form.label(String(localized: "Deadline lead in Today"))
+          form.choice(
+            String(localized: "Deadline lead in Today"),
+            (0...7).map {
+              $0 == 0 ? String(localized: "Off") : String(localized: "\($0)d")
+            },
+            index: min(7, max(0, plan.deadlineLead ?? 0))
+          ) { [weak self] idx in
+            self?.plan.deadlineLead = idx == 0 ? nil : idx
+            self?.persist()
+          }
+          form.append(
+            ProjectRulesEditor(
+              stages: plan.stages,
+              rules: plan.automations ?? [],
+              isEditable: true
+            ) { [weak self] rules in
+              self?.plan.automations = rules.isEmpty ? nil : rules
+              self?.persist()
+            }
+          )
         }
       }
     }

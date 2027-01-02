@@ -43,12 +43,14 @@ import Foundation
     }
   }
 
-  /// Presents a native context popover or menu anchored at a point inside a view.
-  @MainActor final class HaruContextPopover: NSObject, NSPopoverDelegate {
-    private var popover: NSPopover?
+  /// Presents a native context menu anchored at a point inside a view. The
+  /// shared menu panel keeps interaction ownership, focus restoration, and
+  /// animated resizing consistent with every other in-app menu.
+  @MainActor final class HaruContextPopover: NSObject {
+    private var panel: HaruMenuPanel?
     private var onClose: (() -> Void)?
 
-    var isShown: Bool { popover?.isShown ?? false }
+    var isShown: Bool { panel?.isVisible ?? false }
 
     func present(
       _ contentController: NSViewController,
@@ -60,24 +62,20 @@ import Foundation
       dismiss()
       anchor.window?.interaction.help?.suspendHelp()
       contentController.view.wantsLayer = true
-      contentController.view.layer?.backgroundColor = HaruColors.surfacePopover.cgColor
-
-      let panel = NSPopover()
-      panel.delegate = self
-      panel.behavior = .transient
-      panel.animates = false
-      panel.contentViewController = contentController
+      contentController.view.layer?.backgroundColor = HaruColors.menuSurface.cgColor
+      _ = contentController.view
       let fitting = contentController.view.fittingSize
-      if fitting.width > 0, fitting.height > 0 {
-        panel.contentSize = fitting
-      }
-      self.popover = panel
+      let preferred = contentController.preferredContentSize
+      let size = CGSize(
+        width: max(1, ceil(fitting.width > 0 ? fitting.width : preferred.width)),
+        height: max(1, ceil(fitting.height > 0 ? fitting.height : preferred.height)))
+      let menu = HaruMenuPanel(controller: contentController)
+      panel = menu
       self.onClose = onClose
-      panel.show(
-        relativeTo: NSRect(x: point.x, y: point.y, width: 1, height: 1),
-        of: anchor,
-        preferredEdge: preferredEdge
-      )
+      menu.didClose = { [weak self] in self?.finished() }
+      let alignment: HaruMenuPanel.Alignment = preferredEdge == .minX ? .trailing : .leading
+      menu.show(from: anchor, at: point, size: size, alignment: alignment)
+      if !menu.isVisible { dismiss() }
     }
 
     func presentMenu(
@@ -93,17 +91,16 @@ import Foundation
     }
 
     func dismiss() {
-      let panel = popover
-      popover = nil
+      let menu = panel
+      panel = nil
       onClose = nil
-      panel?.delegate = nil
-      panel?.close()
+      menu?.didClose = nil
+      menu?.close()
     }
 
-    func popoverDidClose(_ notification: Notification) {
+    private func finished() {
       let done = onClose
-      popover?.delegate = nil
-      popover = nil
+      panel = nil
       onClose = nil
       done?()
     }

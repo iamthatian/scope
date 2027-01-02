@@ -5,6 +5,21 @@ final class BoardFlipped: NSView {
   override var isFlipped: Bool { true }
 }
 
+/// Token-backed horizontal rule for menus and menu-like panels.
+final class BoardSeparator: NSView {
+  override var isFlipped: Bool { true }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      HaruColors.menuSeparator.setFill()
+    }
+    bounds.fill()
+  }
+}
+
 final class BoardButton: NSButton {
   var click: () -> Void = {}
   var showsHoverBackground = true
@@ -24,7 +39,7 @@ final class BoardButton: NSButton {
     super.init(frame: .zero)
     self.title = title
     setAccessibilityLabel(title)
-    font = .systemFont(ofSize: 12)
+    font = HaruTypography.compactControl
     alignment = .left
     isBordered = false
     lineBreakMode = .byTruncatingTail
@@ -81,8 +96,9 @@ final class BoardButton: NSButton {
   }
   override func draw(_ dirtyRect: NSRect) {
     if showsHoverBackground && (inside || window?.firstResponder === self) {
-      NSColor.labelColor.withAlphaComponent(0.08).setFill()
-      NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+      HaruColors.menuHover.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: HaruMetrics.Menu.rowRadius,
+        yRadius: HaruMetrics.Menu.rowRadius).fill()
     }
     super.draw(dirtyRect)
   }
@@ -99,7 +115,7 @@ final class BoardPanelSurface: NSView {
   }
   override func updateLayer() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+      layer?.backgroundColor = HaruColors.menuSurface.cgColor
     }
   }
   override func viewDidChangeEffectiveAppearance() {
@@ -123,6 +139,7 @@ final class BoardPanelSurface: NSView {
 final class BoardMenuItem: NSButton {
   var click: () -> Void = {}
   var onHover: (() -> Void)?
+  var onHoverEnd: (() -> Void)?
   var keyboardHighlighted = false {
     didSet { if oldValue != keyboardHighlighted { needsDisplay = true } }
   }
@@ -148,7 +165,7 @@ final class BoardMenuItem: NSButton {
     setAccessibilitySelected(showsSelection)
     isBordered = false
     setButtonType(.momentaryChange)
-    font = .systemFont(ofSize: HaruMetrics.Menu.textSize)
+    font = HaruTypography.menuAction
     wantsLayer = true
     layer?.cornerRadius = HaruMetrics.Menu.rowRadius
     layer?.cornerCurve = .continuous
@@ -171,8 +188,15 @@ final class BoardMenuItem: NSButton {
   override func mouseEntered(with event: NSEvent) {
     onHover?()
   }
+  override func mouseExited(with event: NSEvent) {
+    onHoverEnd?()
+  }
   override func draw(_ dirtyRect: NSRect) {
-    layer?.backgroundColor = keyboardHighlighted ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : nil
+    if keyboardHighlighted {
+      HaruColors.menuHover.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: HaruMetrics.Menu.rowRadius,
+        yRadius: HaruMetrics.Menu.rowRadius).fill()
+    }
     let enabled = isEnabled
     let inset = HaruMetrics.Menu.rowInset
     let side = HaruMetrics.Menu.iconSize
@@ -184,8 +208,8 @@ final class BoardMenuItem: NSButton {
         respectFlipped: true, hints: nil)
       x += HaruMetrics.Menu.iconColumn
     } else if let symbolName {
-      let tint = symbolTint ?? NSColor.labelColor
-      let config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+      let tint = enabled ? (symbolTint ?? HaruColors.menuText) : HaruColors.menuDisabledText
+      let config = NSImage.SymbolConfiguration(pointSize: HaruMetrics.iconSize, weight: .medium)
         .applying(.init(paletteColors: [tint]))
       if let symbolImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
         .withSymbolConfiguration(config) {
@@ -193,7 +217,7 @@ final class BoardMenuItem: NSButton {
         symbolImage.draw(
           in: CGRect(x: x + (side - size.width) / 2, y: (bounds.height - size.height) / 2,
             width: size.width, height: size.height),
-          from: .zero, operation: .sourceOver, fraction: enabled ? (symbolTint != nil ? 1.0 : 0.82) : 0.35,
+          from: .zero, operation: .sourceOver, fraction: enabled ? 1 : 0.35,
           respectFlipped: true, hints: nil)
       }
       x += HaruMetrics.Menu.iconColumn
@@ -204,8 +228,8 @@ final class BoardMenuItem: NSButton {
     paragraph.lineBreakMode = .byTruncatingTail
     paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
-      .font: font ?? NSFont.systemFont(ofSize: HaruMetrics.Menu.textSize),
-      .foregroundColor: enabled ? NSColor.labelColor : NSColor.labelColor.withAlphaComponent(0.42),
+      .font: font ?? HaruTypography.menuAction,
+      .foregroundColor: enabled ? HaruColors.menuText : HaruColors.menuDisabledText,
       .paragraphStyle: paragraph,
     ]
     let textHeight = ceil((title as NSString).size(withAttributes: attrs).height)
@@ -216,8 +240,8 @@ final class BoardMenuItem: NSButton {
     if showsSubmenuArrow,
       let arrow = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
         .withSymbolConfiguration(
-          NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
+          NSImage.SymbolConfiguration(pointSize: HaruMetrics.smallIconSize, weight: .semibold)
+            .applying(.init(paletteColors: [HaruColors.menuSecondaryText]))
         ) {
       let size = arrow.size
       arrow.draw(
@@ -228,7 +252,7 @@ final class BoardMenuItem: NSButton {
     } else if showsSelection,
       let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: HaruMetrics.Menu.accessorySize, weight: .semibold)
-          .applying(.init(paletteColors: [HaruColors.nativeAccent]))) {
+          .applying(.init(paletteColors: [HaruColors.menuAccent]))) {
       let size = check.size
       check.draw(
         in: CGRect(x: rtl ? inset + (side - size.width) / 2 : bounds.width - inset - (side + size.width) / 2, y: (bounds.height - size.height) / 2,
@@ -245,7 +269,11 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
   private let icon = NSImageView()
   var placeholder: String? {
     didSet {
-      field.placeholderString = placeholder
+      field.placeholderAttributedString = placeholder.map {
+        NSAttributedString(string: $0, attributes: [
+          .font: HaruTypography.menuAction, .foregroundColor: HaruColors.menuDisabledText,
+        ])
+      }
       field.setAccessibilityLabel(placeholder ?? "")
     }
   }
@@ -259,20 +287,34 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
     super.init(frame: frameRect)
     wantsLayer = true
     icon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-      .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
-    icon.contentTintColor = NSColor.tertiaryLabelColor
+      .withSymbolConfiguration(.init(pointSize: HaruMetrics.iconSize, weight: .medium))
+    icon.contentTintColor = HaruColors.menuSecondaryText
     addSubview(icon)
     field.isBordered = false
     field.drawsBackground = false
     field.focusRingType = .none
-    field.font = .systemFont(ofSize: HaruMetrics.Menu.textSize)
-    field.textColor = .labelColor
+    field.font = HaruTypography.menuAction
+    field.textColor = HaruColors.menuText
     field.delegate = self
     field.target = self
     field.action = #selector(submit)
     addSubview(field)
+    updateChrome()
   }
   required init?(coder: NSCoder) { fatalError("Programmatic board search") }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateChrome()
+  }
+
+  private func updateChrome() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = HaruColors.surfaceInput.cgColor
+      layer?.cornerRadius = HaruMetrics.Menu.rowRadius
+      layer?.cornerCurve = .continuous
+    }
+  }
 
   func focus() { window?.makeFirstResponder(field) }
   override func layout() {
@@ -330,7 +372,9 @@ final class HaruBoardPopup: NSView {
   }
 
   override var isFlipped: Bool { true }
-  override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 26) }
+  override var intrinsicContentSize: NSSize {
+    NSSize(width: NSView.noIntrinsicMetric, height: HaruMetrics.Menu.rowHeight)
+  }
   override var acceptsFirstResponder: Bool { true }
 
   override init(frame frameRect: NSRect) {
@@ -371,38 +415,44 @@ final class HaruBoardPopup: NSView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-    NSColor.labelColor.withAlphaComponent(hovered || panel != nil ? 0.08 : 0.04).setFill()
+    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+      xRadius: HaruMetrics.Menu.rowRadius, yRadius: HaruMetrics.Menu.rowRadius)
+    let fill = panel != nil ? HaruColors.menuSelection : hovered ? HaruColors.menuHover : HaruColors.surfaceInput
+    fill.setFill()
     path.fill()
-    (window?.firstResponder === self ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor)
+    let focused = window?.firstResponder === self
+    (focused ? HaruColors.focusRing : hovered || panel != nil ? HaruColors.menuBorderStrong : HaruColors.menuBorder)
       .setStroke()
-    path.lineWidth = hovered || panel != nil ? 1 : 0.75
+    path.lineWidth = HaruMetrics.borderWidth
     path.stroke()
 
-    let chevronSize: CGFloat = 10
+    let chevronSize = HaruMetrics.smallIconSize
+    let inset = HaruMetrics.Menu.rowInset
+    let spacing = HaruMetrics.Menu.iconTextSpacing
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
     let rtl = userInterfaceLayoutDirection == .rightToLeft
     paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 13),
-      .foregroundColor: NSColor.labelColor,
+      .font: HaruTypography.menuAction,
+      .foregroundColor: HaruColors.menuText,
       .paragraphStyle: paragraph,
     ]
     let value = accessibilitySelected
     let height = ceil((value as NSString).size(withAttributes: attrs).height)
+    let textX = rtl ? inset + chevronSize + spacing : inset
     (value as NSString).draw(
-      with: CGRect(x: rtl ? chevronSize + 16 : 9, y: round((bounds.height - height) / 2),
-        width: max(0, bounds.width - 9 - chevronSize - 16), height: height),
+      with: CGRect(x: textX, y: round((bounds.height - height) / 2),
+        width: max(0, bounds.width - inset * 2 - chevronSize - spacing), height: height),
       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
     if let raw = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil),
       let chevron = raw.withSymbolConfiguration(
         NSImage.SymbolConfiguration(pointSize: chevronSize, weight: .semibold)
-          .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
+          .applying(.init(paletteColors: [HaruColors.menuSecondaryText]))
           .applying(.preferringMonochrome())) {
       let size = chevron.size
       chevron.draw(
-        in: CGRect(x: rtl ? 9 : bounds.width - 9 - size.width, y: round((bounds.height - size.height) / 2),
+        in: CGRect(x: rtl ? inset : bounds.width - inset - size.width, y: round((bounds.height - size.height) / 2),
           width: size.width, height: size.height),
         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
@@ -425,9 +475,12 @@ final class HaruBoardPopup: NSView {
       return
     }
     guard window != nil, !options.isEmpty else { return }
-    let font = NSFont.systemFont(ofSize: 13)
-    let widest = options.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-    let panelWidth = min(320, max(bounds.width, ceil(widest) + 56))
+    let widest = options.map {
+      ($0 as NSString).size(withAttributes: [.font: HaruTypography.menuAction]).width
+    }.max() ?? 0
+    let chrome = HaruMetrics.Menu.padding * 2 + HaruMetrics.Menu.iconColumn + HaruMetrics.Menu.rowInset * 2
+    let limit = max(bounds.width, HaruMetrics.Menu.width)
+    let panelWidth = min(limit, max(bounds.width, ceil(widest) + chrome))
     let actions = options.enumerated().map { index, title in
       BoardAction(title, selected: index == selection) { [weak self] in
         self?.choose(index)
@@ -453,15 +506,16 @@ final class HaruBoardPopup: NSView {
   }
 }
 
-@MainActor final class BoardPanel: NSObject, NSPopoverDelegate {
-  private lazy var popup = NSPopover()
+@MainActor final class BoardPanel: NSObject {
   private var menuPanel: HaruMenuPanel?
+  private var retained: BoardPanel?
+  private var onEditor: ((TaskLinePriority) -> Void)?
   private let root = BoardPanelSurface()
   private let list = NSScrollView()
   private let document = BoardFlipped()
   private let search = BoardSearchField()
   private let headerLabel = NSTextField(labelWithString: "")
-  private let footerSeparator = NSBox()
+  private let footerSeparator = BoardSeparator()
   private let footerLabel = NSTextField(labelWithString: "↑ ↓ Navigate   ↵ Apply   Esc Close")
   private var dateController: BoardDateController?
   private var actions: [BoardAction] = []
@@ -533,8 +587,8 @@ final class HaruBoardPopup: NSView {
     }
     if let header {
       headerLabel.stringValue = header
-      headerLabel.font = .systemFont(ofSize: 11, weight: .medium)
-      headerLabel.textColor = .secondaryLabelColor
+      headerLabel.font = HaruTypography.menuSection
+      headerLabel.textColor = HaruColors.menuSecondaryText
       root.addSubview(headerLabel)
     }
     if let placeholder {
@@ -561,10 +615,9 @@ final class HaruBoardPopup: NSView {
     list.documentView = document
     root.addSubview(list)
     if showKeyboardHints {
-      footerSeparator.boxType = .separator
       root.addSubview(footerSeparator)
-      footerLabel.font = .systemFont(ofSize: 10)
-      footerLabel.textColor = .tertiaryLabelColor
+      footerLabel.font = HaruTypography.menuHint
+      footerLabel.textColor = HaruColors.menuDisabledText
       root.addSubview(footerLabel)
     }
     rebuild()
@@ -632,14 +685,21 @@ final class HaruBoardPopup: NSView {
     visibleItems = items
     let pitch = rowHeight + rowGap
     let contentHeight = CGFloat(max(1, items.count)) * pitch - rowGap
-    let headerHeight: CGFloat = headerText == nil ? 0 : 22
+    let headerFont = HaruTypography.menuSection
+    let headerLineHeight = ceil(headerFont.ascender - headerFont.descender + headerFont.leading)
+    let headerHeight: CGFloat = headerText == nil ? 0 : HaruMetrics.Menu.sectionSpacing * 2
     let searchHeight: CGFloat = search.superview == nil || search.isHidden ? 0 : HaruMetrics.Menu.searchHeight + HaruMetrics.Menu.searchGap
-    let footerHeight: CGFloat = showsKeyboardHints ? 24 : 0
+    let footerFont = HaruTypography.menuHint
+    let footerLineHeight = ceil(footerFont.ascender - footerFont.descender + footerFont.leading)
+    let footerHeight: CGFloat = showsKeyboardHints
+      ? HaruMetrics.Menu.sectionSpacing * 2 + HaruMetrics.Menu.searchGap : 0
     let listY = inset + headerHeight + searchHeight
     let visible = min(contentHeight, max(rowHeight, HaruMetrics.Menu.maxHeight - listY - footerHeight - inset))
     root.frame.size = CGSize(width: width, height: listY + visible + footerHeight + inset)
     if headerText != nil {
-      headerLabel.frame = CGRect(x: inset + HaruMetrics.Menu.rowInset, y: inset + 3, width: width - 2 * (inset + HaruMetrics.Menu.rowInset), height: 16)
+      headerLabel.frame = CGRect(x: inset + HaruMetrics.Menu.rowInset,
+        y: inset + round((headerHeight - headerLineHeight) / 2),
+        width: width - 2 * (inset + HaruMetrics.Menu.rowInset), height: headerLineHeight)
     }
     if search.superview != nil {
       search.frame = CGRect(x: inset, y: inset + headerHeight, width: width - 2 * inset, height: HaruMetrics.Menu.searchHeight)
@@ -647,8 +707,12 @@ final class HaruBoardPopup: NSView {
     list.frame = CGRect(x: inset, y: listY, width: width - 2 * inset, height: visible)
     document.frame = CGRect(x: 0, y: 0, width: width - 2 * inset, height: contentHeight)
     if showsKeyboardHints {
-      footerSeparator.frame = CGRect(x: inset + 4, y: listY + visible + 4, width: width - 2 * (inset + 4), height: 1)
-      footerLabel.frame = CGRect(x: inset + HaruMetrics.Menu.rowInset, y: listY + visible + 8, width: width - 2 * (inset + HaruMetrics.Menu.rowInset), height: 14)
+      let footerY = listY + visible + HaruMetrics.Menu.searchGap
+      footerSeparator.frame = CGRect(x: inset + HaruMetrics.Menu.rowInset, y: footerY,
+        width: width - 2 * (inset + HaruMetrics.Menu.rowInset), height: HaruMetrics.borderWidth)
+      footerLabel.frame = CGRect(x: inset + HaruMetrics.Menu.rowInset,
+        y: footerY + HaruMetrics.Menu.searchGap,
+        width: width - 2 * (inset + HaruMetrics.Menu.rowInset), height: footerLineHeight)
     }
     for (index, item) in items.enumerated() {
       let button = BoardMenuItem(item.title, symbol: item.symbol, symbolTint: item.symbolTint,
@@ -670,7 +734,9 @@ final class HaruBoardPopup: NSView {
     else if existingLabel != nil && !query.isEmpty { initial = 0 }
     else { initial = items.firstIndex(where: { $0.selected && $0.enabled }) ?? items.firstIndex(where: { $0.enabled }) }
     setHighlight(initial, scroll: true)
-    if popup.isShown { popup.contentSize = root.frame.size }
+    if let menuPanel, menuPanel.isVisible {
+      menuPanel.position(size: root.frame.size, animated: false)
+    }
   }
 
   private func setHighlight(_ index: Int?, scroll: Bool) {
@@ -706,6 +772,12 @@ final class HaruBoardPopup: NSView {
     }
     let back = index == 0 && !history.isEmpty
     if back { item.run(); return }
+    if let key = item.editor {
+      let open = onEditor
+      close()
+      open?(key)
+      return
+    }
     if !item.children.isEmpty {
       history.append(actions)
       search.field.stringValue = ""
@@ -778,50 +850,82 @@ final class HaruBoardPopup: NSView {
     }
   }
 
-  func show(from view: NSView, rect: CGRect) {
+  func show(from view: NSView, rect: CGRect, alignment: HaruMenuPanel.Alignment = .trailing) {
     guard let window = view.window else { return }
     anchorWindow = window
     previousFocus = InteractionFocus(window.firstResponder)
-    if view is HaruBoardPopup {
-      let size = root.frame.size
-      let controller = NSViewController()
-      controller.view = root
-      let menu = HaruMenuPanel(controller: controller)
-      menuPanel = menu
-      menu.didClose = { [weak self] in self?.finishClosing() }
-      menu.show(from: view, size: size)
-      menu.makeFirstResponder(root)
-      return
-    }
+    let content: NSViewController
+    let size: CGSize
     if let dateController {
       dateController.view.appearance = view.effectiveAppearance
-      popup.contentViewController = dateController
-      popup.contentSize = dateController.view.frame.size
+      _ = dateController.view
+      content = dateController
+      size = dateController.view.frame.size
     } else {
       let controller = NSViewController()
       controller.view = root
-      popup.contentViewController = controller
-      popup.contentSize = root.frame.size
+      content = controller
+      size = root.frame.size
     }
-    popup.delegate = self
-    popup.behavior = .transient
-    popup.animates = false
-    popup.show(relativeTo: rect, of: view, preferredEdge: .maxY)
-    if search.superview != nil {
-      root.window?.makeFirstResponder(search.field)
-    } else if dateController == nil {
-      root.window?.makeFirstResponder(root)
+    let menu = HaruMenuPanel(controller: content)
+    menuPanel = menu
+    retained = self
+    menu.didClose = { [weak self] in self?.finishClosing() }
+    menu.show(from: view, rect: rect, size: size, alignment: alignment)
+    if let dateController {
+      dateController.focusSearch()
+    } else if search.superview != nil {
+      _ = menu.makeFirstResponder(search.field)
+    } else {
+      _ = menu.makeFirstResponder(root)
     }
   }
-  func popoverDidClose(_ notification: Notification) { close() }
+
+  /// Presents an action list as a custom context menu anchored at a point.
+  /// Editor actions build a replacement panel from `edit` at the same anchor.
+  @discardableResult
+  static func presentContextMenu(
+    _ actions: [BoardAction],
+    at point: CGPoint,
+    in view: NSView,
+    width: CGFloat = HaruMetrics.Menu.width,
+    edit: ((TaskLinePriority) -> BoardPanel)? = nil,
+    onClose: (() -> Void)? = nil
+  ) -> BoardPanel {
+    let host = BoardPanel(actions: actions, width: width)
+    host.closed = onClose
+    host.presentContext(
+      rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)),
+      in: view, edit: edit, onClose: onClose)
+    return host
+  }
+
+  private func presentContext(
+    rect: CGRect, in view: NSView, edit: ((TaskLinePriority) -> BoardPanel)?,
+    onClose: (() -> Void)?
+  ) {
+    if let edit {
+      onEditor = { [weak view] key in
+        guard let view else { return }
+        let next = edit(key)
+        next.closed = onClose
+        next.presentContext(rect: rect, in: view, edit: edit, onClose: onClose)
+      }
+    }
+    show(from: view, rect: rect, alignment: .leading)
+  }
+
   func close() {
-    if let menuPanel { menuPanel.close(); return }
-    popup.delegate = nil
-    if popup.isShown { popup.close() }
-    finishClosing()
+    if let menuPanel {
+      menuPanel.close()
+    } else if retained != nil {
+      finishClosing()
+    }
   }
   private func finishClosing() {
     menuPanel = nil
+    retained = nil
+    onEditor = nil
     if let window = anchorWindow, window.isKeyWindow {
       _ = previousFocus?.restore(in: window)
     }
@@ -844,8 +948,12 @@ private final class BoardDateController: NSViewController {
   private let last = NSDatePicker()
   private let status = NSTextField(labelWithString: "")
   private lazy var preview = BoardButton("") { [weak self] in self?.submit() }
-  private lazy var apply = NSButton(title: "Apply", target: self, action: #selector(submit))
-  private lazy var timed = NSButton(checkboxWithTitle: "Include time", target: self, action: #selector(toggleTime))
+  private lazy var apply = NSButton(title: String(localized: "Apply"), target: self, action: #selector(submit))
+  private lazy var timed = HaruCheckbox(title: String(localized: "Include time"), isOn: draft.timed,
+    scale: .compact, accent: HaruColors.accent) { [weak self] on in
+    self?.draft.timed = on
+    self?.updateStatus()
+  }
 
   init(_ date: TaskDate?, commit: @escaping (TaskDate?) -> Void) {
     draft = TaskDateDraft(date)
@@ -857,12 +965,20 @@ private final class BoardDateController: NSViewController {
   override func loadView() {
     view = root
     root.wantsLayer = true
-    let mode = NSSegmentedControl(labels: ["Date", "Range"], trackingMode: .selectOne,
-      target: self, action: #selector(changeDateMode))
+    let mode = HaruSegmentedControl<Bool>(
+      segments: [
+        .init(false, title: String(localized: "Date")),
+        .init(true, title: String(localized: "Range")),
+      ],
+      selection: draft.range, scale: .compact, expand: true, accent: HaruColors.accent
+    ) { [weak self] range in
+      self?.setDateRange(range)
+    }
+    mode.translatesAutoresizingMaskIntoConstraints = true
     mode.frame = CGRect(x: 10, y: 10, width: 290, height: 28)
-    mode.selectedSegment = draft.range ? 1 : 0
     root.addSubview(mode)
-    query.placeholder = "Type a date…"
+    mode.layoutSubtreeIfNeeded()
+    query.placeholder = String(localized: "Type a date…")
     query.frame = CGRect(x: 12, y: 42, width: 286, height: 26)
     query.onSubmit = { [weak self] in self?.submit() }
     query.onChange = { [weak self] _ in self?.updateStatus() }
@@ -873,12 +989,12 @@ private final class BoardDateController: NSViewController {
     root.addSubview(preview)
     month.datePickerElements = .yearMonth
     month.datePickerStyle = .textFieldAndStepper
-    month.setAccessibilityLabel("Month and year")
+    month.setAccessibilityLabel(String(localized: "Month and year"))
     month.target = self
     month.action = #selector(changeMonth)
     month.frame = CGRect(x: 12, y: 94, width: 132, height: 26)
     root.addSubview(month)
-    let today = BoardButton("Today") { [weak self] in
+    let today = BoardButton(String(localized: "Today")) { [weak self] in
       self?.draft.selection.jumpToToday()
       self?.updateGrid()
     }
@@ -890,27 +1006,30 @@ private final class BoardDateController: NSViewController {
         self?.draft.selection.focusedDate = nil
         self?.updateGrid()
       }
-      button.setAccessibilityLabel(delta < 0 ? "Previous month" : "Next month")
+      button.setAccessibilityLabel(delta < 0 ? String(localized: "Previous month") : String(localized: "Next month"))
       button.frame = CGRect(x: delta < 0 ? 234 : 268, y: 94, width: 30, height: 26)
       root.addSubview(button)
     }
     root.addSubview(grid)
-    timed.state = draft.timed ? .on : .off
+    timed.translatesAutoresizingMaskIntoConstraints = true
+    timed.isOn = draft.timed
     root.addSubview(timed)
     for clock in [first, last] {
       clock.datePickerElements = .hourMinute
       clock.datePickerStyle = .textFieldAndStepper
-      clock.setAccessibilityLabel(clock === first ? "Start time" : "End time")
+      clock.setAccessibilityLabel(clock === first ? String(localized: "Start time") : String(localized: "End time"))
       clock.target = self
       clock.action = #selector(timeChanged)
       root.addSubview(clock)
     }
-    status.font = .systemFont(ofSize: 11)
-    status.textColor = .secondaryLabelColor
+    status.font = HaruTypography.menuHint
+    status.textColor = HaruColors.menuSecondaryText
     root.addSubview(status)
-    let clear = BoardButton("Clear") { [weak self] in self?.commit(nil) }
+    let clear = BoardButton(String(localized: "Clear")) { [weak self] in self?.commit(nil) }
     root.addSubview(clear)
     apply.keyEquivalent = "\r"
+    apply.bezelColor = HaruColors.primaryAction
+    apply.font = HaruTypography.compactControlMedium
     root.addSubview(apply)
     updateGrid()
     let y = grid.frame.maxY + 8
@@ -928,16 +1047,13 @@ private final class BoardDateController: NSViewController {
     query.focus()
   }
 
-  @objc private func changeDateMode(_ mode: NSSegmentedControl) {
-    draft.range = mode.selectedSegment == 1
+  func focusSearch() { query.focus() }
+
+  private func setDateRange(_ range: Bool) {
+    draft.range = range
     draft.pending = nil
     draft.highlight()
     updateGrid()
-  }
-
-  @objc private func toggleTime() {
-    draft.timed = timed.state == .on
-    updateStatus()
   }
 
   @objc private func timeChanged(_ sender: NSDatePicker) {
@@ -988,7 +1104,7 @@ private final class BoardDateController: NSViewController {
       gap: HaruCalendarMetrics.cellSpacing, weekdays: current.orderedVeryShortWeekdaySymbols,
       names: current.orderedWeekdaySymbols, items: items)
     grid.frame = CGRect(x: 12, y: 126, width: 286, height: model.total)
-    grid.apply(model, accent: Kind.tasks.tint, fill: Kind.tasks.tint, enabled: true,
+    grid.apply(model, accent: HaruColors.accent, fill: HaruColors.accent, enabled: true,
       rightToLeft: root.userInterfaceLayoutDirection == .rightToLeft)
     first.dateValue = draft.first
     last.dateValue = draft.last
@@ -1003,7 +1119,7 @@ private final class BoardDateController: NSViewController {
     first.isHidden = !draft.timed
     last.isHidden = !draft.timed || !draft.range
     status.stringValue = draft.range ? draft.value?.label
-      ?? (draft.pending == nil ? "End must follow start" : "Select end date") : ""
+      ?? (draft.pending == nil ? String(localized: "End must follow start") : String(localized: "Select end date")) : ""
     apply.isEnabled = !query.field.stringValue.isEmpty || draft.value != nil
     preview.title = parsed.map { HaruDateInputParser.displayLabel(for: $0.date, includeTime: true, calendar: .current) } ?? ""
     preview.isHidden = preview.title.isEmpty
@@ -1020,7 +1136,7 @@ private final class BoardDateController: NSViewController {
     } else if let parsed {
       commit(TaskDate(parsed.date, timed: parsed.hasTime))
     } else {
-      status.stringValue = "Could not interpret date."
+      status.stringValue = String(localized: "Could not interpret date.")
     }
   }
 }

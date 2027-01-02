@@ -91,6 +91,7 @@
     let w: AppModel
     let finish: (String) -> Void
     private var subscription: AnyCancellable?
+    private var verifyTask: Task<Void, Never>?
     init(w: AppModel, finish: @escaping (String) -> Void) {
       self.w = w
       self.finish = finish
@@ -108,7 +109,15 @@
       view.semanticContentAttribute = .forceRightToLeft
       showSelection()
       subscription = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.showSelection() }
-      Task { await verify() }
+      verifyTask = Task { [weak self] in await self?.verify() }
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+      super.viewDidDisappear(animated)
+      if isBeingDismissed || presentingViewController == nil {
+        verifyTask?.cancel()
+        verifyTask = nil
+        subscription = nil
+      }
     }
     private func showSelection() {
       guard let id = w.selected, (topViewController as? PhoneDetail)?.id != id else { return }
@@ -139,9 +148,12 @@
     }
 
     private func verify() async {
-      guard Storage.benchmarkRoot != nil, let id = w.selected,
-        let text = await activeEditor(), let initial = w.item(id)
-      else { return finish("FAIL editor focus") }
+      guard !Task.isCancelled, Storage.benchmarkRoot != nil, let id = w.selected else { return }
+      guard let text = await activeEditor() else {
+        guard !Task.isCancelled else { return }
+        return finish("FAIL editor focus")
+      }
+      guard !Task.isCancelled, let initial = w.item(id) else { return }
       guard text.isEditable, text.accessibilityLabel == "Body", text.isSelectable,
         text.bounds.height > 0, text.effectiveUserInterfaceLayoutDirection == .rightToLeft
       else { return finish("FAIL accessible RTL body editor") }
@@ -163,13 +175,18 @@
       w.selected = other.id
       for _ in 0..<100 {
         if text.window == nil && w.readPosition[other.id]?() != nil { break }
+        if Task.isCancelled { return }
         try? await Task.sleep(for: .milliseconds(25))
       }
+      guard !Task.isCancelled else { return }
       guard text.window == nil else { return finish("FAIL editor replacement") }
       w.travel(back: true, in: w.visible)
-      guard w.selected == id, let restored = await activeEditor(),
+      guard !Task.isCancelled, w.selected == id, let restored = await activeEditor(),
         restored.selectedRange == selection
-      else { return finish("FAIL returning to selection") }
+      else {
+        guard !Task.isCancelled else { return }
+        return finish("FAIL returning to selection")
+      }
       restored.resignFirstResponder()
       guard w.linkDropped([other.referenceText], to: saved) else { return finish("FAIL drop") }
       w.trash(w.item(id)!)

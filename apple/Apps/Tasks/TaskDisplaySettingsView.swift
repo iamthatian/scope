@@ -1,6 +1,5 @@
 import AppKit
 
-private typealias Metrics = HaruMetrics.Display
 private typealias Configuration = TaskDisplayConfiguration
 
 final class TaskDisplaySettingsView: NSView {
@@ -12,7 +11,7 @@ final class TaskDisplaySettingsView: NSView {
   private var configuration: Configuration?
   private var measuredRows: [Configuration.ID] = []
   private let width: CGFloat
-  private let font = NSFont.systemFont(ofSize: HaruTypography.compactControlSize)
+  private let font = HaruTypography.menuAction
 
   init(width: CGFloat, send: @escaping (TaskDisplayConfiguration.Action) -> Void) {
     self.width = width
@@ -20,7 +19,7 @@ final class TaskDisplaySettingsView: NSView {
     super.init(frame: CGRect(x: 0, y: 0, width: width, height: 0))
     stack.orientation = .vertical
     stack.alignment = .leading
-    stack.spacing = Metrics.rowSpacing
+    stack.spacing = HaruMetrics.Menu.padding / 2
     stack.detachesHiddenViews = false
     addSubview(stack)
   }
@@ -51,7 +50,7 @@ final class TaskDisplaySettingsView: NSView {
       for group in next.groups { addGroup(group) }
     }
     if let last = next.rows.last, let line = rows[last.id] {
-      stack.setCustomSpacing(Metrics.sectionSpacing, after: line)
+      stack.setCustomSpacing(HaruMetrics.Menu.sectionSpacing, after: line)
     }
     for (key, chip) in chips {
       let visible = next.properties.contains(key)
@@ -76,14 +75,15 @@ final class TaskDisplaySettingsView: NSView {
       }
       let text = NSTextField(labelWithString: title)
       text.font = font
-      text.textColor = HaruColors.textPrimary
+      text.textColor = HaruColors.menuText
       text.lineBreakMode = .byTruncatingTail
       text.setContentHuggingPriority(.defaultLow, for: .horizontal)
       line = NSStackView(views: [text, popup])
       line.distribution = .fill
-      line.spacing = 8
+      line.spacing = HaruMetrics.Menu.iconTextSpacing
     case .toggle(_, let title, _):
-      let control = HaruNativeSwitch(label: title, accent: Kind.tasks.tint)
+      let control = HaruNativeSwitch(label: title, accent: HaruColors.accent)
+      control.font = HaruTypography.menuAction
       control.target = self
       control.action = #selector(change)
       control.widthAnchor.constraint(equalToConstant: width).isActive = true
@@ -91,23 +91,23 @@ final class TaskDisplaySettingsView: NSView {
     }
     line.alignment = .centerY
     line.widthAnchor.constraint(equalToConstant: width).isActive = true
-    line.heightAnchor.constraint(equalToConstant: Metrics.rowHeight).isActive = true
+    line.heightAnchor.constraint(equalToConstant: HaruMetrics.Menu.rowHeight).isActive = true
     rows[row.id] = line
     stack.insertArrangedSubview(line, at: index)
-    if index > 0 { stack.setCustomSpacing(Metrics.rowSpacing, after: stack.arrangedSubviews[index - 1]) }
+    if index > 0 { stack.setCustomSpacing(HaruMetrics.Menu.padding / 2, after: stack.arrangedSubviews[index - 1]) }
     return line
   }
 
   private func addGroup(_ group: Configuration.Group) {
     let title = NSTextField(labelWithString: group.title)
-    title.textColor = HaruColors.textSecondary
-    title.font = .systemFont(ofSize: font.pointSize, weight: .medium)
+    title.textColor = HaruColors.menuSecondaryText
+    title.font = HaruTypography.menuSection
     title.widthAnchor.constraint(equalToConstant: width).isActive = true
     stack.addArrangedSubview(title)
-    stack.setCustomSpacing(8, after: title)
+    stack.setCustomSpacing(HaruMetrics.Menu.padding, after: title)
     let flow = BoardFlipped()
-    let gap = Metrics.chipSpacing
-    let height = Metrics.chipHeight
+    let gap = HaruMetrics.Menu.padding / 2
+    let height = HaruMetrics.minHitTarget
     var x: CGFloat = 0
     var y: CGFloat = 0
     for key in group.keys {
@@ -121,8 +121,9 @@ final class TaskDisplaySettingsView: NSView {
       chip.font = font
       chip.wantsLayer = true
       chip.layer?.cornerRadius = height / 2
-      chip.layer?.borderWidth = 1
-      let length = min(width, ceil((text as NSString).size(withAttributes: [.font: font]).width) + 18)
+      chip.layer?.borderWidth = HaruMetrics.borderWidth
+      let length = min(width, ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        + HaruMetrics.Menu.rowInset * 2)
       if x > 0 && x + length > width { x = 0; y += height + gap }
       let left = userInterfaceLayoutDirection == .rightToLeft ? width - x - length : x
       chip.frame = CGRect(x: left, y: y, width: length, height: height)
@@ -133,7 +134,7 @@ final class TaskDisplaySettingsView: NSView {
     flow.widthAnchor.constraint(equalToConstant: width).isActive = true
     flow.heightAnchor.constraint(equalToConstant: y + height).isActive = true
     stack.addArrangedSubview(flow)
-    stack.setCustomSpacing(Metrics.sectionSpacing, after: flow)
+    stack.setCustomSpacing(HaruMetrics.Menu.sectionSpacing, after: flow)
   }
 
   func measure() -> CGFloat {

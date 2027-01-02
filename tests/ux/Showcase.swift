@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @main struct Showcase {
   @MainActor static func main() throws {
@@ -62,7 +63,7 @@ import AppKit
     #endif
     precondition(w.ready && !w.visible.isEmpty)
     let name = "Haru" + Product.kind.rawValue
-    try render(Product(w: w), width: max(Product.width, 960), height: 760, name: name)
+    try render(Root(w: w), width: max(Product.width, 960), height: 760, name: name)
     #if JOURNAL
       w.history = true
       w.browse()
@@ -70,24 +71,24 @@ import AppKit
     try render(CompactPreview(w: w), width: 393, height: 852, name: name + "-Compact")
   }
 
-  @MainActor static func render(
-    _ content: NSView, width: CGFloat, height: CGFloat, name: String
+  @MainActor static func render<Content: View>(
+    _ content: Content, width: CGFloat, height: CGFloat, name: String
   ) throws {
+    let host = NSHostingView(rootView: content)
     let rect = CGRect(x: 0, y: 0, width: width, height: height)
-    content.frame = rect
     let window = NSWindow(
       contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
     window.appearance = NSAppearance(named: .aqua)
-    window.contentView = content
+    window.contentView = host
     window.display()
     RunLoop.main.run(until: Date().addingTimeInterval(0.45))
-    content.layoutSubtreeIfNeeded()
+    host.layoutSubtreeIfNeeded()
     let bitmap = NSBitmapImageRep(
-      bitmapDataPlanes: nil, pixelsWide: Int(content.bounds.width) * 2,
-      pixelsHigh: Int(content.bounds.height) * 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+      bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width) * 2,
+      pixelsHigh: Int(host.bounds.height) * 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
       isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-    bitmap.size = content.bounds.size
-    content.cacheDisplay(in: content.bounds, to: bitmap)
+    bitmap.size = host.bounds.size
+    host.cacheDisplay(in: host.bounds, to: bitmap)
     try bitmap.representation(using: .png, properties: [:])!.write(
       to: URL(fileURLWithPath: "build/showcase/\(name).png"))
   }
@@ -95,119 +96,38 @@ import AppKit
 
 // This renders the compact content on macOS. Native iOS navigation and
 // keyboard presentation must be verified on a simulator or device.
-@MainActor
-private final class CompactPreview: NSView {
-  init(w: AppModel) {
-    super.init(frame: .zero)
-    wantsLayer = true
-    layer?.backgroundColor = HaruColors.surfaceBase.cgColor
-
-    let root = NSStackView()
-    root.orientation = .vertical
-    root.alignment = .leading
-    root.spacing = 14
-    root.translatesAutoresizingMaskIntoConstraints = false
-
-    let signature = NSStackView()
-    signature.orientation = .horizontal
-    signature.alignment = .centerY
-    signature.spacing = 6
-    if let icon = NSImage(systemSymbolName: w.kind.symbol, accessibilityDescription: nil) {
-      let imageView = NSImageView(image: icon)
-      imageView.contentTintColor = w.kind.tint
-      signature.addArrangedSubview(imageView)
-    }
-    let brand = NSTextField(labelWithString: "Haru \(w.kind.rawValue)")
-    brand.font = .systemFont(ofSize: 13, weight: .semibold)
-    brand.textColor = w.kind.tint
-    signature.addArrangedSubview(brand)
-    root.addArrangedSubview(signature)
-
-    let heading = CompactHeading(
-      w: w, title: w.kind == .tasks ? "Today" : w.kind == .journal ? "Entries" : "Notes")
-    root.addArrangedSubview(heading)
-    heading.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-
-    #if TASKS
-      let quickAdd = NSView()
-      quickAdd.wantsLayer = true
-      quickAdd.layer?.backgroundColor = w.kind.tint.withAlphaComponent(0.10).cgColor
-      quickAdd.layer?.cornerRadius = 14
-      let quickStack = NSStackView()
-      quickStack.orientation = .horizontal
-      quickStack.alignment = .centerY
-      quickStack.spacing = 8
-      quickStack.translatesAutoresizingMaskIntoConstraints = false
-      if let plus = NSImage(systemSymbolName: "plus", accessibilityDescription: nil) {
-        let plusView = NSImageView(image: plus)
-        plusView.contentTintColor = HaruColors.textPrimary
-        quickStack.addArrangedSubview(plusView)
-      }
-      let prompt = NSTextField(labelWithString: "What needs to be done?")
-      prompt.font = .systemFont(ofSize: 13.5)
-      prompt.textColor = HaruColors.textSecondary
-      quickStack.addArrangedSubview(prompt)
-      quickAdd.addSubview(quickStack)
-      NSLayoutConstraint.activate([
-        quickStack.topAnchor.constraint(equalTo: quickAdd.topAnchor, constant: 14),
-        quickStack.bottomAnchor.constraint(equalTo: quickAdd.bottomAnchor, constant: -14),
-        quickStack.leadingAnchor.constraint(equalTo: quickAdd.leadingAnchor, constant: 14),
-        quickStack.trailingAnchor.constraint(lessThanOrEqualTo: quickAdd.trailingAnchor, constant: -14),
-      ])
-      root.addArrangedSubview(quickAdd)
-      quickAdd.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-    #endif
-
-    let rowsStack = NSStackView()
-    rowsStack.orientation = .vertical
-    rowsStack.alignment = .leading
-    rowsStack.spacing = 4
-
-    for row in w.visible {
-      let rowView = NSStackView()
-      rowView.orientation = .horizontal
-      rowView.alignment = .centerY
-      rowView.spacing = 8
-
+private struct CompactPreview: View {
+  @ObservedObject var w: AppModel
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HaruSignature(kind: w.kind)
+      CompactHeading(
+        w: w, title: w.kind == .tasks ? "Today" : w.kind == .journal ? "Entries" : "Notes")
       #if TASKS
-        if let circle = NSImage(systemSymbolName: "circle", accessibilityDescription: nil) {
-          let button = NSButton(image: circle, target: nil, action: nil)
-          button.isBordered = false
-          button.contentTintColor = w.kind.tint
-          button.translatesAutoresizingMaskIntoConstraints = false
-          NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 44),
-            button.heightAnchor.constraint(equalToConstant: 44),
-          ])
-          rowView.addArrangedSubview(button)
-        }
+        HStack {
+          Image(systemName: "plus")
+          Text("What needs to be done?").foregroundStyle(.secondary)
+          Spacer()
+        }.padding(14).background(w.kind.tint.opacity(0.10), in: .rect(cornerRadius: 14))
       #endif
-
-      let item = CompactItem(w: w, row: row)
-      rowView.addArrangedSubview(item)
-      rowsStack.addArrangedSubview(rowView)
-      rowView.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-
-      let divider = NSView()
-      divider.wantsLayer = true
-      divider.layer?.backgroundColor = HaruColors.divider.cgColor
-      divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-      rowsStack.addArrangedSubview(divider)
-      divider.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-    }
-
-    root.addArrangedSubview(rowsStack)
-    rowsStack.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-
-    addSubview(root)
-    NSLayoutConstraint.activate([
-      root.topAnchor.constraint(equalTo: topAnchor, constant: 20),
-      root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-      root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-      root.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -20),
-    ])
+      ScrollView {
+        VStack(spacing: 4) {
+          ForEach(w.visible) { row in
+            HStack {
+              #if TASKS
+                Button {
+                  w.toggle(row)
+                } label: {
+                  Image(systemName: "circle").font(.title2).frame(width: 44, height: 44)
+                }.buttonStyle(.plain).foregroundStyle(.tint)
+              #endif
+              CompactItem(w: w, row: row)
+            }
+            Divider()
+          }
+        }
+      }
+    }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background(Paper()).tint(w.kind.tint)
   }
-
-  @available(*, unavailable)
-  required init?(coder: NSCoder) { fatalError() }
 }

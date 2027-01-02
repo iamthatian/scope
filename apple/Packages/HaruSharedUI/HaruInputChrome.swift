@@ -150,9 +150,7 @@ enum HaruInputChrome {
     if let validationColor = validation.borderColor {
       return validationColor
     }
-    #if !os(macOS)
-      if isFocused { return HaruColors.focusRing(accent: accent) }
-    #endif
+    if isFocused { return HaruColors.focusRing(accent: accent) }
     if increasedContrast {
       return (variant == .inline && !isHovered && !isSelected)
         ? .clear
@@ -172,9 +170,9 @@ enum HaruInputChrome {
     isFocused: Bool = false,
     validation: HaruFieldValidation = .valid
   ) -> CGFloat {
-    #if !os(macOS)
-      if isFocused { return HaruMetrics.focusRingWidth }
-    #endif
+    if isFocused {
+      return HaruMetrics.focusRingWidth
+    }
     if validation.isError {
       return HaruMetrics.focusRingWidth
     }
@@ -221,6 +219,7 @@ enum HaruInputChrome {
         layer.borderColor = border.cgColor
       }
       layer.cornerRadius = cornerRadius
+      layer.cornerCurve = .continuous
       layer.borderWidth = borderWidth(isFocused: isFocused, validation: validation)
       view.alphaValue = isEnabled ? 1.0 : 0.5
     }
@@ -296,6 +295,7 @@ enum HaruInputChrome {
       stack.translatesAutoresizingMaskIntoConstraints = false
 
       iconView.symbolConfiguration = .init(pointSize: HaruMetrics.smallIconSize, weight: .regular)
+      iconView.setAccessibilityElement(false)
       label.font = HaruTypography.supporting
       label.maximumNumberOfLines = 0
 
@@ -329,6 +329,11 @@ enum HaruInputChrome {
       setAccessibilityRole(.staticText)
       setAccessibilityLabel(validation.isError ? "Error: \(message)" : "Warning: \(message)")
     }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      refresh()
+    }
   }
 #else
   /// Inline validation message with both icon and text (never color-only).
@@ -357,6 +362,7 @@ enum HaruInputChrome {
       stack.translatesAutoresizingMaskIntoConstraints = false
 
       iconView.contentMode = .scaleAspectFit
+      iconView.isAccessibilityElement = false
       label.font = HaruTypography.supporting
       label.numberOfLines = 0
 
@@ -390,6 +396,11 @@ enum HaruInputChrome {
       isAccessibilityElement = true
       accessibilityLabel = validation.isError ? "Error: \(message)" : "Warning: \(message)"
     }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+      super.traitCollectionDidChange(previousTraitCollection)
+      refresh()
+    }
   }
 #endif
 
@@ -415,18 +426,23 @@ enum HaruInputChrome {
       labelField.translatesAutoresizingMaskIntoConstraints = false
       labelField.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
 
+      let spacer = NSView()
+      spacer.setContentHuggingPriority(.init(100), for: .horizontal)
+      spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
       stack.orientation = .horizontal
       stack.alignment = alignment
       stack.spacing = 8
       stack.translatesAutoresizingMaskIntoConstraints = false
       stack.addArrangedSubview(labelField)
       stack.addArrangedSubview(content)
+      stack.addArrangedSubview(spacer)
 
       addSubview(stack)
       NSLayoutConstraint.activate([
         heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight),
         stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-        stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+        stack.trailingAnchor.constraint(equalTo: trailingAnchor),
         stack.topAnchor.constraint(equalTo: topAnchor),
         stack.bottomAnchor.constraint(equalTo: bottomAnchor),
       ])

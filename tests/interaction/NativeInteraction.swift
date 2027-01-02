@@ -1,4 +1,4 @@
-import SwiftUI
+import AppKit
 
 @main @MainActor struct NativeInteraction {
   static func main() {
@@ -104,10 +104,11 @@ import SwiftUI
     until("viewer") { policy.modalRoot is ViewerHost }
     let viewer = policy.modalRoot as! ViewerHost
     isolated()
+    // Track whether Escape leaks past the modal viewer into the workspace.
     var cancellations = 0
-    let parent = TaskCommandAnchor.HostView()
-    parent.handle = { _, _ in cancellations += 1; return true }
-    desktop.addSubview(parent)
+    model.browse(.all)
+    if let firstRow = model.visible.first { model.highlighted = firstRow.id }
+    let initialHighlight = model.highlighted
     func escape(repeated: Bool) -> NSEvent {
       NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 2,
         windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
@@ -121,17 +122,27 @@ import SwiftUI
     precondition(!policy.permits(.keyboardCommand, viewer))
     panel.sendEvent(escape(repeated: false))
     panel.sendEvent(escape(repeated: true))
+    if model.highlighted != initialHighlight { cancellations += 1 }
     precondition(cropKeys == 1 && keys == 0 && cancellations == 0)
     crop.close()
     until("viewer restored") { policy.modalRoot === viewer }
     precondition(window.makeFirstResponder(viewer))
     window.sendEvent(escape(repeated: false))
+    if model.highlighted != initialHighlight { cancellations += 1 }
     precondition(keys == 1 && cancellations == 0, "viewer must own Escape")
     presentation.close()
     until("viewer unmounted") { !policy.blocked }
     window.sendEvent(escape(repeated: true))
+    if model.highlighted != initialHighlight { cancellations += 1 }
     precondition(cancellations == 0)
-    let peers = HaruPresentationCoordinator()
+    model.highlighted = nil
+
+    // Verify opt-in tooltips and peer popover coordination on DesktopButton.
+    let implicitButton = DesktopButton("star", label: "Star") {}
+    precondition(implicitButton.haruTip == nil, "Icon-only DesktopButton must not auto-create tooltips")
+    let explicitButton = DesktopButton("star", label: "Star", tooltip: .init(title: "Star task")) {}
+    precondition(explicitButton.haruTip?.title == "Star task", "Explicit tooltip must be preserved")
+    let peers = window.presentations
     let first = peers.open(peerID: "palette")
     let replacement = peers.open(peerID: "palette")
     peers.close(first)
@@ -157,16 +168,20 @@ import SwiftUI
     search.field.stringValue = "prior"
     search.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.field))
     precondition(search.field.sendAction(search.field.action, to: search.field.target))
-    precondition(search.field.stringValue.isEmpty && search.placeholder == "Search values")
+    precondition(!closed && search.field.stringValue.isEmpty && search.placeholder == "Search values")
     click("High", in: filters)
+    precondition(closed && Set(model.selectedValues("priority").map(\.value)) == ["3"])
+    closed = false
     click("Low", in: filters)
-    precondition(Set(model.selectedValues("priority").map(\.value)) == ["1", "3"])
+    precondition(closed && Set(model.selectedValues("priority").map(\.value)) == ["1", "3"])
+    closed = false
     filters.cancelOperation(nil)
     precondition(!closed && search.placeholder == "Add filter")
     click("Pinned", in: filters)
-    precondition(model.filter.starred && model.filterConditions.count == 2)
+    precondition(closed && model.filter.starred && model.filterConditions.count == 2)
+    closed = false
     click("Clear all", in: filters)
-    precondition(!model.hasActiveFilter)
+    precondition(!closed && !model.hasActiveFilter)
     filters.cancelOperation(nil)
     precondition(closed)
 
@@ -184,6 +199,23 @@ import SwiftUI
     click("Finish session", in: focus)
     precondition(!model.hasActiveFocus && model.standaloneFocusHistory.count == 2)
     print("PASS toolbar filters and active focus")
+
+    // Verify Cmd-N composer presents above TaskDetail (never hidden behind it)
+    let firstTask = Todo(id: UUID(), title: "Detail target", revision: 1)
+    model.items = [firstTask]
+    model.recordsChanged()
+    model.selected = firstTask.id
+    until("detail mounted") { model.showsTaskDetail }
+    model.openComposer()
+    until("composer over detail") { policy.blocked && model.composer.isPresented }
+    let modalSurface = window.contentView?.subviews.last
+    precondition(modalSurface is NativeModalSurface, "Cmd-N composer must be mounted above TaskDetail in NativeModalHost")
+    model.composer.isPresented = false
+    until("composer dismissed") { !policy.blocked && !model.composer.isPresented }
+    precondition(model.selected == firstTask.id, "Dismissing Cmd-N must preserve open TaskDetail")
+    model.selected = nil
+    until("detail closed") { !model.showsTaskDetail }
+    print("PASS Cmd-N above TaskDetail")
     print("PASS NativeInteraction")
   }
 }

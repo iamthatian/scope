@@ -272,6 +272,7 @@ import Observation
             indent: slot.indent,
             nested: slot.nested, rtl: cellStyle?.rtl == true,
             showsPriority: parent.properties.contains(.priority),
+            compact: parent.sidebar != nil,
             width: parent.listWidth
           )
         }
@@ -381,7 +382,7 @@ import Observation
         let last = hierarchy.ends[row]
         let geometry = TaskHierarchyGeometry(depth: node.depth, parent: bounds(row), last: bounds(last),
           placeholder: items[last] == .insertionSlot, width: parent.listWidth, rtl: cellStyle?.rtl == true,
-          scale: scale, backingOriginX: origin)
+          scale: scale, backingOriginX: origin, compact: parent.sidebar != nil)
         let highlighted = active == row
         if owner == row {
           let key = items[row]
@@ -963,6 +964,7 @@ import Observation
           indent: slot?.indent ?? 0,
           nested: slot?.nested ?? false, rtl: cellStyle?.rtl == true,
           showsPriority: parent.properties.contains(.priority),
+          compact: parent.sidebar != nil,
           width: parent.listWidth
         )
         return view
@@ -1076,7 +1078,8 @@ import Observation
         if let slotCell = view as? DragInsertionSlotCell, case .insertionSlot = self.items[row],
           let slot = self.activeSlot {
           slotCell.configure(indent: slot.indent, nested: slot.nested, rtl: self.cellStyle?.rtl == true,
-            showsPriority: self.parent.properties.contains(.priority), width: self.parent.listWidth)
+            showsPriority: self.parent.properties.contains(.priority),
+            compact: self.parent.sidebar != nil, width: self.parent.listWidth)
           return
         }
         if let cell = view as? AppKitTaskCell, let style = self.cellStyle {
@@ -1197,12 +1200,13 @@ import Observation
     func makeSubtreeDragBundle(from cell: AppKitTaskCell, roots: [Todo]) -> SubtreeDragBundle? {
       guard let style = cellStyle, let primaryID = cell.task else { return nil }
       let maxRelDepth = maxSubtreeRelativeDepth(for: roots)
-      let leading = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority))
+      let compact = parent.sidebar != nil
+      let leading = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority), compact: compact)
       let primaryDepth = parent.flatView
         ? 0 : TaskRowMetrics.clampedDepth(parent.w.plan.depth[primaryID.uuidString] ?? 0)
       let inset = leading.visualStartX(depth: primaryDepth)
-      let visualStartX = style.rtl ? TaskRowMetrics.rowHighlightInset : inset
-      let visualWidth = max(1, parent.listWidth - inset - TaskRowMetrics.rowHighlightInset)
+      let visualStartX = style.rtl ? leading.rowHighlightInset : inset
+      let visualWidth = max(1, parent.listWidth - inset - leading.rowHighlightInset)
 
       // In flat views, children do not sit contiguously under their parent, so
       // carry only the grabbed row visually while still reporting subtree depth.
@@ -1321,7 +1325,7 @@ import Observation
         while last + 1 < frames.count, previewDepths[last + 1] > depth { last += 1 }
         guard last > row else { continue }
         let geometry = TaskHierarchyGeometry(depth: depth, parent: frames[row], last: frames[last],
-          placeholder: false, width: parent.listWidth, rtl: style.rtl, scale: scale)
+          placeholder: false, width: parent.listWidth, rtl: style.rtl, scale: scale, compact: compact)
         previewGuides.append(geometry.guide.offsetBy(dx: -visualStartX, dy: 0))
       }
       guard let stackedImage = NativeDragPreview.composeStack(
@@ -1492,6 +1496,7 @@ import Observation
           candidate.scope == drag.proposalScope, candidate.scrollOrigin == table.visibleRect.origin,
           candidate.contains(sender.draggingLocation), occurrence(candidate) != nil,
           parent.w.tasksByID[candidate.targetID]?.trashed == false, activeSlot != nil {
+          table.enclosingScrollView?.dragAutoscroll(for: sender.draggingLocation)
           return .move
         }
         cancelDwell()
@@ -1514,6 +1519,11 @@ import Observation
       guard !values.isEmpty, !parent.w.hasDrafts, parent.w.scope != .trash else {
         clearTableProposal()
         return []
+      }
+      // Frame-paced edge autoscroll for the main list (the sidebar list above
+      // scrolls its own scroll view).
+      if parent.sidebar == nil {
+        table.enclosingScrollView?.dragAutoscroll(for: sender.draggingLocation)
       }
       let layout = projectedLayout()
       let point = table.convert(sender.draggingLocation, from: nil)
@@ -1596,7 +1606,7 @@ import Observation
         let slotRow = items.firstIndex(of: .insertionSlot) else { return nil }
       let layout = projectedLayout()
       guard layout.starts.indices.contains(slotRow) else { return nil }
-      var rect = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority))
+      var rect = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority), compact: parent.sidebar != nil)
         .visualRect(depth: slot.indent, width: parent.listWidth, y: layout.starts[slotRow], height: layout.heights[slotRow])
       if cellStyle?.rtl == true { rect.origin.x = parent.listWidth - rect.maxX }
       return window.convertToScreen(table.convert(rect, to: nil))
@@ -1739,13 +1749,15 @@ import Observation
   private var listWidth: CGFloat = 0
 
   private var rtl = false
-  func configure(indent: Int, nested: Bool, rtl: Bool, showsPriority: Bool, width: CGFloat) {
+  private var compact = false
+  func configure(indent: Int, nested: Bool, rtl: Bool, showsPriority: Bool, compact: Bool = false, width: CGFloat) {
     let changed = self.rtl != rtl || self.indent != indent || self.nested != nested
-      || self.showsPriority != showsPriority || abs(self.listWidth - width) > 0.5
+      || self.showsPriority != showsPriority || self.compact != compact || abs(self.listWidth - width) > 0.5
     self.rtl = rtl
     self.indent = indent
     self.nested = nested
     self.showsPriority = showsPriority
+    self.compact = compact
     self.listWidth = width
     if changed { needsDisplay = true }
   }
@@ -1755,7 +1767,7 @@ import Observation
     let width = listWidth > 0 ? listWidth : bounds.width
     let height = max(0, bounds.height - inset * 2)
     guard height > 1, width > 1 else { return }
-    var rect = TaskLeadingLayout(showsPriority: showsPriority)
+    var rect = TaskLeadingLayout(showsPriority: showsPriority, compact: compact)
       .visualRect(depth: indent, width: width, y: inset, height: height)
     if rtl { rect.origin.x = width - rect.maxX }
     let radius = DragDropTuning.previewCornerRadius
@@ -1880,6 +1892,10 @@ private final class TaskTableView: NSTableView, HoverTarget {
 
   weak var library: TaskList?
   weak var dropCoordinator: TaskTableSurface.Coordinator?
+
+  // Autoscroll and dwell expansion depend on updates arriving while the
+  // pointer is stationary at a row or viewport edge.
+  override func wantsPeriodicDraggingUpdates() -> Bool { true }
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     guard window?.interaction.permits(.receiveDrop, self) == true else { return [] }
@@ -2307,7 +2323,7 @@ private final class ListAccessory: NSView {
     guard let query = model else { return }
     clearExtras()
     height = TaskRowMetrics.rowHeight
-    button(String(localized: "Add task"), "plus", CGRect(x: 0, y: 0, width: width, height: height)) {
+    button(String(localized: "Add task"), "plus", CGRect(x: 16, y: 0, width: max(0, width - 32), height: height)) {
       owner.openComposer(query.currentCreationContext())
     }
   }
@@ -2341,7 +2357,10 @@ private final class ListAccessory: NSView {
           .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.secondaryLabelColor]))
       }
     }
-    let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: y, width: max(1, width - 74), height: 26))
+    let headerLeading: CGFloat = owner != nil ? 16 : 22
+    let headerTrailing: CGFloat = owner != nil ? 38 : 46
+    let toggle = ensureDisclosureHeader(frame: CGRect(x: headerLeading, y: y,
+      width: max(1, width - headerLeading - headerTrailing - 6), height: 26))
     toggle.configure(
       key: "section:\(group.id)",
       expanded: !folded,
@@ -2365,7 +2384,7 @@ private final class ListAccessory: NSView {
         addSubview(plus)
       }
       plus.isHidden = false
-      plus.frame = CGRect(x: width - 46, y: y + 2, width: 22, height: 22)
+      plus.frame = CGRect(x: width - headerTrailing, y: y + 2, width: 22, height: 22)
       plus.click = { (owner ?? w).openComposer(w.creationContext(for: group)) }
       plus.alphaValue = sectionHovered || targeted ? 1 : 0.45
       plus.contentTintColor = .secondaryLabelColor

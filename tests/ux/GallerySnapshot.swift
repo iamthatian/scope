@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 enum Kind: String, CaseIterable {
   case tasks = "Tasks"
@@ -15,14 +16,14 @@ struct GallerySnapshot {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
     try render(
-      HaruControlGallery(),
+      HaruControlGallery().preferredColorScheme(.light),
       appearance: .aqua,
       width: 780,
       height: 1180,
       output: dir.appendingPathComponent("HaruControlGallery-Light.png")
     )
     try render(
-      HaruControlGallery(),
+      HaruControlGallery().preferredColorScheme(.dark),
       appearance: .darkAqua,
       width: 780,
       height: 1180,
@@ -31,27 +32,27 @@ struct GallerySnapshot {
     print("PASS GallerySnapshot")
   }
 
-  static func render(
-    _ content: NSView,
+  static func render<Content: View>(
+    _ content: Content,
     appearance: NSAppearance.Name,
     width: CGFloat,
     height: CGFloat,
     output: URL
   ) throws {
+    let host = NSHostingView(rootView: content)
     let rect = CGRect(x: 0, y: 0, width: width, height: height)
-    content.frame = rect
     let window = NSWindow(
       contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false
     )
     window.appearance = NSAppearance(named: appearance)
-    window.contentView = content
+    window.contentView = host
     window.display()
     RunLoop.main.run(until: Date().addingTimeInterval(0.35))
-    content.layoutSubtreeIfNeeded()
+    host.layoutSubtreeIfNeeded()
     let bitmap = NSBitmapImageRep(
       bitmapDataPlanes: nil,
-      pixelsWide: Int(content.bounds.width) * 2,
-      pixelsHigh: Int(content.bounds.height) * 2,
+      pixelsWide: Int(host.bounds.width) * 2,
+      pixelsHigh: Int(host.bounds.height) * 2,
       bitsPerSample: 8,
       samplesPerPixel: 4,
       hasAlpha: true,
@@ -60,8 +61,8 @@ struct GallerySnapshot {
       bytesPerRow: 0,
       bitsPerPixel: 0
     )!
-    bitmap.size = content.bounds.size
-    content.cacheDisplay(in: content.bounds, to: bitmap)
+    bitmap.size = host.bounds.size
+    host.cacheDisplay(in: host.bounds, to: bitmap)
     try bitmap.representation(using: .png, properties: [:])!.write(to: output)
   }
 }

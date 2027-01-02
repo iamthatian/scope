@@ -37,8 +37,8 @@ enum HaruReviewPeriod: String, CaseIterable, Hashable {
     let range = interval(containing: date, calendar: calendar)
     switch self {
     case .day:
-      if calendar.isDateInToday(date) { return "Today" }
-      if calendar.isDateInYesterday(date) { return "Yesterday" }
+      if calendar.isDateInToday(date) { return String(localized: "Today") }
+      if calendar.isDateInYesterday(date) { return String(localized: "Yesterday") }
       return date.formatted(.dateTime.month(.abbreviated).day().year())
     case .week:
       let end = calendar.date(byAdding: .day, value: -1, to: range.end) ?? range.end
@@ -61,7 +61,7 @@ enum HaruReviewPeriod: String, CaseIterable, Hashable {
   final class FloatingSelectionBarView: NSView {
     private let countLabel = NSTextField(labelWithString: "")
     private let actionsStack = NSStackView()
-    private let clearButton = NSButton()
+    private let clearButton = HaruTooltipNSButton(frame: .zero)
     private let tint: NSColor
     private let onClear: () -> Void
 
@@ -108,7 +108,7 @@ enum HaruReviewPeriod: String, CaseIterable, Hashable {
       clearButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: String(localized: "Clear selection"))
       clearButton.isBordered = false
       clearButton.contentTintColor = HaruColors.textSecondary
-      clearButton.toolTip = String(localized: "Clear selection")
+      clearButton.haruTip = HaruTooltipContent(title: String(localized: "Clear selection"))
       clearButton.setAccessibilityLabel(String(localized: "Clear selection"))
       clearButton.target = self
       clearButton.action = #selector(clearTapped)

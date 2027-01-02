@@ -200,6 +200,98 @@ struct EditorGeometry {
     return VisualLine(row, in: fragment, origin: editor.textContainerOrigin, baseOffset: base, font: font)
   }
 
+  /// Logical source/paragraph line geometry derived from one measured TextKit layout pass.
+  struct LogicalLineGeometry {
+    let lineNumber: Int
+    let range: NSRange
+    let bounds: NSRect
+    let baseline: CGFloat
+  }
+
+  /// Unified block layout descriptor shared by cards, gutters, placeholders,
+  /// hover controls, selection overlays, and drag previews (Audit §6.5).
+  struct BlockLayoutDescriptor {
+    let nodeID: String
+    let contentRange: NSRange
+    let visualLines: [VisualLine]
+    let logicalLines: [LogicalLineGeometry]
+    let contentBounds: NSRect
+    let outerBounds: NSRect
+    let insertionBounds: NSRect
+  }
+
+  func blockLayoutDescriptor(
+    for range: NSRange,
+    nodeID: String,
+    ensureLayout: Bool = false
+  ) -> BlockLayoutDescriptor? {
+    guard range.length > 0, let storage = editor.textStorage, NSMaxRange(range) <= storage.length,
+      let layout = editor.textLayoutManager, let manager = layout.textContentManager,
+      let startLoc = manager.location(manager.documentRange.location, offsetBy: range.location),
+      let endLoc = manager.location(startLoc, offsetBy: range.length)
+    else { return nil }
+
+    let origin = editor.textContainerOrigin
+    let base = editor.baseFont ?? editor.font ?? HaruDocumentTypography.bodyFont()
+    let ns = storage.mutableString
+    let limit = NSMaxRange(range)
+
+    var visualLines: [VisualLine] = []
+    var logicalLines: [LogicalLineGeometry] = []
+    var contentBounds = NSRect.null
+    var nextLogicalOffset = ns.lineRange(for: NSRange(location: range.location, length: 0)).location
+    var lineNumber = 1
+
+    layout.enumerateTextLayoutFragments(
+      from: startLoc, options: ensureLayout ? [.ensuresLayout] : []
+    ) { fragment in
+      let fragRange = fragment.rangeInElement
+      guard fragRange.location.compare(endLoc) == .orderedAscending else { return false }
+      guard fragment.state == .layoutAvailable else { return true }
+      let baseOffset = manager.offset(from: manager.documentRange.location, to: fragRange.location)
+      let frame = fragment.layoutFragmentFrame.offsetBy(dx: origin.x, dy: origin.y)
+      contentBounds = contentBounds.isNull ? frame : contentBounds.union(frame)
+
+      for line in fragment.textLineFragments where line.characterRange.length > 0 {
+        let offset = baseOffset + line.characterRange.location
+        if offset >= limit { return false }
+        let lineFont = (storage.attribute(.font, at: offset, effectiveRange: nil) as? NSFont) ?? base
+        let vl = VisualLine(line, in: fragment, origin: origin, baseOffset: baseOffset, font: lineFont)
+        visualLines.append(vl)
+        if offset >= nextLogicalOffset {
+          while nextLogicalOffset < offset && nextLogicalOffset < limit {
+            let next = NSMaxRange(ns.lineRange(for: NSRange(location: nextLogicalOffset, length: 0)))
+            guard next > nextLogicalOffset else { break }
+            nextLogicalOffset = next
+            lineNumber += 1
+          }
+          if offset == nextLogicalOffset {
+            let logicalRange = ns.lineRange(for: NSRange(location: offset, length: 0))
+            let clamped = NSIntersectionRange(logicalRange, range)
+            logicalLines.append(LogicalLineGeometry(
+              lineNumber: lineNumber, range: clamped, bounds: vl.bounds, baseline: vl.baseline))
+            nextLogicalOffset = NSMaxRange(logicalRange)
+            lineNumber += 1
+          }
+        }
+      }
+      return true
+    }
+
+    guard !contentBounds.isNull else { return nil }
+    let outerBounds = editor.codeBlockCardRect(for: range, storage: storage, ensureLayout: ensureLayout) ?? contentBounds
+    let insertionBounds = visualLines.first?.bounds ?? contentBounds
+    return BlockLayoutDescriptor(
+      nodeID: nodeID,
+      contentRange: range,
+      visualLines: visualLines,
+      logicalLines: logicalLines,
+      contentBounds: contentBounds,
+      outerBounds: outerBounds,
+      insertionBounds: insertionBounds
+    )
+  }
+
   func inlineIconRect(at index: Int, font: NSFont) -> NSRect? {
     guard let layout = editor.textLayoutManager, let manager = layout.textContentManager,
       let start = manager.location(manager.documentRange.location, offsetBy: index),

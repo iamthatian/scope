@@ -35,8 +35,18 @@ struct ToastInteractionReasons: OptionSet, Sendable {
   /// Operation-scoped persistent feedback (progress and recoverable errors), keyed by operation ID.
   private(set) var operations: [String: ToastModel] = [:]
   private var operationOrder: [String] = []
-  /// Feature-scoped persistent contextual notices (e.g. Focus notifications disabled, sync conflicts).
-  private(set) var notices: [FeedbackFeature: FeedbackItem] = [:]
+  /// Persistent non-toast feedback: contextual notices, inline validation, and synchronization status.
+  private(set) var persistentItems: [FeedbackItem] = []
+  /// Feature-scoped contextual notices (e.g. Focus notifications disabled, sync conflicts).
+  var notices: [FeedbackFeature: FeedbackItem] {
+    var result: [FeedbackFeature: FeedbackItem] = [:]
+    for item in persistentItems {
+      if case .feature(let feature) = item.scope {
+        result[feature] = item
+      }
+    }
+    return result
+  }
   /// Passive background status indicator.
   private(set) var status: FeedbackStatus = .idle
   /// Native modal alert for irreversible or genuinely blocking conditions.
@@ -243,6 +253,53 @@ struct ToastInteractionReasons: OptionSet, Sendable {
       if status != newStatus {
         status = newStatus
       }
+      if newStatus == .syncing || newStatus == .synced {
+        clearPersistentStatus(scope: .synchronization)
+      }
+      return
+
+    case .syncAvailable:
+      clearPersistentStatus(scope: .synchronization)
+      if status == .offline { status = .idle }
+      return
+
+    case .syncAccountChanged:
+      status = .offline
+      guard let item = FeedbackPolicy.resolve(event) else { return }
+      present(item, now: now)
+      return
+
+    case .syncUnavailable(let detail, let toast, let retry):
+      status = .offline
+      if toast {
+        let action = retry.map {
+          FeedbackAction(id: "retry", title: String(localized: "Retry"), handler: $0)
+        }
+        _ = warning(
+          String(localized: "Sync unavailable"),
+          description: detail,
+          action: action,
+          lifetime: .confirmation,
+          dedupeKey: "sync.unavailable.toast",
+          now: now
+        )
+      }
+      guard let item = FeedbackPolicy.resolve(event) else { return }
+      present(item, now: now)
+      return
+
+    case .invalidPropertyResolved(let documentID, let field):
+      if let field {
+        removePersistentItem(
+          dedupeKey: FeedbackPolicy.inlinePropertyKey(documentID: documentID, field: field))
+      } else {
+        let scope: FeedbackScope = documentID.map { .document($0) } ?? .workspace
+        persistentItems.removeAll { $0.scope == scope && $0.presentation == .inline }
+      }
+      return
+
+    case .documentRecoveryResolved(let documentID):
+      removePersistentItem(dedupeKey: FeedbackPolicy.documentRecoveryKey(documentID))
       return
 
     case .encryptionKeyUnavailable(let title, let detail, let action):
@@ -287,6 +344,29 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     present(item, now: now)
   }
 
+  /// Routes a synchronization problem from CloudKit into typed synchronization status.
+  /// Passing `nil` reports that sync is available again.
+  func reportSyncProblem(
+    _ message: String?,
+    retry: (@MainActor () -> Void)? = nil,
+    now: ContinuousClock.Instant? = nil
+  ) {
+    guard let message = message?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !message.isEmpty
+    else {
+      post(.syncAvailable, now: now)
+      return
+    }
+    if FeedbackPolicy.isSyncAccountChangeMessage(message) {
+      let action = retry.map {
+        FeedbackAction(id: "retry", title: String(localized: "Retry"), handler: $0)
+      }
+      post(.syncAccountChanged(detail: message, action: action), now: now)
+    } else {
+      post(.syncUnavailable(detail: message, retry: retry), now: now)
+    }
+  }
+
   /// Presents a pre-resolved feedback item according to its presentation mechanism.
   func present(_ item: FeedbackItem, now: ContinuousClock.Instant? = nil) {
     if let target = activeWindowCenter, target !== self {
@@ -297,17 +377,29 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     case .none, .statusIndicator, .nativeAlert, .progress:
       return
 
-    case .contextualNotice:
-      guard case .feature(let feature) = item.scope else { return }
-      let previous = notices[feature]
-      notices[feature] = item
-      if previous?.dedupeKey != item.dedupeKey || previous?.title != item.title {
-        announce(item.announcement)
+    case .contextualNotice, .inline, .persistentStatus:
+      if item.presentation == .persistentStatus, item.scope == .synchronization,
+        status != .offline
+      {
+        status = .offline
       }
+      storePersistent(item)
+
+    case .blocking:
+      let action = item.action ?? FeedbackAction(title: String(localized: "OK")) {}
+      activeAlert = FeedbackAlert(
+        title: item.title,
+        message: item.detail ?? "",
+        primaryAction: action,
+        cancelTitle: String(localized: "Cancel")
+      )
 
     case .actionableError:
       let toast = ToastModel(from: item)
       let opID = item.operationID ?? item.dedupeKey
+      if item.operationID != nil {
+        persistentItems.removeAll { $0.operationID == opID }
+      }
       _ = setOperation(toast, operationID: opID, now: now)
 
     case .toast:
@@ -316,14 +408,37 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     }
   }
 
-  // MARK: - Notices
+  // MARK: - Notices & Persistent Status
 
   func notice(for feature: FeedbackFeature) -> FeedbackItem? {
-    notices[feature]
+    persistentItems.last { $0.scope == .feature(feature) }
+  }
+
+  /// The latest contextual notice, inline validation, or persistent status for a scope.
+  func notice(for scope: FeedbackScope) -> FeedbackItem? {
+    persistentItems.last { $0.scope == scope }
+  }
+
+  /// Inline validation or correction attached to a field/document scope.
+  func inlineNotice(for scope: FeedbackScope) -> FeedbackItem? {
+    persistentItems.last { $0.scope == scope && $0.presentation == .inline }
+  }
+
+  /// Persistent status for a scope (defaults to synchronization status).
+  func persistentStatus(for scope: FeedbackScope = .synchronization) -> FeedbackItem? {
+    persistentItems.last { $0.scope == scope && $0.presentation == .persistentStatus }
+  }
+
+  var synchronizationStatus: FeedbackItem? {
+    persistentStatus(for: .synchronization)
   }
 
   func clearNotice(for feature: FeedbackFeature) {
-    notices.removeValue(forKey: feature)
+    clearNotice(for: .feature(feature))
+  }
+
+  func clearNotice(for scope: FeedbackScope) {
+    persistentItems.removeAll { $0.scope == scope }
   }
 
   // MARK: - Dismissal & Operation Ownership
@@ -352,10 +467,26 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     if let target = activeWindowCenter, target !== self {
       target.clearOperation(id: operationID)
     }
-    guard let removed = operations.removeValue(forKey: operationID) else { return }
+    var removedSyncStatus = false
+    persistentItems.removeAll { item in
+      guard item.operationID == operationID else { return false }
+      if item.presentation == .persistentStatus, item.scope == .synchronization {
+        removedSyncStatus = true
+      }
+      return true
+    }
+    guard let removed = operations.removeValue(forKey: operationID) else {
+      if removedSyncStatus, status == .offline, persistentStatus(for: .synchronization) == nil {
+        status = .idle
+      }
+      return
+    }
     operationOrder.removeAll { $0 == operationID }
     progressHandles.removeValue(forKey: operationID)
     lifetime.cancel(id: removed.id)
+    if removedSyncStatus, status == .offline, persistentStatus(for: .synchronization) == nil {
+      status = .idle
+    }
   }
 
   /// Dismisses the transient toast and all active operation toasts.
@@ -454,6 +585,28 @@ struct ToastInteractionReasons: OptionSet, Sendable {
   }
 
   // MARK: - Private Helpers
+
+  private func storePersistent(_ item: FeedbackItem) {
+    if let operationID = item.operationID, operations[operationID] != nil {
+      clearOperation(id: operationID)
+    }
+    let previous = persistentItems.last { $0.dedupeKey == item.dedupeKey }
+    persistentItems.removeAll { $0.dedupeKey == item.dedupeKey }
+    persistentItems.append(item)
+    if previous?.dedupeKey != item.dedupeKey || previous?.title != item.title {
+      announce(item.announcement)
+    }
+  }
+
+  private func removePersistentItem(dedupeKey: String) {
+    persistentItems.removeAll { $0.dedupeKey == dedupeKey }
+  }
+
+  private func clearPersistentStatus(scope: FeedbackScope) {
+    persistentItems.removeAll {
+      $0.scope == scope && $0.presentation == .persistentStatus
+    }
+  }
 
   private func setTransient(_ incoming: ToastModel, now: ContinuousClock.Instant?) {
     let current = now ?? clock.now

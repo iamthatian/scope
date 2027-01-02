@@ -1,12 +1,109 @@
 import AppKit
 import Combine
 
+/// Width-dependent geometry contract for sections placed inside
+/// `TaskDetailView`'s manually framed document column.
+@MainActor protocol TaskDetailSection: AnyObject {
+  var hasVisibleContent: Bool { get }
+  func preferredHeight(for width: CGFloat) -> CGFloat
+}
+
+/// Manual-layout document surface that bubbles child invalidations to the
+/// task detail container, which owns section placement and scroll extent.
+private final class TaskDetailDocument: DesktopSurface {
+  var onNeedsLayout: (() -> Void)?
+  override var needsLayout: Bool {
+    get { super.needsLayout }
+    set {
+      super.needsLayout = newValue
+      if newValue { onNeedsLayout?() }
+    }
+  }
+}
+
+/// Keeps the native scroller at the pane edge while restricting the document's
+/// interactive clip viewport to the main column ahead of the pinned inspector.
+private final class TaskDetailScrollView: NSScrollView {
+  var viewportWidth: CGFloat = 0
+
+  override func tile() {
+    super.tile()
+    guard viewportWidth > 0 else { return }
+    var frame = contentView.frame
+    let width = max(0, min(frame.width, viewportWidth - frame.minX))
+    if abs(frame.width - width) > 0.5 {
+      frame.size.width = width
+      contentView.frame = frame
+    }
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard viewportWidth > 0, let superview else { return super.hitTest(point) }
+    let local = convert(point, from: superview)
+    if local.x <= viewportWidth { return super.hitTest(point) }
+    if let scroller = verticalScroller, !scroller.isHidden, scroller.frame.contains(local) {
+      return super.hitTest(point)
+    }
+    return nil
+  }
+}
+
 final class TaskWorkspace: DesktopSurface {
   private var primary: TaskPane?
   private(set) var secondary: TaskPane?
   private var accessory: TaskSidebarHost?
   private let divider = TaskDivider()
   private var accessoryWidth: CGFloat = UserDefaults.standard.object(forKey: "TaskAccessoryWidth") as? Double ?? HaruMetrics.inspectorWidth
+  private var slideLink: CADisplayLink?
+
+  deinit { slideLink?.invalidate() }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { stopAccessorySlide() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
+  private func startAccessorySlideIfNeeded() {
+    guard slideLink == nil, let window else { return }
+    let link = window.displayLink(target: self, selector: #selector(tickAccessorySlide(_:)))
+    link.add(to: .main, forMode: .common)
+    slideLink = link
+  }
+
+  private func stopAccessorySlide() {
+    slideLink?.invalidate()
+    slideLink = nil
+  }
+
+  @objc private func tickAccessorySlide(_ link: CADisplayLink) {
+    guard let primary, let accessory, secondary == nil, !primary.w.showsTaskDetail else {
+      stopAccessorySlide()
+      needsLayout = true
+      return
+    }
+    let width = bounds.width, height = bounds.height
+    let extent = min(accessoryWidth, max(HaruMetrics.inspectorLimits.lowerBound, width - 365))
+    let stillAnimating = accessory.isAnimatingSlide
+    let visibleExtent: CGFloat
+    if stillAnimating {
+      let translation = accessory.visualTranslation(at: link.targetTimestamp)
+      visibleExtent = max(0, min(extent, extent - translation))
+    } else {
+      stopAccessorySlide()
+      visibleExtent = primary.w.accessoryVisible ? extent : 0
+    }
+    let dividerX = width - visibleExtent
+    let primaryFrame = CGRect(x: 0, y: 0, width: dividerX, height: height)
+    if primary.frame != primaryFrame {
+      primary.frame = primaryFrame
+      primary.needsLayout = true
+      primary.layoutSubtreeIfNeeded()
+    }
+    divider.isHidden = visibleExtent <= 0.5
+    let dividerFrame = CGRect(x: dividerX - 3, y: 0, width: 7, height: height)
+    if divider.frame != dividerFrame { divider.frame = dividerFrame }
+    if !stillAnimating, let window { WindowPointerRouter.refresh(in: window) }
+  }
 
   func update(_ w: TaskList) {
     if primary == nil {
@@ -19,6 +116,8 @@ final class TaskWorkspace: DesktopSurface {
       addSubview(divider)
       divider.resize = { [weak self] value in
         guard let self else { return }
+        self.stopAccessorySlide()
+        self.accessory?.cancelSlide()
         if w.secondPane != nil { w.splitRatio = min(1, max(0, value / max(1, self.bounds.width))) }
         else {
           let limits = HaruMetrics.inspectorLimits
@@ -43,18 +142,54 @@ final class TaskWorkspace: DesktopSurface {
   override func layout() {
     super.layout()
     guard let primary, let accessory else { return }
+    if NSApp.currentEvent?.type != .leftMouseDragged,
+      let saved = UserDefaults.standard.object(forKey: "TaskAccessoryWidth") as? Double
+    {
+      accessoryWidth = saved
+    }
     let w = primary.w, width = bounds.width, height = bounds.height
+    var reattachingAccessory = false
+    if w.showsTaskDetail {
+      stopAccessorySlide()
+      if accessory.superview != nil { accessory.removeFromSuperview() }
+    } else if accessory.superview == nil {
+      reattachingAccessory = true
+      addSubview(accessory, positioned: .below, relativeTo: divider)
+      (accessory.host as? TaskAccessorySidebar)?.refresh()
+    }
     let extent = min(accessoryWidth, max(HaruMetrics.inspectorLimits.lowerBound, width - 365))
-    let dividerX = secondary == nil ? width - (w.accessoryVisible ? extent : 0)
+    let accessoryFrame = CGRect(x: width - extent, y: 0, width: extent, height: height)
+    if accessory.frame != accessoryFrame { accessory.frame = accessoryFrame }
+    accessory.setVisible(
+      w.accessoryVisible, offset: extent,
+      reduceMotion: reattachingAccessory || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    let animatingAccessory = secondary == nil && !w.showsTaskDetail && accessory.isAnimatingSlide
+    let visibleExtent: CGFloat
+    if animatingAccessory {
+      let translation = accessory.visualTranslation()
+      visibleExtent = max(0, min(extent, extent - translation))
+      startAccessorySlideIfNeeded()
+    } else {
+      stopAccessorySlide()
+      visibleExtent = w.accessoryVisible ? extent : 0
+    }
+    let dividerX = secondary == nil ? width - visibleExtent
       : max(320, min(width - 320, width * w.splitRatio))
-    primary.frame = CGRect(x: 0, y: 0, width: dividerX, height: height)
-    primary.needsLayout = true
-    secondary?.frame = CGRect(x: dividerX + 1, y: 0, width: max(0, width - dividerX - 1), height: height)
-    secondary?.needsLayout = true
-    accessory.frame = CGRect(x: width - extent, y: 0, width: extent, height: height)
-    accessory.setVisible(w.accessoryVisible, offset: extent, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    divider.isHidden = secondary == nil && !w.accessoryVisible
-    divider.frame = CGRect(x: dividerX - 3, y: 0, width: 7, height: height)
+    let primaryFrame = CGRect(x: 0, y: 0, width: dividerX, height: height)
+    if primary.frame != primaryFrame {
+      primary.frame = primaryFrame
+      primary.needsLayout = true
+    }
+    if let secondary {
+      let secondaryFrame = CGRect(x: dividerX + 1, y: 0, width: max(0, width - dividerX - 1), height: height)
+      if secondary.frame != secondaryFrame {
+        secondary.frame = secondaryFrame
+        secondary.needsLayout = true
+      }
+    }
+    divider.isHidden = secondary == nil && visibleExtent <= 0.5
+    let dividerFrame = CGRect(x: dividerX - 3, y: 0, width: 7, height: height)
+    if divider.frame != dividerFrame { divider.frame = dividerFrame }
   }
 }
 
@@ -88,7 +223,20 @@ final class TaskPane: DesktopSurface {
   }
   required init?(coder: NSCoder) { nil }
 
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { detach() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
   func detach() { w.taskWindow?.remove(w, owner: paneID) }
+
+  private func computedHeaderFrame() -> CGRect? {
+    guard let window, bounds.width > 0 else { return nil }
+    let paneOrigin = convert(bounds, to: nil).minX
+    let padding = w.sourceLibrary == nil
+      ? TaskHeaderLayout(windowWidth: window.frame.width).padding(at: paneOrigin) : 0
+    return CGRect(x: padding + 16, y: 0, width: max(0, bounds.width - padding - 32), height: 44)
+  }
 
   func refresh() {
     if w.selecting && (w.searchActive || w.editingRowID != nil) { w.endSelection() }
@@ -96,8 +244,10 @@ final class TaskPane: DesktopSurface {
     let habit = w.selectedHabit
     let key = [w.viewKey, w.paneLayout.rawValue, w.scope.rawValue, w.graphFocus?.uuidString,
       detail?.id.uuidString, habit?.id].compactMap { $0 }.joined(separator: "|")
+    var surfaceChanged = false
     if identity != key {
       identity = key
+      surfaceChanged = true
       surface?.removeFromSuperview()
       controller = nil
       surface = nil
@@ -124,33 +274,44 @@ final class TaskPane: DesktopSurface {
       }
       if let surface { addSubview(surface, positioned: .below, relativeTo: nil) }
     }
-    (surface as? TaskDetailView)?.refresh()
+    if !surfaceChanged { (surface as? TaskDetailView)?.refresh() }
     let needsHeader = !w.usesCollectionToolbar || detail != nil || habit != nil
+    let wasHeaderHidden = header?.isHidden ?? true
     if needsHeader && header == nil { header = TaskPaneHeader(w); addSubview(header!) }
     header?.isHidden = !needsHeader
-    if needsHeader { header?.update() }
+    if needsHeader {
+      if let frame = computedHeaderFrame(), header?.frame != frame { header?.frame = frame }
+      header?.update()
+      if wasHeaderHidden { header?.layoutSubtreeIfNeeded() }
+    }
     let needsStrip = w.canUseViews && w.graphFocus == nil && detail == nil && habit == nil
     if needsStrip && strip == nil { strip = TaskViewStrip(w: w); addSubview(strip!) }
     strip?.isHidden = !needsStrip
+    if surfaceChanged, let surface, bounds.width > 0 {
+      let top: CGFloat = needsStrip ? 76 : 44
+      surface.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+    }
     let selecting = w.selecting && !w.selection.isEmpty && w.scope != .trash
     if selecting && batch == nil { batch = BatchBar(w: w); addSubview(batch!) }
     batch?.isHidden = !selecting
     if w.focusRequest != nil && w.focusRequest != .manageActiveSession && focus == nil {
       focus = TaskFocusPresentation(w, in: self) { [weak self] in self?.focus = nil }
     }
+    if let desktop = w.taskWindow {
+      if w.sourceLibrary == nil { desktop.primaryDetail = surface as? TaskDetailView }
+      else { desktop.secondaryDetail = surface as? TaskDetailView }
+    }
     needsLayout = true
   }
 
   override func layout() {
     super.layout()
-    guard let window, let desktop = w.taskWindow else { return }
+    guard window != nil, let desktop = w.taskWindow else { return }
     let rect = convert(bounds, to: desktop)
     if w.sourceLibrary == nil { desktop.leftHost = self } else { desktop.rightHost = self }
     if w.sourceLibrary == nil { desktop.primaryDetail = surface as? TaskDetailView } else { desktop.secondaryDetail = surface as? TaskDetailView }
-    if w.showsTaskDetail || w.selectedHabit != nil { detach() }
-    else { desktop.place(w, in: rect, owner: paneID) }
-    let padding = TaskHeaderLayout(windowWidth: window.frame.width).padding(at: rect.minX)
-    header?.frame = CGRect(x: padding + 16, y: 0, width: max(0, bounds.width - padding - 32), height: 44)
+    desktop.place(w, in: rect, owner: paneID)
+    if let frame = computedHeaderFrame(), header?.frame != frame { header?.frame = frame }
     strip?.frame = CGRect(x: 16, y: 44, width: max(0, bounds.width - 32), height: 32)
     let top: CGFloat = strip?.isHidden == false ? 76 : 44
     surface?.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
@@ -162,11 +323,11 @@ final class TaskPane: DesktopSurface {
 final class TaskDetailView: DesktopSurface {
   private let w: TaskList
   private let id: UUID
-  private let scroll = NSScrollView()
-  private let document = DesktopSurface()
+  private let scroll = TaskDetailScrollView()
+  private let document = TaskDetailDocument()
   private let find = DocumentFindSession()
   private let title: TaskTitleField
-  private let inspector: TaskPropertiesInspector
+  private var inspector: TaskPropertiesInspector?
   private let notice: NSView
   private let editor: TaskDetails
   private let subtasks: TaskSubtasksSection
@@ -175,6 +336,9 @@ final class TaskDetailView: DesktopSurface {
   private let details = BoardButton("Properties", symbol: "info.circle") {}
   private var popover: NSPopover?
   private var observation: AnyCancellable?
+  private var titleChange: AnyCancellable?
+  private var modelChange: AnyCancellable?
+  private var layoutScheduled = false
   private var previous: Todo
 
   init(w: TaskList, row: Todo) {
@@ -184,8 +348,7 @@ final class TaskDetailView: DesktopSurface {
     let title = TaskTitleField(w: w, row: row)
     self.title = title
     notice = DocumentRecoveryNotice(library: w, id: row.id)
-    completion = TaskCompletionButton(w: w, row: row, size: 21)
-    inspector = TaskPropertiesInspector(w: w, row: row)
+    completion = TaskCompletionButton(w: w, row: row, size: HaruMetrics.TaskDetail.completionIconSize)
     editor = TaskDetails(w: w, row: row, query: w.query, focusTitle: { [weak title] in
       if let title { title.window?.makeFirstResponder(title.field) }
     }, findSession: find)
@@ -198,21 +361,24 @@ final class TaskDetailView: DesktopSurface {
     scroll.drawsBackground = false
     scroll.documentView = document
     addSubview(scroll)
-    addSubview(inspector.view)
     [notice, completion, title, editor, subtasks, comments, details].forEach { document.addSubview($0) }
-    details.click = { [weak self] in
-      guard let self else { return }
-      self.inspector.view.removeFromSuperview()
-      let popup = NSPopover()
-      self.popover = popup
-      popup.behavior = .transient
-      popup.contentViewController = self.inspector
-      popup.contentSize = CGSize(width: 298, height: 520)
-      self.inspector.view.isHidden = false
-      popup.show(relativeTo: self.details.bounds, of: self.details, preferredEdge: .maxY)
+    document.onNeedsLayout = { [weak self] in self?.scheduleLayout() }
+    details.click = { [weak self] in self?.toggleProperties() }
+    editor.onPreferredSizeChanged = { [weak self] in self?.scheduleLayout() }
+    observation = find.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.scheduleLayout()
     }
-    observation = find.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
-      self?.needsLayout = true
+    titleChange = NotificationCenter.default
+      .publisher(for: NSControl.textDidChangeNotification)
+      .merge(with: NotificationCenter.default.publisher(for: NSText.didChangeNotification))
+      .sink { [weak self] note in
+        guard let self else { return }
+        let object = note.object as AnyObject?
+        guard object === self.title.field || object === self.title.field.currentEditor() else { return }
+        self.scheduleLayout()
+      }
+    modelChange = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.refresh()
     }
     refresh()
   }
@@ -220,70 +386,220 @@ final class TaskDetailView: DesktopSurface {
 
   func refresh() {
     guard let row = w.item(id) else { return }
+    var layoutDirty = false
     if row.completed != previous.completed || row.canceled != previous.canceled || w.stage(row).id != w.stage(previous).id {
       completion.removeFromSuperview()
-      completion = TaskCompletionButton(w: w, row: row, size: 21)
+      completion = TaskCompletionButton(w: w, row: row, size: HaruMetrics.TaskDetail.completionIconSize)
       document.addSubview(completion)
+      layoutDirty = true
     }
-    if !title.editing && previous.title != row.title { title.field.stringValue = row.title }
+    if !title.editing && previous.title != row.title {
+      title.field.stringValue = row.title
+      layoutDirty = true
+    }
     let readOnly = row.trashed || w.isReadOnly(id)
-    title.field.isEnabled = !readOnly
-    find.canReplace = !readOnly
+    if title.field.isEnabled == readOnly { title.field.isEnabled = !readOnly }
+    if find.canReplace == readOnly { find.canReplace = !readOnly }
+    if row.trashed != previous.trashed { layoutDirty = true }
     previous = row
-    needsLayout = true
+    if layoutDirty { needsLayout = true }
   }
 
   override func viewWillMove(toWindow next: NSWindow?) {
-    if next == nil { title.onEditingEnded?(); popover?.performClose(nil) }
+    if next == nil {
+      title.onEditingEnded?()
+      closePropertiesPopover()
+    }
     super.viewWillMove(toWindow: next)
+  }
+
+  private func scheduleLayout() {
+    guard !layoutScheduled else { return }
+    layoutScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.layoutScheduled = false
+      self.needsLayout = true
+    }
+  }
+
+  private func closePropertiesPopover() {
+    popover?.performClose(nil)
+    popover?.contentViewController = nil
+    popover = nil
+  }
+
+  private func propertiesInspector() -> TaskPropertiesInspector {
+    if let inspector { return inspector }
+    let created = TaskPropertiesInspector(w: w, row: w.item(id) ?? previous)
+    inspector = created
+    return created
+  }
+
+  private func toggleProperties() {
+    guard TaskDetailLayout.resolve(availableWidth: bounds.width).compact else { return }
+    if let popover, popover.isShown {
+      popover.performClose(nil)
+      return
+    }
+    closePropertiesPopover()
+    let inspector = propertiesInspector()
+    if inspector.view.superview === self { inspector.view.removeFromSuperview() }
+    let popup = NSPopover()
+    popover = popup
+    popup.behavior = .transient
+    inspector.view.isHidden = false
+    let preferred = inspector.preferredContentSize
+    popup.contentViewController = inspector
+    popup.contentSize =
+      preferred.width > 0 && preferred.height > 0
+      ? preferred
+      : CGSize(width: HaruMetrics.TaskDetail.columnWidth, height: 420)
+    popup.show(relativeTo: details.bounds, of: details, preferredEdge: .maxY)
+  }
+
+  private func measureTitle(width: CGFloat) -> CGFloat {
+    let width = max(1, width)
+    if title.frame.width != width { title.frame.size.width = width }
+    return max(HaruMetrics.TaskDetail.minimumTitleHeight, ceil(title.intrinsicContentSize.height))
+  }
+
+  private func measuredHeight(of view: NSView, width: CGFloat) -> CGFloat {
+    guard !view.isHidden else { return 0 }
+    let width = max(1, width)
+    if view.frame.width != width { view.frame.size.width = width }
+    view.layoutSubtreeIfNeeded()
+    return ceil(max(0, view.fittingSize.height))
+  }
+
+  private func sectionMetrics(of view: NSView, width: CGFloat) -> (visible: Bool, height: CGFloat) {
+    if let section = view as? TaskDetailSection {
+      let visible = section.hasVisibleContent
+      return (visible, visible ? max(0, ceil(section.preferredHeight(for: width))) : 0)
+    }
+    let height = measuredHeight(of: view, width: width)
+    return (height > 0, height)
+  }
+
+  private func editorLeadingInset() -> CGFloat {
+    func findTextView(_ view: NSView) -> NSTextView? {
+      if let text = view as? NSTextView { return text }
+      for child in view.subviews {
+        if let text = findTextView(child) { return text }
+      }
+      return nil
+    }
+    guard let text = findTextView(editor) else { return 0 }
+    return text.textContainerInset.width + (text.textContainer?.lineFragmentPadding ?? 0)
   }
 
   override func layout() {
     super.layout()
     typealias Metrics = HaruMetrics.TaskDetail
-    let width = bounds.width
-    let compact = width < Metrics.compactThreshold
-    let gap = width < 960 ? Metrics.minimumGap : Metrics.columnGap
-    let padding = width < 960 ? Metrics.minimumPadding : Metrics.outerPadding
-    let reserved = compact ? 0 : gap + Metrics.columnWidth
-    let margin = max(padding, (width - HaruMetrics.documentWidth - reserved) / 2)
-    let column = max(1, width - margin * 2 - reserved)
-    let indent: CGFloat = previous.trashed ? 0 : 36
-    let bodyWidth = max(1, column - indent)
-    let x = margin + indent
+    let geometry = TaskDetailLayout.resolve(availableWidth: bounds.width)
     scroll.frame = bounds
-    details.isHidden = !compact
-    if !compact {
-      if inspector.view.superview !== self {
-        popover?.performClose(nil)
-        popover?.contentViewController = nil
-        addSubview(inspector.view)
+    scroll.viewportWidth = bounds.width
+    scroll.tile()
+
+    let width = geometry.contentWidth
+    let x = geometry.contentLeading
+    var y = geometry.topPadding
+
+    // Recovery notice, if present.
+    if notice.isHidden {
+      notice.frame = .zero
+    } else {
+      let height = measuredHeight(of: notice, width: width)
+      if height > 0 {
+        notice.frame = CGRect(x: x, y: y, width: width, height: height)
+        y += height + Metrics.noticeToTitle
+      } else {
+        notice.frame = .zero
       }
-      inspector.view.frame = CGRect(x: width - margin - Metrics.columnWidth, y: 0, width: Metrics.columnWidth, height: bounds.height)
     }
-    if inspector.view.superview === self { inspector.view.isHidden = compact }
-    var y: CGFloat = 20
-    if !notice.isHidden {
-      let height = max(0, notice.intrinsicContentSize.height)
-      notice.frame = CGRect(x: margin, y: y, width: column, height: height)
-      if height > 0 { y += height + HaruMetrics.sectionGap }
-    }
+
+    // Title and completion share the first line; hiding completion keeps the
+    // content anchor fixed.
+    let titleTop = y
+    let titleHeight = measureTitle(width: width)
+    title.frame = CGRect(x: x, y: titleTop, width: width, height: titleHeight)
     completion.isHidden = previous.trashed
-    completion.frame = CGRect(x: margin, y: y + 2, width: 24, height: 24)
-    title.frame = CGRect(x: x, y: y, width: bodyWidth, height: 30)
-    title.frame.size.height = max(30, title.intrinsicContentSize.height)
-    y += title.frame.height + HaruMetrics.sectionGap
-    if compact {
-      details.frame = CGRect(x: x, y: y, width: 125, height: 26)
-      y += 36
+    if completion.isHidden {
+      completion.frame = .zero
+    } else {
+      let slot = Metrics.completionSlotWidth
+      let firstLine = max(slot, ceil(title.size * 1.2))
+      let completionTop = titleTop + max(0, (firstLine - slot) / 2)
+      completion.frame = CGRect(x: geometry.pageLeading, y: completionTop, width: slot, height: slot)
     }
-    for child: NSView in [editor, subtasks, comments] {
-      child.frame = CGRect(x: x, y: y, width: bodyWidth, height: max(1, child.frame.height))
-      let height = max(1, child.intrinsicContentSize.height, child.fittingSize.height)
-      child.frame.size.height = height
-      y += height + HaruMetrics.sectionGap
+    y += titleHeight + Metrics.titleToDescription
+
+    // Compact properties trigger sits between title and description.
+    if geometry.compact {
+      details.frame = CGRect(x: x, y: y, width: min(125, width), height: 26)
+      y += 26 + 8
     }
-    document.frame = CGRect(x: 0, y: 0, width: scroll.contentSize.width, height: max(y + 42, scroll.contentSize.height))
+
+    // Description editor owns its measurement; pull its left inset into the
+    // title gutter so description text aligns flush with the title.
+    let inset = min(x, editorLeadingInset())
+    let editorWidth = width + inset
+    let editorHeight = editor.preferredHeight(for: editorWidth)
+    editor.frame = CGRect(x: x - inset, y: y, width: editorWidth, height: editorHeight)
+    y += editorHeight
+
+    // Subtasks section.
+    let subtasksMetrics = sectionMetrics(of: subtasks, width: width)
+    if subtasksMetrics.visible {
+      y += Metrics.descriptionToSubtasks
+      subtasks.frame = CGRect(x: x, y: y, width: width, height: subtasksMetrics.height)
+      y += subtasksMetrics.height
+    } else {
+      subtasks.frame = CGRect(x: x, y: y, width: width, height: 0)
+    }
+
+    // Comments section.
+    let commentsMetrics = sectionMetrics(of: comments, width: width)
+    if commentsMetrics.visible {
+      y += Metrics.subtasksToComments
+      comments.frame = CGRect(x: x, y: y, width: width, height: commentsMetrics.height)
+      y += commentsMetrics.height
+    } else {
+      comments.frame = CGRect(x: x, y: y, width: width, height: 0)
+    }
+
+    var totalHeight = y + Metrics.bottomPadding
+    if geometry.compact {
+      details.isHidden = false
+      if let inspector, inspector.view.superview === document || inspector.view.superview === self {
+        closePropertiesPopover()
+        inspector.view.removeFromSuperview()
+      }
+    } else {
+      details.isHidden = true
+      if popover != nil { closePropertiesPopover() }
+      let inspector = propertiesInspector()
+      if inspector.view.superview !== document {
+        inspector.view.removeFromSuperview()
+        document.addSubview(inspector.view)
+      }
+      inspector.view.isHidden = false
+      let inspectorHeight = max(
+        max(0, bounds.height - titleTop),
+        ceil(inspector.form.fittingSize.height) + 24)
+      inspector.view.frame = CGRect(
+        x: geometry.inspectorLeading,
+        y: titleTop,
+        width: geometry.inspectorWidth,
+        height: inspectorHeight)
+      totalHeight = max(totalHeight, titleTop + inspectorHeight + Metrics.bottomPadding)
+    }
+
+    let documentWidth = max(1, scroll.contentSize.width)
+    document.frame = CGRect(
+      x: 0, y: 0,
+      width: documentWidth,
+      height: totalHeight)
   }
 
   func handle(_ event: NSEvent) -> Bool {

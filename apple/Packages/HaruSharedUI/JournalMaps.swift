@@ -188,6 +188,7 @@
           badge.layer?.backgroundColor = Kind.journal.stamp.cgColor
           badge.frame = CGRect(x: 1, y: 1, width: 30, height: 30)
           toolTip = String(localized: "Show entries")
+          setAccessibilityLabel(String(localized: "\(item.cluster.items.count) entries"))
         } else {
           badge.isHidden = true
           pinImage.isHidden = false
@@ -197,7 +198,9 @@
             .withSymbolConfiguration(cfg)
           pinImage.frame = CGRect(x: 2, y: 2, width: 28, height: 28)
           toolTip = item.cluster.items[0].place.name
+          setAccessibilityLabel(item.cluster.items[0].place.name)
         }
+        setAccessibilityRole(.button)
       }
     }
 
@@ -650,7 +653,7 @@
           badge.text = "\(item.cluster.items.count)"
           badge.backgroundColor = Kind.journal.stamp
           badge.frame = CGRect(x: 2, y: 2, width: 30, height: 30)
-          accessibilityLabel = "\(item.cluster.items.count) entries"
+          accessibilityLabel = String(localized: "\(item.cluster.items.count) entries")
         } else {
           badge.isHidden = true
           pinImage.isHidden = false
@@ -660,6 +663,7 @@
           pinImage.frame = CGRect(x: 2, y: 2, width: 30, height: 30)
           accessibilityLabel = item.cluster.items[0].place.name
         }
+        accessibilityTraits = .button
       }
     }
 
@@ -673,6 +677,8 @@
       private var selectedCluster: MemoryCluster?
       private var lastJournalID: String?
       private var hasFittedCamera = false
+      private var needsReload = false
+      private var isVisible = false
       private var cancellables = Set<AnyCancellable>()
 
       private let headerStack = UIStackView()
@@ -705,9 +711,30 @@
         setupUI()
         w.objectWillChange
           .receive(on: DispatchQueue.main)
-          .sink { [weak self] _ in self?.handleModelChange() }
+          .sink { [weak self] _ in
+            guard let self else { return }
+            if !self.isVisible || self.viewIfLoaded?.window == nil {
+              self.needsReload = true
+            } else {
+              self.handleModelChange()
+            }
+          }
           .store(in: &cancellables)
         reloadData(fitCamera: true)
+      }
+
+      override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isVisible = true
+        if needsReload {
+          needsReload = false
+          handleModelChange()
+        }
+      }
+
+      override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isVisible = false
       }
 
       private func setupUI() {
@@ -797,6 +824,7 @@
         })
         closeBtn.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
         closeBtn.tintColor = HaruColors.textSecondary
+        closeBtn.accessibilityLabel = String(localized: "Close")
         closeBtn.setContentHuggingPriority(.required, for: .horizontal)
         cardHeader.addArrangedSubview(cardTitle)
         cardHeader.addArrangedSubview(closeBtn)

@@ -79,6 +79,7 @@ import LocalAuthentication
       statusRow.addArrangedSubview(statusLabel)
 
       inputField.placeholderString = String(localized: "Recovery key")
+      inputField.setAccessibilityLabel(String(localized: "Recovery key"))
       inputField.delegate = self
       inputField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -104,6 +105,10 @@ import LocalAuthentication
           }
         }
         .store(in: &cancellables)
+
+      library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        self?.refreshUI()
+      }.store(in: &cancellables)
 
       do {
         available = try LibraryProtection.current(library.kind) != nil
@@ -312,6 +317,7 @@ import LocalAuthentication
       statusRow.addArrangedSubview(statusLabel)
 
       inputField.placeholder = String(localized: "Recovery key")
+      inputField.accessibilityLabel = String(localized: "Recovery key")
       inputField.isSecureTextEntry = true
       inputField.borderStyle = .roundedRect
       inputField.addTarget(self, action: #selector(inputChanged), for: .editingChanged)
@@ -340,6 +346,10 @@ import LocalAuthentication
           }
         }
         .store(in: &cancellables)
+
+      library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        self?.refreshUI()
+      }.store(in: &cancellables)
 
       do {
         available = try LibraryProtection.current(library.kind) != nil

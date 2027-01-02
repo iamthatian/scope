@@ -2409,8 +2409,11 @@ private actor SearchWorker {
           items[index].revision == job.revision
         {
           if items[index] != updated {
-            replacement = (items[index], updated)
+            let prior = items[index]
+            replacement = (prior, updated)
             items[index] = updated
+            editorDocuments.object(forKey: job.id as NSUUID)?
+              .acknowledgeSavedRecord(updated, replacing: prior)
           }
           if next == nil, pendingDocumentJobs[job.id] == nil {
             if let keys = job.stagedMedia?.keys {

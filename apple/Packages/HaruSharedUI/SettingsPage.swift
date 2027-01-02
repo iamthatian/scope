@@ -56,9 +56,7 @@ enum SettingsButtonStyle {
     }
   }
 
-  final class SettingsActionButton: NSButton {
-    private var handler: () -> Void
-
+  final class SettingsActionButton: HaruButton {
     init(
       title: String,
       systemImage: String? = nil,
@@ -66,47 +64,32 @@ enum SettingsButtonStyle {
       tint: NSColor? = nil,
       action: @escaping () -> Void
     ) {
-      self.handler = action
-      super.init(frame: .zero)
-      self.title = title
-      self.target = self
-      self.action = #selector(invoke)
-      self.font = HaruTypography.compactControlMedium
-      if let systemImage, let img = NSImage(systemSymbolName: systemImage, accessibilityDescription: title) {
-        self.image = img
-        self.imagePosition = .imageLeading
-      }
+      let variant: HaruButtonVariant
+      let scale: HaruControlScale
       switch style {
       case .primary:
-        bezelStyle = .rounded
-        keyEquivalent = ""
-        bezelColor = tint ?? HaruColors.primaryAction
-        contentTintColor = HaruColors.onPrimaryAction
+        variant = .primary
+        scale = .regular
       case .secondary:
-        bezelStyle = .rounded
-        controlSize = .regular
+        variant = .secondary
+        scale = .compact
       case .destructive:
-        bezelStyle = .rounded
-        contentTintColor = HaruColors.destructive
+        variant = .destructive
+        scale = .compact
       case .navigation:
-        bezelStyle = .rounded
-        alignment = .left
-        if let chevron = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil) {
-          self.image = self.image ?? chevron
-        }
+        variant = .ghost
+        scale = .compact
       }
-      translatesAutoresizingMaskIntoConstraints = false
+      super.init(
+        title, systemImage: systemImage, variant: variant, scale: scale,
+        accent: tint ?? HaruColors.accent, expand: style == .navigation, action: action)
+      if let tint { primaryFill = tint }
+      if style == .navigation {
+        alignment = .left
+      }
     }
 
     required init?(coder: NSCoder) { nil }
-
-    func updateHandler(_ next: @escaping () -> Void) {
-      handler = next
-    }
-
-    @objc private func invoke() {
-      handler()
-    }
   }
 
   final class SettingsNavigationRow: NSButton {

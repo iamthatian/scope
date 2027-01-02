@@ -99,6 +99,17 @@ final class ScheduleGrid: ScheduleGridBase {
   }
   required init?(coder: NSCoder) { nil }
 
+  /// Replaces externally owned marks (project roadmaps) without recreating the
+  /// grid, so zoom, anchor and scroll position survive project changes.
+  func updateMarks(_ marks: [ScheduleMark], unscheduled: Int = 0) {
+    guard self.marks != marks || self.unscheduled != unscheduled else { return }
+    self.marks = marks
+    self.unscheduled = unscheduled
+    modelChanged = false
+    lastAxis = nil
+    schedule()
+  }
+
   private func install() {
     #if os(iOS)
       addChild(viewport)

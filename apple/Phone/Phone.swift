@@ -1,5 +1,6 @@
 import CloudKit
 import Combine
+import Observation
 import UIKit
 
 #if !HARU_LIST_BENCH
@@ -15,14 +16,24 @@ import UIKit
   private lazy var cloud = CloudSync(domain: library.kind) { [weak self] message in
     guard let self else { return }
     if let message {
-      problem = message
+      if problem != message { problem = message }
+      reportSyncProblem(message)
     } else {
+      if problem != nil { problem = nil }
+      reportSyncProblem(nil)
       #if TASKS
         library.refreshFromSync()
       #else
         library.reload()
         library.refresh()
       #endif
+    }
+  }
+  private func reportSyncProblem(_ message: String?) {
+    library.feedback.reportSyncProblem(message) { [weak self] in
+      guard let self else { return }
+      self.library.retry()
+      Task { await self.sync() }
     }
   }
   func application(
@@ -86,9 +97,14 @@ import UIKit
     library.refresh()
     #if !targetEnvironment(simulator)
       busy = true
+      library.feedback.post(.statusChanged(.syncing))
       defer { busy = false }
       if await cloud.syncNow() {
-        if !(await cloud.hasQuarantine) { problem = nil }
+        if !(await cloud.hasQuarantine) {
+          if problem != nil { problem = nil }
+          library.feedback.reportSyncProblem(nil)
+          library.feedback.post(.statusChanged(.synced))
+        }
         lastSync = Date()
         #if DEBUG
           if let request = try? Storage.Request(library.kind, .libraryStatus),
@@ -98,6 +114,11 @@ import UIKit
               to: URL.cachesDirectory.appending(path: "haru-sync-status.txt"), options: .atomic)
           }
         #endif
+      } else if problem == nil, library.feedback.status == .syncing {
+        library.feedback.post(.statusChanged(.idle))
+      }
+      if let problem, !problem.isEmpty {
+        reportSyncProblem(problem)
       }
     #endif
   }
@@ -314,7 +335,6 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
   private var lastSelected: UUID?
   private var lastSelection = false
   private var lastHealth: AppModel.LibraryHealth = .healthy
-  private var lastProblem: String?
   private var headingVisible = false
   private var extending = false
   private var favorite = UserDefaults.standard.string(forKey: "FavoriteDestination") ?? ""
@@ -344,6 +364,13 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
     delegate = self
   }
   required init?(coder: NSCoder) { nil }
+
+  deinit {
+    #if TASKS
+      githubPoll?.cancel()
+    #endif
+    NotificationCenter.default.removeObserver(self)
+  }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -379,6 +406,7 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
       tooltip = installHaruTooltips(in: window)
       installHaruFeedback(w.feedback, in: window) { [weak self] in self?.w.selecting == true ? 64 : 8 }
     }
+    preferencesChanged()
     resume()
     automaticBackup()
     invalidate()
@@ -624,15 +652,6 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
     resume()
     notifyIfNeeded()
     if lastSelection != w.selecting { lastSelection = w.selecting; extending = false }
-    if session.problem != lastProblem {
-      lastProblem = session.problem
-      if let problem = lastProblem, !problem.isEmpty {
-        w.feedback.post(.rawSystemError(id: "phone.sync", problem) { [weak w, weak session] in
-          w?.retry()
-          Task { await session?.sync() }
-        })
-      } else { w.feedback.clearOperation(id: "phone.sync") }
-    }
     if lastVisit != w.visitNumber {
       lastVisit = w.visitNumber
       let restored = w.returningToList ? [] : (w.selected.map { [$0] } ?? [])
@@ -994,8 +1013,11 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
   #endif
 
   private func update(_ page: PhoneCollection) {
-    page.navigationItem.title = showsInlineHeading ? "" : heading
-    page.disappeared = { [weak self] in self?.headingVisible = false }
+    page.disappeared = { [weak self] in
+      guard let self, headingVisible else { return }
+      headingVisible = false
+      invalidate()
+    }
     toolbar(page.navigationItem)
     page.updateSelection(w)
     #if TASKS
@@ -1020,6 +1042,7 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
     #else
       page.displayList(itemList, tooltip: tooltip)
     #endif
+    page.navigationItem.title = showsInlineHeading ? "" : heading
   }
 
   private func create() {
@@ -1058,17 +1081,27 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
           self?.popover(TaskFilterPopover(w: w) { [weak self] in self?.dismiss(animated: true) }, from: filter)
         }, for: .touchUpInside)
         leading.append(UIBarButtonItem(customView: filter))
-        leading.append(.phone(String(localized: "Display"), "slider.horizontal.3") { [weak self] in
-          self?.popover(TaskDisplayPopover(w: w))
-        })
+        let display = UIButton(type: .system)
+        display.setImage(UIImage(systemName: "slider.horizontal.3"), for: .normal)
+        display.accessibilityLabel = String(localized: "Display")
+        display.frame.size = CGSize(width: 40, height: 28)
+        display.addAction(UIAction { [weak self, weak display] _ in
+          self?.popover(TaskDisplayPopover(w: w), from: display)
+        }, for: .touchUpInside)
+        leading.append(UIBarButtonItem(customView: display))
       }
       if w.hasActiveFocus { trailing.append(.phone("Manage focus session", "timer") { w.requestFocus() }) }
       if !w.selecting { trailing.append(.phone(String(localized: "Review"), "chart.bar") { w.show(.review) }) }
     #else
       let active = w.filter.advanced || w.tagFilter != nil
-      leading.append(.phone(String(localized: "Search filters"), "line.3.horizontal.decrease.circle" + (active ? ".fill" : "")) { [weak self] in
-        self?.popover(SearchActions(w: w) { [weak self] in self?.dismiss(animated: true) })
-      })
+      let filters = UIButton(type: .system)
+      filters.setImage(UIImage(systemName: "line.3.horizontal.decrease.circle" + (active ? ".fill" : "")), for: .normal)
+      filters.accessibilityLabel = String(localized: "Search filters")
+      filters.frame.size = CGSize(width: 40, height: 28)
+      filters.addAction(UIAction { [weak self, weak filters] _ in
+        self?.popover(SearchActions(w: w) { [weak self] in self?.dismiss(animated: true) }, from: filters)
+      }, for: .touchUpInside)
+      leading.append(UIBarButtonItem(customView: filters))
     #endif
     if w.selecting {
       trailing.append(UIBarButtonItem(systemItem: .done, primaryAction: UIAction { _ in w.endSelection() }))
@@ -1548,38 +1581,77 @@ final class PhoneHome: UITabBarController, UITabBarControllerDelegate {
   }
 }
 
+@MainActor
 private final class PhoneSyncStatus: UIStackView {
+  private let session: PhoneSession
+  private let feedback: FeedbackCenter
+  private let indicator: StatusIndicator
+  private let status = UILabel()
+  private let last = UILabel()
+  private let error = UILabel()
+  private let sync: UIButton
   private var observations = Set<AnyCancellable>()
+
   init(_ session: PhoneSession) {
+    self.session = session
+    feedback = session.library.feedback
+    indicator = StatusIndicator(status: session.library.feedback.status)
+    sync = UIButton(configuration: .tinted(), primaryAction: UIAction(title: String(localized: "Sync now")) { [session] _ in
+      Task { await session.sync() }
+    })
     super.init(frame: .zero)
     axis = .vertical
     spacing = 4
-    let status = UILabel()
+    addArrangedSubview(indicator)
     status.numberOfLines = 0
     addArrangedSubview(status)
     #if targetEnvironment(simulator)
+      indicator.isHidden = true
       status.text = String(localized: "iCloud sync is unavailable in the simulator.")
     #else
-      let last = UILabel()
       last.font = HaruTypography.supporting
       last.textColor = HaruColors.textSecondary
-      let error = UILabel()
       error.numberOfLines = 0
       error.textColor = HaruColors.destructive
-      let sync = UIButton(configuration: .tinted(), primaryAction: UIAction(title: String(localized: "Sync now")) { _ in
-        Task { await session.sync() }
-      })
       for view in [last, sync, error] as [UIView] { addArrangedSubview(view) }
-      Publishers.CombineLatest3(session.$busy, session.$lastSync, session.$problem).sink { busy, date, problem in
-        status.text = busy ? String(localized: "Syncing…") : problem == nil ? String(localized: "Enabled") : String(localized: "Sync needs attention")
-        last.text = date.map { "Last synced " + $0.formatted(.relative(presentation: .named)) }
-        last.isHidden = date == nil
-        error.text = problem
-        error.isHidden = problem == nil
-        sync.isEnabled = !busy && session.library.ready
-        sync.configuration?.showsActivityIndicator = busy
+      Publishers.CombineLatest3(session.$busy, session.$lastSync, session.$problem).sink { [weak self] busy, date, problem in
+        guard let self else { return }
+        self.status.text = busy ? String(localized: "Syncing…") : problem == nil ? String(localized: "Enabled") : String(localized: "Sync needs attention")
+        self.last.text = date.map { "Last synced " + $0.formatted(.relative(presentation: .named)) }
+        self.last.isHidden = date == nil
+        self.error.text = problem
+        self.error.isHidden = problem == nil
+        self.sync.isEnabled = !busy && session.library.ready
+        self.sync.configuration?.showsActivityIndicator = busy
+        self.renderFeedback()
       }.store(in: &observations)
+      observeFeedback()
     #endif
   }
   required init(coder: NSCoder) { fatalError("Programmatic status") }
+
+  private func observeFeedback() {
+    withObservationTracking {
+      _ = feedback.synchronizationStatus
+      _ = feedback.status
+    } onChange: { [weak self] in
+      Task { @MainActor [weak self] in
+        self?.observeFeedback()
+      }
+    }
+    renderFeedback()
+  }
+
+  private func renderFeedback() {
+    #if targetEnvironment(simulator)
+      indicator.isHidden = true
+    #else
+      if let item = feedback.synchronizationStatus {
+        indicator.update(item: item)
+      } else {
+        indicator.update(status: feedback.status)
+      }
+      status.isHidden = !indicator.isHidden
+    #endif
+  }
 }

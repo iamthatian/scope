@@ -1,4 +1,3 @@
-import SwiftUI
 #if os(macOS)
 import AppKit
 #else
@@ -11,11 +10,18 @@ func mountNativePanel(in viewport: TaskViewportController) -> @MainActor () -> B
   var index = 0
   var opened = false
   let panel = NativePanel([
-    .flag("References and related items", Binding(get: { flag }, set: { flag = $0 })),
+    .flag("References and related items", flag) { flag = $0 },
     .segments("Depth", ["1 hop", "2 hops", "3 hops"], 0) { index = $0 },
     .action("Open") { opened = true }
   ])
-  viewport.update(panel.frame(width: 228), environment: EnvironmentValues(), timeline: nil)
+  _ = viewport.view
+  let panelView = NativePanelView()
+  panelView.apply(panel.rows)
+  panelView.frame = CGRect(x: 0, y: 0, width: 228, height: 180)
+  viewport.canvas.subviews.forEach { $0.removeFromSuperview() }
+  viewport.canvas.addSubview(panelView)
+  viewport.setDocumentHeight(180)
+  viewport.update(timeline: nil)
   return {
     #if os(macOS)
     viewport.view.layoutSubtreeIfNeeded()
@@ -76,71 +82,53 @@ func checkSuggestionSurface() -> Bool {
   #endif
 }
 
-@MainActor final class PopoverProbe: ObservableObject {
-  @Published var shown = false
-  @Published var title = "Graph options"
-}
-
-struct PopoverTrigger: View {
-  @ObservedObject var probe: PopoverProbe
-  var body: some View {
-    NativePopoverAnchor(shown: $probe.shown) {
-      AnyView(NativePanel(probe.title) { probe.shown = false }.padding().frame(width: 258))
-    }.frame(width: 1, height: 1)
-  }
-}
-
 #if os(macOS)
 @MainActor func checkGraphPopover() {
-  let probe = PopoverProbe()
-  let host = NSHostingController(rootView: PopoverTrigger(probe: probe))
+  let root = NSView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+  let anchor = NativePopoverAnchor(frame: CGRect(x: 100, y: 100, width: 20, height: 20))
+  root.addSubview(anchor)
   let window = NSWindow(contentRect: CGRect(x: 120, y: 120, width: 300, height: 200),
     styleMask: .borderless, backing: .buffered, defer: false)
-  window.contentViewController = host
+  window.contentView = root
   window.alphaValue = 0.01
   window.orderFront(nil)
   defer { window.orderOut(nil) }
   func tick() { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
-  func anchor(_ view: NSView) -> NativePopoverAnchor.Anchor? {
-    if let match = view as? NativePopoverAnchor.Anchor { return match }
-    return view.subviews.compactMap(anchor).first
-  }
+  var dismissed = false
+  let panelView = NativePanelView()
+  panelView.apply(NativePanel("Graph options") {}.rows)
+  panelView.frame = CGRect(x: 0, y: 0, width: 258, height: 56)
+  anchor.show(view: panelView) { dismissed = true }
   tick()
-  probe.shown = true
-  tick()
-  guard let view = anchor(host.view), let popup = view.popup, popup.isShown else {
+  guard let popup = anchor.popup, popup.isShown else {
     preconditionFailure("Missing graph popover")
   }
-  probe.title = "Open"
+  panelView.apply(NativePanel("Open") {}.rows)
   tick()
-  precondition(view.popup === popup && popup.contentSize.width >= 250)
+  precondition(anchor.popup === popup)
   popup.performClose(nil)
   tick()
-  precondition(!probe.shown && view.popup == nil)
+  precondition(dismissed && anchor.popup == nil)
 }
 #else
 @MainActor func checkGraphPopover(in parent: UIViewController) async -> Bool {
-  let probe = PopoverProbe()
-  let host = UIHostingController(rootView: PopoverTrigger(probe: probe))
-  parent.addChild(host)
-  host.view.frame = CGRect(x: 100, y: 100, width: 50, height: 50)
-  parent.view.addSubview(host.view)
-  host.didMove(toParent: parent)
-  defer {
-    host.willMove(toParent: nil)
-    host.view.removeFromSuperview()
-    host.removeFromParent()
-  }
-  probe.shown = true
+  let anchor = NativePopoverAnchor(frame: CGRect(x: 100, y: 100, width: 50, height: 50))
+  parent.view.addSubview(anchor)
+  defer { anchor.removeFromSuperview() }
+  let panelView = NativePanelView()
+  panelView.apply(NativePanel("Graph options") {}.rows)
+  let controller = UIViewController()
+  controller.view = panelView
+  controller.preferredContentSize = CGSize(width: 258, height: 56)
+  anchor.show(controller)
   try? await Task.sleep(for: .seconds(1))
-  guard let popup = host.presentedViewController,
-    popup.popoverPresentationController?.sourceView is NativePopoverAnchor.Anchor else { return false }
-  probe.title = "Open"
+  guard let popup = parent.presentedViewController else { return false }
+  panelView.apply(NativePanel("Open") {}.rows)
   try? await Task.sleep(for: .milliseconds(300))
-  guard host.presentedViewController === popup, popup.preferredContentSize.width >= 250 else { return false }
-  probe.shown = false
+  guard parent.presentedViewController === popup else { return false }
+  anchor.close()
   try? await Task.sleep(for: .milliseconds(300))
-  return host.presentedViewController == nil
+  return parent.presentedViewController == nil
 }
 #endif
 

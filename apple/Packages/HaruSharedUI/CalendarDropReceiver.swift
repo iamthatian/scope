@@ -106,6 +106,7 @@ enum CalendarTransfer {
         guard card.isLifting, let rect = slot else { return nil }
         #if os(macOS)
         guard let source = canvas.window, let destination = root.window else { return nil }
+        if source === destination { return root.convert(rect, to: canvas) }
         let screen = destination.convertToScreen(root.convert(rect, to: nil))
         return canvas.convert(source.convertFromScreen(screen), from: nil)
         #else

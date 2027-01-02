@@ -57,6 +57,7 @@ struct BackupFile {
     }
     private let snapshotsContainer = NSStackView()
     private var cancellables = Set<AnyCancellable>()
+    private var renderedFiles: [URL] = []
 
     init(state: BackupState<Record>, library: Library<Record>) {
       self.state = state
@@ -89,6 +90,7 @@ struct BackupFile {
       addArrangedSubview(restorePromptButton)
 
       codeField.placeholderString = String(localized: "Original device recovery key")
+      codeField.setAccessibilityLabel(String(localized: "Original device recovery key"))
       codeField.delegate = self
       codeField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -154,29 +156,32 @@ struct BackupFile {
       restoreContainer.isHidden = restoreFile == nil
       importButton.isEnabled = !codeField.stringValue.isEmpty && !state.busy
 
-      for view in snapshotsContainer.arrangedSubviews {
-        snapshotsContainer.removeArrangedSubview(view)
-        view.removeFromSuperview()
-      }
+      if renderedFiles != state.files {
+        renderedFiles = state.files
+        for view in snapshotsContainer.arrangedSubviews {
+          snapshotsContainer.removeArrangedSubview(view)
+          view.removeFromSuperview()
+        }
 
-      for file in state.files {
-        if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
-          let title = Date(timeIntervalSince1970: stamp).formatted(
-            date: .abbreviated, time: .omitted)
-          let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
-            [weak self] in
-            self?.export(file, encrypted: true)
+        for file in state.files {
+          if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
+            let title = Date(timeIntervalSince1970: stamp).formatted(
+              date: .abbreviated, time: .omitted)
+            let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
+              [weak self] in
+              self?.export(file, encrypted: true)
+            }
+            let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
+              [weak self] in
+              self?.confirmReadableExport(file)
+            }
+            let row = NSStackView(views: [encryptedBtn, readableBtn])
+            row.orientation = .horizontal
+            row.spacing = 8
+            let section = SettingsSection(title: title, content: [row])
+            snapshotsContainer.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: snapshotsContainer.widthAnchor).isActive = true
           }
-          let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
-            [weak self] in
-            self?.confirmReadableExport(file)
-          }
-          let row = NSStackView(views: [encryptedBtn, readableBtn])
-          row.orientation = .horizontal
-          row.spacing = 8
-          let section = SettingsSection(title: title, content: [row])
-          snapshotsContainer.addArrangedSubview(section)
-          section.widthAnchor.constraint(equalTo: snapshotsContainer.widthAnchor).isActive = true
         }
       }
     }
@@ -289,6 +294,7 @@ struct BackupFile {
     }
     private let snapshotsContainer = UIStackView()
     private var cancellables = Set<AnyCancellable>()
+    private var renderedFiles: [URL] = []
 
     init(state: BackupState<Record>, library: Library<Record>) {
       self.state = state
@@ -316,6 +322,7 @@ struct BackupFile {
       addArrangedSubview(restorePromptButton)
 
       codeField.placeholder = String(localized: "Original device recovery key")
+      codeField.accessibilityLabel = String(localized: "Original device recovery key")
       codeField.isSecureTextEntry = true
       codeField.borderStyle = .roundedRect
       codeField.addTarget(self, action: #selector(codeChanged), for: .editingChanged)
@@ -374,25 +381,28 @@ struct BackupFile {
       restoreContainer.isHidden = restoreFile == nil
       importButton.isEnabled = !(codeField.text ?? "").isEmpty && !state.busy
 
-      for view in snapshotsContainer.arrangedSubviews {
-        snapshotsContainer.removeArrangedSubview(view)
-        view.removeFromSuperview()
-      }
+      if renderedFiles != state.files {
+        renderedFiles = state.files
+        for view in snapshotsContainer.arrangedSubviews {
+          snapshotsContainer.removeArrangedSubview(view)
+          view.removeFromSuperview()
+        }
 
-      for file in state.files {
-        if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
-          let title = Date(timeIntervalSince1970: stamp).formatted(
-            date: .abbreviated, time: .omitted)
-          let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
-            [weak self] in
-            self?.export(file, encrypted: true)
+        for file in state.files {
+          if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
+            let title = Date(timeIntervalSince1970: stamp).formatted(
+              date: .abbreviated, time: .omitted)
+            let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
+              [weak self] in
+              self?.export(file, encrypted: true)
+            }
+            let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
+              [weak self] in
+              self?.confirmReadableExport(file)
+            }
+            snapshotsContainer.addArrangedSubview(
+              SettingsSection(title: title, content: [encryptedBtn, readableBtn]))
           }
-          let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
-            [weak self] in
-            self?.confirmReadableExport(file)
-          }
-          snapshotsContainer.addArrangedSubview(
-            SettingsSection(title: title, content: [encryptedBtn, readableBtn]))
         }
       }
     }

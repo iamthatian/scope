@@ -73,6 +73,23 @@ final class Product: DesktopSurface {
   }
   required init?(coder: NSCoder) { nil }
 
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+      event.keyCode == 51 || event.keyCode == 117,
+      let window, window.isKeyWindow,
+      window.interaction.permits(.keyboardCommand, self),
+      !(window.firstResponder is NSTextView),
+      let timeline = pane as? JournalTimeline, timeline.deleteSelectedEntry()
+    {
+      return
+    }
+    super.keyDown(with: event)
+  }
+
   private func toggleDetails() {
     defaults.set(!rightVisible, forKey: "JournalRightSidebarVisible")
     refresh()
@@ -106,8 +123,16 @@ final class Product: DesktopSurface {
       openedEntryID = target
       DispatchQueue.main.async { [weak w] in if w?.reviewTarget == target { w?.reviewTarget = nil } }
     }
-    if openedEntryID != nil && w.item(openedEntryID) == nil { openedEntryID = nil }
-    let entry = openedEntryID == nil ? nil : w.item(w.selected)
+    if let id = openedEntryID, let current = w.item(id) {
+      // A restored entry must not stay open as an editable document in Trash,
+      // and a trashed entry must not remain open in a live journal view.
+      if (w.scope == .trash && !current.trashed) || (w.scope != .trash && current.trashed) {
+        openedEntryID = nil
+      }
+    } else if openedEntryID != nil {
+      openedEntryID = nil
+    }
+    let entry = openedEntryID.flatMap { w.item($0) }
     let key = entry.map { $0.id.uuidString } ?? (w.scope == .trash ? "trash" : w.viewMode.rawValue)
     if paneKey != key {
       paneKey = key
@@ -421,9 +446,16 @@ private final class JournalTimeline: DesktopSurface {
   private lazy var selection = SuiteFloatingSelectionBar(library: w)
   private lazy var emptyAction = DesktopButton("", label: "New Entry", tint: Kind.journal.tint) { [weak w] in
     guard let w else { return }
-    if w.filter != SearchFilter() || !w.query.isEmpty {
+    if w.scope == .trash {
+      w.browse(.all)
+      return
+    }
+    let searching = !w.query.isEmpty
+      || !w.viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if w.filter != SearchFilter() || searching {
       w.filter = SearchFilter()
       w.searchText = ""
+      w.closeViewSearch()
       w.browse(.all)
     } else { w.create(today: true) }
   }
@@ -466,29 +498,55 @@ private final class JournalTimeline: DesktopSurface {
     if w.selecting { w.endSelection() }
     window?.makeFirstResponder(self)
   }
+  @discardableResult
+  func deleteSelectedEntry() -> Bool {
+    guard !w.selecting, w.scope != .trash, let entry = w.item(w.selected), !entry.trashed
+    else { return false }
+    w.trash(entry)
+    return true
+  }
   override func deleteBackward(_ sender: Any?) {
-    if !w.selecting, let entry = w.item(w.selected), !entry.trashed { w.trash(entry) }
+    _ = deleteSelectedEntry()
   }
   override func keyDown(with event: NSEvent) {
-    if event.keyCode == 51 && window?.interaction.permits(.keyboardCommand, self) == true { deleteBackward(self) }
-    else { super.keyDown(with: event) }
+    if event.keyCode == 51 || event.keyCode == 117,
+      window?.interaction.permits(.keyboardCommand, self) == true, deleteSelectedEntry()
+    {
+      return
+    }
+    super.keyDown(with: event)
   }
   func update() {
     let rows = w.visible
-    heading.stringValue = w.journalID.map { w.catalog.label($0) } ?? "Timeline"
+    heading.stringValue = w.journalID.map { w.catalog.label($0) } ?? String(localized: "Timeline")
     find.contentTintColor = w.paletteMode == .search ? Kind.journal.tint : HaruColors.textTertiary
     filters.update(w.activeFilterLabels)
-    count.stringValue = "\(rows.count) entries"
+    let countText = String(localized: "\(rows.count) entries")
+    count.stringValue = countText
     count.isHidden = w.selecting
     done.isHidden = !w.selecting
     selection.isHidden = !w.selecting || w.selection.isEmpty
     list.isHidden = rows.isEmpty
     list.update(rows: rows)
-    let filtered = w.filter != SearchFilter() || !w.query.isEmpty
-    missing.stringValue = filtered ? "No matching entries" : "No entries yet"
+    let searching = !w.query.isEmpty
+      || !w.viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let filtered = w.filter != SearchFilter() || searching
+    if w.scope == .trash {
+      missing.stringValue = filtered
+        ? String(localized: "No matching entries")
+        : String(localized: "Recently Deleted is empty")
+    } else {
+      missing.stringValue = filtered
+        ? String(localized: "No matching entries")
+        : String(localized: "No entries yet")
+    }
     missing.isHidden = !rows.isEmpty
     emptyAction.isHidden = !rows.isEmpty
-    emptyAction.title = filtered ? "Clear filters" : "New Entry"
+    let actionTitle =
+      w.scope == .trash
+      ? String(localized: "Back to journals")
+      : (filtered ? String(localized: "Clear filters") : String(localized: "New Entry"))
+    emptyAction.configure("", label: actionTitle, tint: Kind.journal.tint)
     needsLayout = true
   }
   override func layout() {
@@ -754,7 +812,7 @@ private final class JournalDateController: NSViewController {
     time.datePickerStyle = .textFieldAndStepper
     time.frame = CGRect(x: 12, y: 366, width: 114, height: 26)
     surface.addSubview(time)
-    let save = NSButton(title: "Apply", target: self, action: #selector(apply))
+    let save = NSButton(title: String(localized: "Apply"), target: self, action: #selector(apply))
     save.keyEquivalent = "\r"
     save.frame = CGRect(x: 198, y: 362, width: 90, height: 32)
     surface.addSubview(save)

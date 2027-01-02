@@ -348,10 +348,9 @@ private func resolvedTagNativeColor(_ name: String?) -> HaruColors.Native? {
     private let merge: Bool
 
     private let nameField = NSTextField()
-    private let destinationPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private var destinationIDs: [String?] = [nil]
+    private var destinationSelect: HaruSelect<String?>?
     private var swatchButtons: [(String, NSButton)] = []
-    private let exclusiveSwitch = NSSwitch()
+    private var exclusiveSwitch: HaruSwitch?
     private let failureLabel = SettingsUI.label(
       "", font: HaruTypography.supporting, color: HaruColors.destructive)
     private var saveButton: SettingsActionButton!
@@ -387,10 +386,11 @@ private func resolvedTagNativeColor(_ name: String?) -> HaruColors.Native? {
         editorTitle, font: HaruTypography.inlineTitle, color: HaruColors.textPrimary, wrapping: false)
       stack.addArrangedSubview(heading)
 
-      configureDestinationPopup()
       let destLabel =
         merge ? String(localized: "Merge into") : String(localized: "Parent \(library.kind.tagSingular)")
-      let destRow = SettingsRow(title: destLabel, control: destinationPopup)
+      let destination = makeDestinationSelect(label: destLabel)
+      destinationSelect = destination
+      let destRow = SettingsRow(title: destLabel, control: destination)
 
       if merge {
         stack.addArrangedSubview(destRow)
@@ -420,15 +420,16 @@ private func resolvedTagNativeColor(_ name: String?) -> HaruColors.Native? {
         destRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
         #if TASKS
-          exclusiveSwitch.state = draft.exclusiveChildren == true ? .on : .off
-          exclusiveSwitch.target = self
-          exclusiveSwitch.action = #selector(exclusiveChanged)
-          let groupRow = SettingsRow(
+          let exclusive = HaruSwitch(
             title: String(localized: "Allow only one child label per task"),
-            control: exclusiveSwitch
-          )
-          stack.addArrangedSubview(groupRow)
-          groupRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
+            isOn: draft.exclusiveChildren == true,
+            scale: .regular
+          ) { [weak self] isOn in
+            self?.draft.exclusiveChildren = isOn
+          }
+          exclusiveSwitch = exclusive
+          stack.addArrangedSubview(exclusive)
+          exclusive.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
         #endif
       }
 
@@ -539,37 +540,33 @@ private func resolvedTagNativeColor(_ name: String?) -> HaruColors.Native? {
       }
     }
 
-    private func configureDestinationPopup() {
-      destinationPopup.removeAllItems()
+    private func makeDestinationSelect(label: String) -> HaruSelect<String?> {
       let excluded = library.catalog.descendants(of: draft.id, kind: .tag).union([draft.id])
-      destinationIDs = [nil]
-      destinationPopup.addItem(
-        withTitle: merge ? String(localized: "Choose label") : String(localized: "None"))
+      var options = [
+        HaruSelectionOption<String?>(
+          id: nil,
+          title: merge ? String(localized: "Choose label") : String(localized: "None"))
+      ]
       for group in library.catalog.groups(.tag) where !excluded.contains(group.id) {
-        destinationIDs.append(group.id)
-        destinationPopup.addItem(withTitle: library.catalog.label(group.id))
+        options.append(
+          HaruSelectionOption<String?>(
+            id: group.id, title: library.catalog.label(group.id)))
       }
-      let current = merge ? draft.mergedInto : draft.parentID
-      if let index = destinationIDs.firstIndex(of: current) {
-        destinationPopup.selectItem(at: index)
+      return HaruSelect<String?>(
+        label: label,
+        selection: merge ? draft.mergedInto : draft.parentID,
+        options: options,
+        variant: .form,
+        scale: .regular
+      ) { [weak self] destination in
+        guard let self else { return }
+        if self.merge {
+          self.draft.mergedInto = destination
+        } else {
+          self.draft.parentID = destination
+        }
+        self.updateSaveEnabled()
       }
-      destinationPopup.target = self
-      destinationPopup.action = #selector(destinationChanged)
-    }
-
-    @objc private func destinationChanged() {
-      let idx = destinationPopup.indexOfSelectedItem
-      guard destinationIDs.indices.contains(idx) else { return }
-      if merge {
-        draft.mergedInto = destinationIDs[idx]
-      } else {
-        draft.parentID = destinationIDs[idx]
-      }
-      updateSaveEnabled()
-    }
-
-    @objc private func exclusiveChanged() {
-      draft.exclusiveChildren = exclusiveSwitch.state == .on
     }
 
     func controlTextDidChange(_ obj: Notification) {

@@ -14,6 +14,15 @@
     static let healths = ["On track", "At risk", "Off track"]
     static let priorityNames = ["None", "Low", "Medium", "High"]
 
+    static func healthTint(for health: String?) -> HaruColors.Native {
+      switch health {
+      case "At risk": HaruColors.statusWaiting
+      case "Off track": HaruColors.statusOverdue
+      case "On track": Kind.tasks.tint
+      default: HaruColors.textSecondary
+      }
+    }
+
     var statusIcon: String {
       switch status {
       case "Planned": "circle.dotted"
@@ -31,14 +40,7 @@
       default: HaruColors.textSecondary
       }
     }
-    var healthColor: HaruColors.Native {
-      switch health {
-      case "At risk": HaruColors.statusWaiting
-      case "Off track": HaruColors.statusOverdue
-      case "On track": Kind.tasks.tint
-      default: HaruColors.textSecondary
-      }
-    }
+    var healthColor: HaruColors.Native { Self.healthTint(for: health) }
     var resolvedPriority: Int { priority ?? 0 }
     var priorityLabel: String {
       Self.priorityNames.indices.contains(resolvedPriority)
@@ -55,16 +57,71 @@
     }
   }
 
-  private struct WeeklyActivityBucket: Identifiable {
+  private struct WeeklyActivityBucket: Identifiable, Equatable {
     let weekStart: Date
     let completed: Int
     var id: Date { weekStart }
   }
 
   #if os(macOS)
+    /// Native progress bar drawn with project semantic colors instead of the
+    /// system accent, shared by the Projects portfolio and Overview metrics.
+    final class ProjectProgressBar: NSView {
+      var progress: Double = 0 {
+        didSet {
+          guard oldValue != progress else { return }
+          needsDisplay = true
+        }
+      }
+      var tint: HaruColors.Native = Kind.tasks.tint {
+        didSet { needsDisplay = true }
+      }
+
+      override var isFlipped: Bool { true }
+      override var isOpaque: Bool { false }
+
+      override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.progressIndicator)
+        setAccessibilityMinValue(NSNumber(value: 0))
+        setAccessibilityMaxValue(NSNumber(value: 1))
+        setAccessibilityLabel(String(localized: "Progress"))
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic ProjectProgressBar") }
+
+      override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+      }
+
+      override func draw(_ dirtyRect: NSRect) {
+        guard bounds.height > 0, bounds.width > 0 else { return }
+        let radius = bounds.height / 2
+        HaruColors.borderSubtle.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        let clamped = min(1, max(0, progress))
+        guard clamped > 0 else { return }
+        let width = min(bounds.width, max(bounds.height, bounds.width * clamped))
+        tint.setFill()
+        NSBezierPath(
+          roundedRect: CGRect(x: 0, y: 0, width: width, height: bounds.height),
+          xRadius: radius, yRadius: radius
+        ).fill()
+      }
+    }
+  #endif
+
+  #if os(macOS)
     /// Native AppKit 8-week interactive bar chart for project activity.
     private final class WeeklyActivityChartView: NSView {
-      var buckets: [WeeklyActivityBucket] = [] { didSet { needsDisplay = true } }
+      var buckets: [WeeklyActivityBucket] = [] {
+        didSet {
+          guard oldValue != buckets else { return }
+          needsDisplay = true
+        }
+      }
       var selectedWeek: Date? { didSet { needsDisplay = true } }
       var onSelect: ((Date?) -> Void)?
 
@@ -103,6 +160,11 @@
           .font: NSFont.systemFont(ofSize: 10),
           .foregroundColor: HaruColors.textSecondary,
         ]
+        let hasSelection = selectedWeek.map { week in
+          buckets.contains {
+            Calendar.current.isDate($0.weekStart, equalTo: week, toGranularity: .weekOfYear)
+          }
+        } ?? false
 
         for (i, bucket) in buckets.enumerated() {
           let ratio = CGFloat(bucket.completed) / CGFloat(maxCount)
@@ -111,9 +173,9 @@
           let y = plotHeight - barHeight
           let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
 
-          let isSelected = selectedWeek.map {
+          let isSelected = !hasSelection || (selectedWeek.map {
             Calendar.current.isDate(bucket.weekStart, equalTo: $0, toGranularity: .weekOfYear)
-          } ?? true
+          } ?? false)
           let alpha: CGFloat = isSelected ? 0.85 : 0.30
           Kind.tasks.tint.withAlphaComponent(alpha).setFill()
           NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
@@ -129,10 +191,955 @@
         }
       }
     }
+
+    // MARK: - Overview section data
+
+    private struct OverviewMetricsData: Equatable {
+      var completedCount = 0
+      var totalCount = 0
+      var openCount = 0
+      var progress: Double?
+      var target: Date?
+      var derivedTarget: Date?
+      var childHealthCounts: [String: Int] = [:]
+    }
+
+    private struct OverviewLinkData: Equatable {
+      let id: String
+      let name: String
+      let icon: String
+      let colorKey: String?
+    }
+
+    private struct OverviewSublistData: Equatable {
+      let id: String
+      let name: String
+      let icon: String
+      let colorKey: String?
+      let health: String?
+      let progress: Double?
+      let completed: Int
+      let total: Int
+    }
+
+    private struct OverviewMilestoneData: Equatable {
+      let milestone: Milestone
+      let completed: Int?
+      let total: Int?
+    }
+
+    private struct OverviewEstimatesData: Equatable {
+      var estimatedOpenCount = 0
+      var openDuration = 0
+      var openEffort = 0
+      var completedEffort = 0
+      var unestimatedOpenCount = 0
+    }
+
+    private struct OverviewActivityData: Equatable {
+      let buckets: [WeeklyActivityBucket]
+      let selectedWeek: Date?
+    }
+
+    // MARK: - Section views
+
+    private final class OverviewDotView: NSView {
+      var color: HaruColors.Native = HaruColors.textSecondary {
+        didSet { needsDisplay = true }
+      }
+
+      override var isOpaque: Bool { false }
+
+      override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 6).isActive = true
+        heightAnchor.constraint(equalToConstant: 6).isActive = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewDotView") }
+
+      override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+      }
+
+      override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+      }
+    }
+
+    private final class OverviewMetricColumn: NSStackView {
+      private let captionLabel = NSTextField(labelWithString: "")
+      private let valueLabel = NSTextField(labelWithString: "")
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 2
+        translatesAutoresizingMaskIntoConstraints = false
+        captionLabel.font = HaruTypography.supporting
+        captionLabel.textColor = HaruColors.textSecondary
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        valueLabel.textColor = HaruColors.textPrimary
+        addArrangedSubview(captionLabel)
+        addArrangedSubview(valueLabel)
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewMetricColumn") }
+
+      func configure(title: String, value: String, secondary: Bool = false) {
+        captionLabel.stringValue = title
+        valueLabel.stringValue = value
+        valueLabel.font = secondary
+          ? .monospacedDigitSystemFont(ofSize: 16, weight: .medium)
+          : .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        valueLabel.textColor = secondary ? HaruColors.textSecondary : HaruColors.textPrimary
+        valueLabel.setAccessibilityLabel("\(title), \(value)")
+      }
+    }
+
+    private final class OverviewHealthItem: NSStackView {
+      private let dot = OverviewDotView()
+      private let label = NSTextField(labelWithString: "")
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 5
+        translatesAutoresizingMaskIntoConstraints = false
+        label.font = HaruTypography.supporting
+        label.textColor = HaruColors.textSecondary
+        addArrangedSubview(dot)
+        addArrangedSubview(label)
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewHealthItem") }
+
+      func configure(count: Int, key: String, tint: HaruColors.Native) {
+        dot.color = tint
+        label.stringValue = "\(count) \(key.lowercased())"
+        setAccessibilityLabel("\(count) \(key.lowercased())")
+      }
+    }
+
+    private final class OverviewMetricsSection: NSStackView {
+      private let completedColumn = OverviewMetricColumn()
+      private let openColumn = OverviewMetricColumn()
+      private let targetColumn = OverviewMetricColumn()
+      private let numbers = NSStackView()
+      private let progressBar = ProjectProgressBar()
+      private let healthRow = NSStackView()
+      private let healthItems = ProjectPlan.healths.map { ($0, OverviewHealthItem()) }
+      private var lastData: OverviewMetricsData?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 12
+        translatesAutoresizingMaskIntoConstraints = false
+        numbers.orientation = .horizontal
+        numbers.alignment = .top
+        numbers.spacing = 32
+        numbers.detachesHiddenViews = true
+        numbers.translatesAutoresizingMaskIntoConstraints = false
+        numbers.addArrangedSubview(completedColumn)
+        numbers.addArrangedSubview(openColumn)
+        numbers.addArrangedSubview(targetColumn)
+        addArrangedSubview(numbers)
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        progressBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        let preferredBarWidth = progressBar.widthAnchor.constraint(equalToConstant: 420)
+        preferredBarWidth.priority = .defaultHigh
+        preferredBarWidth.isActive = true
+        addArrangedSubview(progressBar)
+        progressBar.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor).isActive = true
+        healthRow.orientation = .horizontal
+        healthRow.alignment = .centerY
+        healthRow.spacing = 12
+        healthRow.detachesHiddenViews = true
+        healthRow.translatesAutoresizingMaskIntoConstraints = false
+        for (_, item) in healthItems { healthRow.addArrangedSubview(item) }
+        addArrangedSubview(healthRow)
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewMetricsSection") }
+
+      func update(_ data: OverviewMetricsData) {
+        guard lastData != data else { return }
+        lastData = data
+        completedColumn.configure(
+          title: String(localized: "Completed"),
+          value: "\(data.completedCount) / \(data.totalCount)"
+        )
+        completedColumn.isHidden = data.totalCount == 0
+        openColumn.configure(title: String(localized: "Open tasks"), value: "\(data.openCount)")
+        openColumn.isHidden = data.totalCount == 0
+        if let target = data.target {
+          targetColumn.configure(
+            title: String(localized: "Target"),
+            value: target.formatted(.dateTime.month(.abbreviated).day())
+          )
+          targetColumn.isHidden = false
+        } else if let derived = data.derivedTarget {
+          targetColumn.configure(
+            title: String(localized: "Latest scheduled"),
+            value: derived.formatted(.dateTime.month(.abbreviated).day()),
+            secondary: true
+          )
+          targetColumn.isHidden = false
+        } else {
+          targetColumn.isHidden = true
+        }
+        numbers.isHidden = data.totalCount == 0 && data.target == nil
+        if let progress = data.progress {
+          progressBar.progress = progress
+          progressBar.setAccessibilityLabel(
+            String(localized: "\(data.completedCount) of \(data.totalCount) tasks complete"))
+          progressBar.setAccessibilityValue(NSNumber(value: progress))
+          progressBar.isHidden = false
+        } else {
+          progressBar.isHidden = true
+        }
+        var anyHealth = false
+        for (key, item) in healthItems {
+          if let count = data.childHealthCounts[key], count > 0 {
+            item.configure(count: count, key: key, tint: ProjectPlan.healthTint(for: key))
+            item.isHidden = false
+            anyHealth = true
+          } else {
+            item.isHidden = true
+          }
+        }
+        healthRow.isHidden = !anyHealth
+      }
+    }
+
+    private func configureLinkButton(
+      _ button: BoardButton, item: OverviewLinkData, symbol: String?,
+      onOpen: @escaping () -> Void
+    ) {
+      button.title = item.name
+      if let symbol {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      }
+      button.imagePosition = .imageLeading
+      button.contentTintColor = ListAppearancePalette.color(for: item.colorKey)
+      button.font = HaruTypography.compactControl
+      button.setAccessibilityLabel(item.name)
+      button.haruTip = .init(title: item.name)
+      button.click = onOpen
+    }
+
+    private final class OverviewHabitsSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Related habits"))
+      private let listStack = NSStackView()
+      private var rows = [String: BoardButton]()
+      private var order: [String] = []
+      private var lastItems: [OverviewLinkData]?
+      var onOpen: ((String) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 6
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewHabitsSection") }
+
+      func update(_ items: [OverviewLinkData]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          let button: BoardButton
+          if let existing = rows[item.id] {
+            button = existing
+          } else {
+            button = BoardButton(item.name, symbol: "repeat.circle") {}
+            button.font = HaruTypography.compactControl
+            rows[item.id] = button
+          }
+          configureLinkButton(button, item: item, symbol: "repeat.circle") { [weak self] in
+            self?.onOpen?(item.id)
+          }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for id in ids {
+            if let row = rows[id] { listStack.addArrangedSubview(row) }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class OverviewSublistRow: NSStackView {
+      private let iconView = NSImageView()
+      private let nameButton = BoardButton("") {}
+      private let spacer = NSView()
+      private let healthDot = OverviewDotView()
+      private let progressBar = ProjectProgressBar()
+      private let countLabel = NSTextField(labelWithString: "")
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 10
+        translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        nameButton.font = HaruTypography.compactControl
+        nameButton.imagePosition = .noImage
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        healthDot.isHidden = true
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        progressBar.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        progressBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        countLabel.textColor = HaruColors.textSecondary
+        for view in [iconView, nameButton, spacer, healthDot, progressBar, countLabel] {
+          addArrangedSubview(view)
+        }
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewSublistRow") }
+
+      func configure(_ item: OverviewSublistData, open: @escaping () -> Void) {
+        iconView.image = NSImage(systemSymbolName: item.icon, accessibilityDescription: nil)?
+          .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        iconView.contentTintColor = ListAppearancePalette.color(for: item.colorKey)
+        nameButton.title = item.name
+        nameButton.font = HaruTypography.compactControl
+        nameButton.setAccessibilityLabel(item.name)
+        nameButton.haruTip = .init(title: item.name)
+        nameButton.click = open
+        if let health = item.health, !health.isEmpty {
+          healthDot.color = ProjectPlan.healthTint(for: health)
+          healthDot.isHidden = false
+          healthDot.setAccessibilityElement(true)
+          healthDot.setAccessibilityLabel(health)
+        } else {
+          healthDot.isHidden = true
+          healthDot.setAccessibilityElement(false)
+        }
+        if let progress = item.progress {
+          progressBar.progress = progress
+          progressBar.setAccessibilityLabel(
+            String(localized: "\(item.completed) of \(item.total) tasks complete"))
+          progressBar.setAccessibilityValue(NSNumber(value: progress))
+          progressBar.isHidden = false
+          countLabel.stringValue = "\(item.completed)/\(item.total)"
+          countLabel.isHidden = false
+        } else {
+          progressBar.isHidden = true
+          countLabel.isHidden = true
+        }
+      }
+    }
+
+    private final class OverviewSublistsSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Sublists"))
+      private let listStack = NSStackView()
+      private var rows = [String: OverviewSublistRow]()
+      private var order: [String] = []
+      private var lastItems: [OverviewSublistData]?
+      var onOpen: ((String) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 8
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 2
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+        listStack.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewSublistsSection") }
+
+      func update(_ items: [OverviewSublistData]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          let row: OverviewSublistRow
+          if let existing = rows[item.id] {
+            row = existing
+          } else {
+            row = OverviewSublistRow()
+            rows[item.id] = row
+          }
+          row.configure(item) { [weak self] in self?.onOpen?(item.id) }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for id in ids {
+            if let row = rows[id] {
+              listStack.addArrangedSubview(row)
+              row.translatesAutoresizingMaskIntoConstraints = false
+              row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+            }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class OverviewMilestoneRow: NSStackView {
+      private let iconView = NSImageView()
+      private let nameLabel = NSTextField(labelWithString: "")
+      private let spacer = NSView()
+      private let countLabel = NSTextField(labelWithString: "")
+      private let targetLabel = NSTextField(labelWithString: "")
+      private let removeButton = BoardButton("", symbol: "xmark") {}
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 8
+        edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSImage(systemSymbolName: "diamond", accessibilityDescription: nil)?
+          .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
+        iconView.contentTintColor = Kind.tasks.tint
+        iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        nameLabel.font = HaruTypography.compactControl
+        nameLabel.lineBreakMode = .byTruncatingTail
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        countLabel.textColor = HaruColors.textSecondary
+        targetLabel.font = HaruTypography.supporting
+        targetLabel.textColor = HaruColors.textSecondary
+        removeButton.contentTintColor = HaruColors.textTertiary
+        for view in [iconView, nameLabel, spacer, countLabel, targetLabel, removeButton] {
+          addArrangedSubview(view)
+        }
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewMilestoneRow") }
+
+      func configure(_ item: OverviewMilestoneData, remove: @escaping () -> Void) {
+        nameLabel.stringValue = item.milestone.name
+        nameLabel.setAccessibilityLabel(item.milestone.name)
+        if let completed = item.completed, let total = item.total, total > 0 {
+          countLabel.stringValue = "\(completed)/\(total)"
+          countLabel.isHidden = false
+        } else {
+          countLabel.isHidden = true
+        }
+        if let target = item.milestone.target {
+          targetLabel.stringValue = target.formatted(.dateTime.month(.abbreviated).day())
+          targetLabel.isHidden = false
+        } else {
+          targetLabel.isHidden = true
+        }
+        let removeLabel = String(localized: "Remove milestone \(item.milestone.name)")
+        removeButton.haruTip = .init(title: removeLabel)
+        removeButton.setAccessibilityLabel(removeLabel)
+        removeButton.click = remove
+      }
+    }
+
+    private final class OverviewMilestoneForm: NSStackView {
+      private let nameField = HaruTextField(
+        title: String(localized: "Milestone name"),
+        text: "",
+        placeholder: String(localized: "Milestone name"),
+        variant: .subtle,
+        scale: .compact
+      )
+      private let dateCheck = HaruCheckbox(
+        title: String(localized: "Date"), isOn: false, scale: .compact)
+      private let datePicker = HaruDatePicker(
+        label: String(localized: "Milestone date"),
+        date: Date(),
+        placeholder: String(localized: "Set date"),
+        variant: .subtle,
+        scale: .compact
+      ) { _ in }
+      private lazy var addButton = HaruButton(
+        String(localized: "Add"), variant: .primary, scale: .compact
+      ) { [weak self] in
+        self?.submit()
+      }
+      private lazy var cancelButton = HaruButton(
+        String(localized: "Cancel"), variant: .ghost, scale: .compact
+      ) { [weak self] in
+        self?.onCancel?()
+      }
+      private var hasTarget = false
+      var onCommit: ((String, Date?) -> Void)?
+      var onCancel: (() -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 8
+        translatesAutoresizingMaskIntoConstraints = false
+        nameField.setAccessibilityLabel(String(localized: "Milestone name"))
+        nameField.onChange = { [weak self] text in
+          self?.addButton.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        nameField.onSubmit = { [weak self] in self?.submit() }
+        dateCheck.onChange = { [weak self] isOn in
+          guard let self else { return }
+          self.hasTarget = isOn
+          self.datePicker.isHidden = !isOn
+        }
+        datePicker.onSelect = { [weak self] date in
+          self?.datePicker.date = date
+        }
+        datePicker.isHidden = true
+        addButton.isEnabled = false
+        for view in [nameField, dateCheck, datePicker, addButton, cancelButton] as [NSView] {
+          addArrangedSubview(view)
+        }
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewMilestoneForm") }
+
+      var textField: NSTextField? {
+        func find(_ view: NSView) -> NSTextField? {
+          if let field = view as? NSTextField { return field }
+          for sub in view.subviews {
+            if let found = find(sub) { return found }
+          }
+          return nil
+        }
+        return find(nameField)
+      }
+
+      func begin() {
+        nameField.text = ""
+        hasTarget = false
+        dateCheck.isOn = false
+        datePicker.date = Date()
+        datePicker.isHidden = true
+        addButton.isEnabled = false
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let window = self.window, let field = self.textField else { return }
+          window.makeFirstResponder(field)
+        }
+      }
+
+      func clear() {
+        nameField.text = ""
+        hasTarget = false
+        dateCheck.isOn = false
+        datePicker.isHidden = true
+        addButton.isEnabled = false
+      }
+
+      private func submit() {
+        let trimmed = nameField.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let target = hasTarget ? datePicker.date : nil
+        onCommit?(trimmed, target)
+      }
+    }
+
+    private final class OverviewMilestonesSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Milestones"))
+      private let listStack = NSStackView()
+      private let form = OverviewMilestoneForm()
+      private var rows = [String: OverviewMilestoneRow]()
+      private var order: [String] = []
+      private var lastItems: [OverviewMilestoneData]?
+      var onRemove: ((String) -> Void)?
+      var onCommit: ((String, Date?) -> Void)?
+      var onEditingChanged: (() -> Void)?
+      private var adding = false
+
+      var isEditing: Bool { adding }
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 8
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 4
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        listStack.detachesHiddenViews = true
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+        listStack.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        form.isHidden = true
+        listStack.addArrangedSubview(form)
+        form.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+        form.onCancel = { [weak self] in self?.endAdding() }
+        form.onCommit = { [weak self] name, target in
+          guard let self else { return }
+          self.endAdding()
+          self.onCommit?(name, target)
+        }
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewMilestonesSection") }
+
+      func beginAdding() {
+        guard !adding else { return }
+        adding = true
+        form.begin()
+        form.isHidden = false
+        onEditingChanged?()
+      }
+
+      private func endAdding() {
+        guard adding else { return }
+        adding = false
+        form.isHidden = true
+        form.clear()
+        onEditingChanged?()
+      }
+
+      func update(_ items: [OverviewMilestoneData]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.milestone.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          let row: OverviewMilestoneRow
+          if let existing = rows[item.milestone.id] {
+            row = existing
+          } else {
+            row = OverviewMilestoneRow()
+            rows[item.milestone.id] = row
+          }
+          row.configure(item) { [weak self] in self?.onRemove?(item.milestone.id) }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for (index, id) in ids.enumerated() {
+            if let row = rows[id] {
+              listStack.insertArrangedSubview(row, at: index)
+              row.translatesAutoresizingMaskIntoConstraints = false
+              row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+            }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class OverviewEstimatesSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Estimates"))
+      private let row = NSStackView()
+      private let durationColumn = OverviewMetricColumn()
+      private let effortColumn = OverviewMetricColumn()
+      private let unestimatedColumn = OverviewMetricColumn()
+      private var lastData: OverviewEstimatesData?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 20
+        row.detachesHiddenViews = true
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.addArrangedSubview(durationColumn)
+        row.addArrangedSubview(effortColumn)
+        row.addArrangedSubview(unestimatedColumn)
+        addArrangedSubview(heading)
+        addArrangedSubview(row)
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewEstimatesSection") }
+
+      func update(_ data: OverviewEstimatesData) {
+        guard lastData != data else { return }
+        lastData = data
+        if data.estimatedOpenCount > 0 {
+          let hours = data.openDuration / 60
+          let minutes = data.openDuration % 60
+          let formatted = hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m"
+          durationColumn.configure(
+            title: String(localized: "Open duration"), value: formatted, secondary: true)
+          durationColumn.isHidden = false
+        } else {
+          durationColumn.isHidden = true
+        }
+        if data.openEffort > 0 || data.completedEffort > 0 {
+          effortColumn.configure(
+            title: String(localized: "Effort"),
+            value: "\(data.completedEffort) / \(data.completedEffort + data.openEffort) pts",
+            secondary: true
+          )
+          effortColumn.isHidden = false
+        } else {
+          effortColumn.isHidden = true
+        }
+        if data.unestimatedOpenCount > 0 {
+          unestimatedColumn.configure(
+            title: String(localized: "Unestimated"),
+            value: String(localized: "\(data.unestimatedOpenCount) open"),
+            secondary: true
+          )
+          unestimatedColumn.isHidden = false
+        } else {
+          unestimatedColumn.isHidden = true
+        }
+      }
+    }
+
+    private final class OverviewActivitySection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Activity"))
+      private let subtitle = NSTextField(labelWithString: "")
+      private let chart = WeeklyActivityChartView()
+      private var lastData: OverviewActivityData?
+      var onSelect: ((Date?) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 8
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        subtitle.font = HaruTypography.supporting
+        subtitle.textColor = HaruColors.textSecondary
+        chart.translatesAutoresizingMaskIntoConstraints = false
+        let preferredChartWidth = chart.widthAnchor.constraint(equalToConstant: 460)
+        preferredChartWidth.priority = .defaultHigh
+        preferredChartWidth.isActive = true
+        chart.heightAnchor.constraint(equalToConstant: 110).isActive = true
+        chart.onSelect = { [weak self] week in self?.onSelect?(week) }
+        addArrangedSubview(heading)
+        addArrangedSubview(subtitle)
+        addArrangedSubview(chart)
+        chart.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor).isActive = true
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewActivitySection") }
+
+      func update(_ data: OverviewActivityData) {
+        guard lastData != data else { return }
+        lastData = data
+        let selected = data.buckets.first { bucket in
+          guard let selectedWeek = data.selectedWeek else { return false }
+          return Calendar.current.isDate(
+            bucket.weekStart, equalTo: selectedWeek, toGranularity: .weekOfYear)
+        }
+        let subtitleText = selected.map {
+          String(localized: "Week of \($0.weekStart.formatted(.dateTime.month().day())) · \($0.completed) completed")
+        } ?? String(localized: "Tasks completed over the last eight weeks")
+        subtitle.stringValue = subtitleText
+        chart.buckets = data.buckets
+        chart.selectedWeek = data.selectedWeek
+      }
+    }
+
+    private final class OverviewDependencyRow: NSStackView {
+      private let iconView = NSImageView()
+      private let nameButton = BoardButton("") {}
+      private let spacer = NSView()
+      private let removeButton = BoardButton("", symbol: "xmark") {}
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 8
+        edgeInsets = NSEdgeInsets(top: 3, left: 0, bottom: 3, right: 0)
+        translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        nameButton.font = HaruTypography.compactControl
+        nameButton.imagePosition = .noImage
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        removeButton.contentTintColor = HaruColors.textTertiary
+        for view in [iconView, nameButton, spacer, removeButton] {
+          addArrangedSubview(view)
+        }
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewDependencyRow") }
+
+      func configure(_ item: OverviewLinkData, open: @escaping () -> Void, remove: @escaping () -> Void) {
+        iconView.image = NSImage(systemSymbolName: item.icon, accessibilityDescription: nil)?
+          .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        iconView.contentTintColor = ListAppearancePalette.color(for: item.colorKey)
+        nameButton.title = item.name
+        nameButton.font = HaruTypography.compactControl
+        nameButton.setAccessibilityLabel(item.name)
+        nameButton.haruTip = .init(title: item.name)
+        nameButton.click = open
+        removeButton.haruTip = .init(title: String(localized: "Remove dependency"))
+        removeButton.setAccessibilityLabel(String(localized: "Remove dependency"))
+        removeButton.click = remove
+      }
+    }
+
+    private final class OverviewDependenciesSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Dependencies"))
+      private let listStack = NSStackView()
+      private var rows = [String: OverviewDependencyRow]()
+      private var order: [String] = []
+      private var lastItems: [OverviewLinkData]?
+      var onOpen: ((String) -> Void)?
+      var onRemove: ((String) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 0
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+        listStack.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewDependenciesSection") }
+
+      func update(_ items: [OverviewLinkData]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          let row: OverviewDependencyRow
+          if let existing = rows[item.id] {
+            row = existing
+          } else {
+            row = OverviewDependencyRow()
+            rows[item.id] = row
+          }
+          row.configure(item) { [weak self] in self?.onOpen?(item.id) } remove: { [weak self] in
+            self?.onRemove?(item.id)
+          }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for id in ids {
+            if let row = rows[id] {
+              listStack.addArrangedSubview(row)
+              row.translatesAutoresizingMaskIntoConstraints = false
+              row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+            }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class OverviewLinkedNotesSection: NSStackView {
+      private let heading = NSTextField(labelWithString: String(localized: "Linked notes"))
+      private let row = NSStackView()
+      private let iconView = NSImageView()
+      private let noteLabel = NSTextField(wrappingLabelWithString: "")
+      private var lastNote: String?
+
+      init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+          .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        iconView.contentTintColor = HaruColors.textSecondary
+        iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        noteLabel.font = HaruTypography.body
+        noteLabel.textColor = HaruColors.textPrimary
+        noteLabel.maximumNumberOfLines = 0
+        noteLabel.lineBreakMode = .byWordWrapping
+        noteLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        noteLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(iconView)
+        row.addArrangedSubview(noteLabel)
+        addArrangedSubview(heading)
+        addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        detachesHiddenViews = true
+      }
+
+      required init?(coder: NSCoder) { fatalError("Programmatic OverviewLinkedNotesSection") }
+
+      func update(note: String) {
+        guard lastNote != note else { return }
+        lastNote = note
+        noteLabel.stringValue = note
+      }
+    }
   #else
     /// Native UIKit 8-week interactive bar chart for project activity.
     private final class WeeklyActivityChartView: UIView {
-      var buckets: [WeeklyActivityBucket] = [] { didSet { setNeedsDisplay() } }
+      var buckets: [WeeklyActivityBucket] = [] {
+        didSet {
+          guard oldValue != buckets else { return }
+          setNeedsDisplay()
+        }
+      }
       var selectedWeek: Date? { didSet { setNeedsDisplay() } }
       var onSelect: ((Date?) -> Void)?
 
@@ -172,6 +1179,11 @@
           .font: UIFont.systemFont(ofSize: 10),
           .foregroundColor: HaruColors.textSecondary,
         ]
+        let hasSelection = selectedWeek.map { week in
+          buckets.contains {
+            Calendar.current.isDate($0.weekStart, equalTo: week, toGranularity: .weekOfYear)
+          }
+        } ?? false
 
         for (i, bucket) in buckets.enumerated() {
           let ratio = CGFloat(bucket.completed) / CGFloat(maxCount)
@@ -180,9 +1192,9 @@
           let y = plotHeight - barHeight
           let barRect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
 
-          let isSelected = selectedWeek.map {
+          let isSelected = !hasSelection || (selectedWeek.map {
             Calendar.current.isDate(bucket.weekStart, equalTo: $0, toGranularity: .weekOfYear)
-          } ?? true
+          } ?? false)
           Kind.tasks.tint.withAlphaComponent(isSelected ? 0.85 : 0.30).setFill()
           UIBezierPath(roundedRect: barRect, cornerRadius: 3).fill()
 
@@ -195,6 +1207,211 @@
             )
           }
         }
+      }
+    }
+
+    private struct IOSOverviewMetricsData: Equatable {
+      var completedCount = 0
+      var totalCount = 0
+      var openCount = 0
+      var progress: Double?
+      var target: Date?
+    }
+
+    private struct IOSOverviewLinkData: Equatable {
+      let id: String
+      let name: String
+      let icon: String
+      let colorKey: String?
+    }
+
+    private final class IOSOverviewMetricsSection: UIStackView {
+      private let summaryLabel = UILabel()
+      private let progressBar = UIProgressView(progressViewStyle: .default)
+      private var lastData: IOSOverviewMetricsData?
+
+      init() {
+        super.init(frame: .zero)
+        axis = .vertical
+        alignment = .fill
+        spacing = 6
+        summaryLabel.numberOfLines = 0
+        summaryLabel.font = HaruTypography.body
+        summaryLabel.textColor = HaruColors.textPrimary
+        progressBar.tintColor = Kind.tasks.tint
+        addArrangedSubview(summaryLabel)
+        addArrangedSubview(progressBar)
+      }
+
+      required init(coder: NSCoder) { fatalError("Programmatic IOSOverviewMetricsSection") }
+
+      func update(_ data: IOSOverviewMetricsData) {
+        guard lastData != data else { return }
+        lastData = data
+        var parts = [String]()
+        if data.totalCount > 0 {
+          parts.append(String(localized: "Completed: \(data.completedCount)/\(data.totalCount)"))
+          parts.append(String(localized: "Open: \(data.openCount)"))
+        }
+        if let target = data.target {
+          parts.append(String(localized: "Target: \(target.formatted(.dateTime.month(.abbreviated).day()))"))
+        }
+        summaryLabel.text = parts.joined(separator: " · ")
+        if let progress = data.progress {
+          progressBar.progress = Float(progress)
+          progressBar.isHidden = false
+          progressBar.accessibilityLabel = String(
+            localized: "\(data.completedCount) of \(data.totalCount) tasks complete")
+        } else {
+          progressBar.isHidden = true
+        }
+      }
+    }
+
+    private final class IOSOverviewSublistsSection: UIStackView {
+      private let heading = UILabel()
+      private let listStack = UIStackView()
+      private var rows = [String: UIButton]()
+      private var order: [String] = []
+      private var lastItems: [IOSOverviewLinkData]?
+      var onOpen: ((String) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        axis = .vertical
+        alignment = .fill
+        spacing = 8
+        heading.text = String(localized: "Sublists")
+        heading.font = HaruTypography.inlineTitle
+        listStack.axis = .vertical
+        listStack.alignment = .fill
+        listStack.spacing = 4
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+      }
+
+      required init(coder: NSCoder) { fatalError("Programmatic IOSOverviewSublistsSection") }
+
+      func update(_ items: [IOSOverviewLinkData]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          var config = UIButton.Configuration.plain()
+          config.title = item.name
+          config.image = UIImage(systemName: item.icon)
+          config.imagePadding = 8
+          config.baseForegroundColor = ListAppearancePalette.color(for: item.colorKey)
+          if let existing = rows[item.id] {
+            existing.configuration = config
+            existing.accessibilityLabel = item.name
+          } else {
+            let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+              self?.onOpen?(item.id)
+            })
+            button.contentHorizontalAlignment = .leading
+            rows[item.id] = button
+          }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for id in ids {
+            if let row = rows[id] { listStack.addArrangedSubview(row) }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class IOSOverviewMilestonesSection: UIStackView {
+      private let heading = UILabel()
+      private let listStack = UIStackView()
+      private var rows = [String: UILabel]()
+      private var order: [String] = []
+      private var lastItems: [Milestone]?
+
+      init() {
+        super.init(frame: .zero)
+        axis = .vertical
+        alignment = .fill
+        spacing = 4
+        heading.text = String(localized: "Milestones")
+        heading.font = HaruTypography.inlineTitle
+        listStack.axis = .vertical
+        listStack.alignment = .fill
+        listStack.spacing = 4
+        addArrangedSubview(heading)
+        addArrangedSubview(listStack)
+      }
+
+      required init(coder: NSCoder) { fatalError("Programmatic IOSOverviewMilestonesSection") }
+
+      func update(_ items: [Milestone]) {
+        guard lastItems != items else { return }
+        lastItems = items
+        let ids = items.map(\.id)
+        let stale = rows.keys.filter { !ids.contains($0) }
+        for id in stale {
+          if let view = rows.removeValue(forKey: id) { view.removeFromSuperview() }
+        }
+        for item in items {
+          let label: UILabel
+          if let existing = rows[item.id] {
+            label = existing
+          } else {
+            label = UILabel()
+            label.font = HaruTypography.body
+            label.textColor = HaruColors.textPrimary
+            label.numberOfLines = 0
+            rows[item.id] = label
+          }
+          if let target = item.target {
+            label.text = "◆ " + item.name + " · "
+              + target.formatted(.dateTime.month(.abbreviated).day())
+          } else {
+            label.text = "◆ " + item.name
+          }
+        }
+        if order != ids {
+          for view in rows.values { view.removeFromSuperview() }
+          for id in ids {
+            if let row = rows[id] { listStack.addArrangedSubview(row) }
+          }
+          order = ids
+        }
+      }
+    }
+
+    private final class IOSOverviewActivitySection: UIStackView {
+      private let heading = UILabel()
+      private let chart = WeeklyActivityChartView()
+      private var lastData: (buckets: [WeeklyActivityBucket], selected: Date?)?
+      var onSelect: ((Date?) -> Void)?
+
+      init() {
+        super.init(frame: .zero)
+        axis = .vertical
+        alignment = .fill
+        spacing = 8
+        heading.text = String(localized: "Activity")
+        heading.font = HaruTypography.inlineTitle
+        chart.heightAnchor.constraint(equalToConstant: 110).isActive = true
+        chart.onSelect = { [weak self] week in self?.onSelect?(week) }
+        addArrangedSubview(heading)
+        addArrangedSubview(chart)
+      }
+
+      required init(coder: NSCoder) { fatalError("Programmatic IOSOverviewActivitySection") }
+
+      func update(buckets: [WeeklyActivityBucket], selectedWeek: Date?) {
+        if lastData?.buckets == buckets, lastData?.selected == selectedWeek { return }
+        lastData = (buckets, selectedWeek)
+        chart.buckets = buckets
+        chart.selectedWeek = selectedWeek
       }
     }
   #endif
@@ -211,10 +1428,6 @@
     private var saveTimer: Task<Void, Never>?
     private var subscription: AnyCancellable?
 
-    private var addingMilestone = false
-    private var newMilestoneName = ""
-    private var newMilestoneHasTarget = false
-    private var newMilestoneTarget = Date()
     private var selectedActivityWeek: Date?
 
     private var liveList: CollectionRecord {
@@ -271,6 +1484,7 @@
       mutate(&next)
       updated.planning = next
       _ = w.saveGroup(updated)
+      refresh(force: true)
     }
 
     private func scheduleDescriptionSave() {
@@ -302,23 +1516,31 @@
       self.draftText = nil
     }
 
-    private func commitMilestone() {
-      let trimmed = newMilestoneName.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { return }
-      updatePlan {
-        $0.milestones.append(
-          Milestone(name: trimmed, target: newMilestoneHasTarget ? newMilestoneTarget : nil)
-        )
-      }
-      newMilestoneName = ""
-      addingMilestone = false
-    }
-
     #if os(macOS)
       private let scrollView = NSScrollView()
       private let contentStack = NSStackView()
       private let dynamicStack = NSStackView()
       private var descriptionView: DraftWritingView?
+      private let metricsSection = OverviewMetricsSection()
+      private let habitsSection = OverviewHabitsSection()
+      private let sublistsSection = OverviewSublistsSection()
+      private let milestonesSection = OverviewMilestonesSection()
+      private let estimatesSection = OverviewEstimatesSection()
+      private let activitySection = OverviewActivitySection()
+      private let dependenciesSection = OverviewDependenciesSection()
+      private let notesSection = OverviewLinkedNotesSection()
+      private lazy var addButton = HaruButton(
+        String(localized: "Add to overview"),
+        systemImage: "plus",
+        variant: .ghost,
+        scale: .compact
+      ) { [weak self] in
+        self?.showAddMenu()
+      }
+      private var addPanel: BoardPanel?
+      private var lastCatalog: UUID?
+      private var lastLibrary: UUID?
+      private var refreshScheduled = false
 
       override var isFlipped: Bool { true }
 
@@ -327,10 +1549,10 @@
         self.project = project
         super.init(frame: .zero)
         setupMac()
-        subscription = w.objectWillChange
-          .receive(on: DispatchQueue.main)
-          .sink { [weak self] _ in self?.refreshMacSections() }
-        refreshMacSections()
+        subscription = w.objectWillChange.sink { [weak self] _ in
+          self?.scheduleRefresh()
+        }
+        refresh(force: true)
       }
 
       required init?(coder: NSCoder) { fatalError("Programmatic ProjectOverviewCanvas") }
@@ -340,7 +1562,13 @@
       }
 
       override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { saveDescription() }
+        if newWindow == nil {
+          saveTimer?.cancel()
+          saveTimer = nil
+          saveDescription()
+          addPanel?.close()
+          addPanel = nil
+        }
         super.viewWillMove(toWindow: newWindow)
       }
 
@@ -406,444 +1634,214 @@
         dynamicStack.orientation = .vertical
         dynamicStack.alignment = .leading
         dynamicStack.spacing = 24
+        dynamicStack.detachesHiddenViews = true
+        dynamicStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.addArrangedSubview(dynamicStack)
         dynamicStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+
+        habitsSection.onOpen = { [weak self] id in
+          guard let self, let habit = self.w.catalog.activeGroup(id) else { return }
+          self.w.openHabit(habit)
+        }
+        sublistsSection.onOpen = { [weak self] id in
+          self?.w.browse(group: id)
+        }
+        milestonesSection.onRemove = { [weak self] id in
+          self?.updatePlan { $0.milestones.removeAll { $0.id == id } }
+        }
+        milestonesSection.onCommit = { [weak self] name, target in
+          self?.updatePlan {
+            $0.milestones.append(Milestone(name: name, target: target))
+          }
+        }
+        milestonesSection.onEditingChanged = { [weak self] in
+          self?.updateMilestoneVisibility()
+        }
+        activitySection.onSelect = { [weak self] week in
+          guard let self else { return }
+          self.selectedActivityWeek = week
+          self.refresh(force: true)
+        }
+        dependenciesSection.onOpen = { [weak self] id in
+          self?.w.browse(group: id)
+        }
+        dependenciesSection.onRemove = { [weak self] id in
+          self?.updatePlan { $0.requires.removeAll { $0 == id } }
+        }
+
+        let sections: [NSView] = [
+          metricsSection, habitsSection, sublistsSection, milestonesSection,
+          estimatesSection, activitySection, dependenciesSection, notesSection,
+        ]
+        for section in sections {
+          section.isHidden = true
+          dynamicStack.addArrangedSubview(section)
+          section.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
+        }
+        dynamicStack.addArrangedSubview(addButton)
       }
 
-      private func refreshMacSections() {
-        dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+          self?.refreshScheduled = false
+          self?.refresh()
+        }
+      }
 
+      private func refresh(force: Bool = false) {
+        let catalog = w.catalogRevision
+        let library = w.libraryRevision
+        guard force || lastCatalog != catalog || lastLibrary != library else { return }
+        lastCatalog = catalog
+        lastLibrary = library
+        updateSections()
+      }
+
+      private func updateMilestoneVisibility() {
+        milestonesSection.isHidden = plan.milestones.isEmpty && !milestonesSection.isEditing
+      }
+
+      private func updateSections() {
         let currentPlan = plan
         let currentSummary = summary
 
-        // Metrics
-        if currentSummary.totalCount > 0 || currentPlan.target != nil {
-          let sec = makeMetricsSectionMac(summary: currentSummary, plan: currentPlan)
-          dynamicStack.addArrangedSubview(sec)
-          sec.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
-        }
-
-        // Related habits
-        let habits = w.catalog.groups(.habit).filter { $0.habit?.listID == project.id && $0.habit?.stopped != true }
-        if !habits.isEmpty {
-          let sec = NSStackView()
-          sec.orientation = .vertical
-          sec.alignment = .leading
-          sec.spacing = 6
-          let heading = NSTextField(labelWithString: String(localized: "Related habits"))
-          heading.font = .systemFont(ofSize: 13.5, weight: .semibold)
-          sec.addArrangedSubview(heading)
-          for habit in habits {
-            let btn = BoardButton(habit.name, symbol: "repeat.circle") { [weak w] in w?.openHabit(habit) }
-            btn.font = HaruTypography.compactControl
-            sec.addArrangedSubview(btn)
-          }
-          dynamicStack.addArrangedSubview(sec)
-        }
-
-        // Sublists
-        let children = immediateChildren
-        if !children.isEmpty {
-          let sec = makeSublistsSectionMac(children)
-          dynamicStack.addArrangedSubview(sec)
-          sec.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
-        }
-
-        // Milestones
-        if !currentPlan.milestones.isEmpty || addingMilestone {
-          let sec = makeMilestonesSectionMac(currentPlan)
-          dynamicStack.addArrangedSubview(sec)
-          sec.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
-        }
-
-        // Estimates
-        if currentSummary.estimatedOpenCount > 0 || currentSummary.openEffort > 0 || currentSummary.completedEffort > 0 {
-          let sec = makeEstimatesSectionMac(currentSummary)
-          dynamicStack.addArrangedSubview(sec)
-        }
-
-        // Weekly activity
-        let activity = weeklyActivity
-        if !activity.isEmpty {
-          let sec = makeActivitySectionMac(activity)
-          dynamicStack.addArrangedSubview(sec)
-          sec.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
-        }
-
-        // Dependencies
-        let deps = dependencyLists
-        if !deps.isEmpty {
-          let sec = makeDependenciesSectionMac(deps)
-          dynamicStack.addArrangedSubview(sec)
-          sec.widthAnchor.constraint(equalTo: dynamicStack.widthAnchor).isActive = true
-        }
-
-        // Linked notes
-        if !currentPlan.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-          let sec = NSStackView()
-          sec.orientation = .vertical
-          sec.alignment = .leading
-          sec.spacing = 6
-          let heading = NSTextField(labelWithString: String(localized: "Linked notes"))
-          heading.font = .systemFont(ofSize: 13, weight: .semibold)
-          let noteRow = NSStackView()
-          noteRow.orientation = .horizontal
-          noteRow.spacing = 8
-          let icon = NSImageView()
-          icon.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
-          icon.contentTintColor = HaruColors.textSecondary
-          let lbl = NSTextField(wrappingLabelWithString: currentPlan.note)
-          lbl.font = HaruTypography.body
-          noteRow.addArrangedSubview(icon)
-          noteRow.addArrangedSubview(lbl)
-          sec.addArrangedSubview(heading)
-          sec.addArrangedSubview(noteRow)
-          dynamicStack.addArrangedSubview(sec)
-        }
-
-        // Contextual Add button
-        let addBtn = DesktopButton("plus", label: String(localized: "Add to overview"), tint: HaruColors.textSecondary) {}
-        addBtn.title = String(localized: "Add to overview")
-        addBtn.imagePosition = .imageLeading
-        addBtn.run = { [weak self, weak addBtn] in
-          guard let self, let addBtn else { return }
-          addBtn.presentActions { menu in
-            menu.add(String(localized: "Milestone"), "diamond") {
-              self.newMilestoneName = ""
-              self.newMilestoneHasTarget = false
-              self.addingMilestone = true
-              self.refreshMacSections()
-            }
-            for dep in self.availableDependencies {
-              menu.add(String(localized: "Dependency: \(dep.name)"), "arrow.triangle.branch") {
-                self.updatePlan { $0.requires.append(dep.id) }
-              }
-            }
-            if self.plan.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-              menu.add(String(localized: "Description"), "text.alignleft") {
-                self.window?.makeFirstResponder(self.editor.owner.view)
-              }
-            }
-            menu.separator()
-            menu.add(String(localized: "List settings…"), "gearshape") {
-              self.w.listSettingsTarget = self.liveList
-            }
-          }
-        }
-        dynamicStack.addArrangedSubview(addBtn)
-      }
-
-      private func makeMetricColumn(_ title: String, value: String, secondary: Bool = false) -> NSView {
-        let col = NSStackView()
-        col.orientation = .vertical
-        col.alignment = .leading
-        col.spacing = 2
-        let cap = NSTextField(labelWithString: title)
-        cap.font = HaruTypography.supporting
-        cap.textColor = HaruColors.textSecondary
-        let val = NSTextField(labelWithString: value)
-        val.font = .monospacedDigitSystemFont(ofSize: secondary ? 16 : 20, weight: secondary ? .medium : .semibold)
-        val.textColor = secondary ? HaruColors.textSecondary : HaruColors.textPrimary
-        col.addArrangedSubview(cap)
-        col.addArrangedSubview(val)
-        return col
-      }
-
-      private func makeMetricsSectionMac(summary: TaskList.ListSummary, plan: ProjectPlan) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 12
-
-        let numbers = NSStackView()
-        numbers.orientation = .horizontal
-        numbers.spacing = 32
-        if summary.totalCount > 0 {
-          numbers.addArrangedSubview(makeMetricColumn(String(localized: "Completed"), value: "\(summary.completedCount) / \(summary.totalCount)"))
-          numbers.addArrangedSubview(makeMetricColumn(String(localized: "Open tasks"), value: "\(summary.openCount)"))
-        }
-        if let target = plan.target {
-          numbers.addArrangedSubview(makeMetricColumn(String(localized: "Target"), value: target.formatted(.dateTime.month(.abbreviated).day())))
-        } else if let derived = summary.derivedTarget {
-          numbers.addArrangedSubview(makeMetricColumn(String(localized: "Latest scheduled"), value: derived.formatted(.dateTime.month(.abbreviated).day()), secondary: true))
-        }
-        sec.addArrangedSubview(numbers)
-
-        if let progress = summary.progress {
-          let bar = NSProgressIndicator()
-          bar.style = .bar
-          bar.isIndeterminate = false
-          bar.minValue = 0
-          bar.maxValue = 1
-          bar.doubleValue = progress
-          bar.widthAnchor.constraint(equalToConstant: 420).isActive = true
-          sec.addArrangedSubview(bar)
-        }
-
-        if !summary.childHealthCounts.isEmpty {
-          let healthRow = NSStackView()
-          healthRow.orientation = .horizontal
-          healthRow.spacing = 12
-          for key in ProjectPlan.healths {
-            if let count = summary.childHealthCounts[key], count > 0 {
-              let dot = NSView()
-              dot.wantsLayer = true
-              dot.layer?.cornerRadius = 3
-              dot.layer?.backgroundColor = (key == "Off track" ? HaruColors.statusOverdue
-                : key == "At risk" ? HaruColors.statusWaiting : Kind.tasks.tint).cgColor
-              dot.widthAnchor.constraint(equalToConstant: 6).isActive = true
-              dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
-              let lbl = NSTextField(labelWithString: "\(count) \(key.lowercased())")
-              lbl.font = HaruTypography.supporting
-              lbl.textColor = HaruColors.textSecondary
-              let pair = NSStackView(views: [dot, lbl])
-              pair.orientation = .horizontal
-              pair.alignment = .centerY
-              pair.spacing = 5
-              healthRow.addArrangedSubview(pair)
-            }
-          }
-          sec.addArrangedSubview(healthRow)
-        }
-        return sec
-      }
-
-      private func makeSublistsSectionMac(_ children: [CollectionRecord]) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 8
-        let heading = NSTextField(labelWithString: String(localized: "Sublists"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        sec.addArrangedSubview(heading)
-
-        for child in children {
-          let childSummary = w.listSummary(for: child.id, includeDescendants: true)
-          let row = NSStackView()
-          row.orientation = .horizontal
-          row.alignment = .centerY
-          row.spacing = 10
-          let btn = BoardButton(child.name, symbol: child.listIconName) { [weak w] in w?.browse(group: child.id) }
-          btn.contentTintColor = child.listTintColor
-          btn.font = HaruTypography.compactControl
-          let spacer = NSView()
-          spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-          row.addArrangedSubview(btn)
-          row.addArrangedSubview(spacer)
-          if let progress = childSummary.progress {
-            let bar = NSProgressIndicator()
-            bar.style = .bar
-            bar.isIndeterminate = false
-            bar.minValue = 0
-            bar.maxValue = 1
-            bar.doubleValue = progress
-            bar.widthAnchor.constraint(equalToConstant: 90).isActive = true
-            let cnt = NSTextField(labelWithString: "\(childSummary.completedCount)/\(childSummary.totalCount)")
-            cnt.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-            cnt.textColor = HaruColors.textSecondary
-            row.addArrangedSubview(bar)
-            row.addArrangedSubview(cnt)
-          }
-          sec.addArrangedSubview(row)
-          row.widthAnchor.constraint(equalTo: sec.widthAnchor).isActive = true
-        }
-        return sec
-      }
-
-      private func makeMilestonesSectionMac(_ plan: ProjectPlan) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 8
-        let heading = NSTextField(labelWithString: String(localized: "Milestones"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        sec.addArrangedSubview(heading)
-
-        for milestone in plan.milestones {
-          let row = NSStackView()
-          row.orientation = .horizontal
-          row.alignment = .centerY
-          row.spacing = 8
-          let icon = NSImageView()
-          icon.image = NSImage(systemSymbolName: "diamond", accessibilityDescription: nil)
-          icon.contentTintColor = Kind.tasks.tint
-          let name = NSTextField(labelWithString: milestone.name)
-          name.font = HaruTypography.compactControl
-          let spacer = NSView()
-          spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-          row.addArrangedSubview(icon)
-          row.addArrangedSubview(name)
-          row.addArrangedSubview(spacer)
-          if let counts = w.plan.milestones?[milestone.id], counts.count == 2, counts[1] > 0 {
-            let cnt = NSTextField(labelWithString: "\(counts[0])/\(counts[1])")
-            cnt.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-            cnt.textColor = HaruColors.textSecondary
-            row.addArrangedSubview(cnt)
-          }
-          if let target = milestone.target {
-            let dt = NSTextField(labelWithString: target.formatted(.dateTime.month(.abbreviated).day()))
-            dt.font = HaruTypography.supporting
-            dt.textColor = HaruColors.textSecondary
-            row.addArrangedSubview(dt)
-          }
-          let remove = BoardButton("", symbol: "xmark") { [weak self] in
-            self?.updatePlan { $0.milestones.removeAll { $0.id == milestone.id } }
-          }
-          remove.contentTintColor = HaruColors.textTertiary
-          remove.setAccessibilityLabel(String(localized: "Remove milestone \(milestone.name)"))
-          row.addArrangedSubview(remove)
-          sec.addArrangedSubview(row)
-          row.widthAnchor.constraint(equalTo: sec.widthAnchor).isActive = true
-        }
-
-        if addingMilestone {
-          let formRow = NSStackView()
-          formRow.orientation = .horizontal
-          formRow.alignment = .centerY
-          formRow.spacing = 8
-          let tf = NSTextField(string: newMilestoneName)
-          tf.placeholderString = String(localized: "Milestone name")
-          tf.bezelStyle = .roundedBezel
-          tf.font = HaruTypography.input
-          let picker = NSDatePicker()
-          picker.datePickerStyle = .textField
-          picker.datePickerElements = .yearMonthDay
-          picker.dateValue = newMilestoneTarget
-          picker.isHidden = !newMilestoneHasTarget
-          let dateToggle = BoardButton(newMilestoneHasTarget ? String(localized: "Date ✓") : String(localized: "Date")) { [weak self] in
-            guard let self else { return }
-            self.newMilestoneName = tf.stringValue
-            self.newMilestoneHasTarget.toggle()
-            self.refreshMacSections()
-          }
-          let addBtn = BoardButton(String(localized: "Add")) { [weak self] in
-            guard let self else { return }
-            self.newMilestoneName = tf.stringValue
-            self.newMilestoneTarget = picker.dateValue
-            self.commitMilestone()
-            self.refreshMacSections()
-          }
-          addBtn.bezelStyle = .rounded
-          addBtn.isBordered = true
-          addBtn.bezelColor = HaruColors.primaryAction
-          addBtn.contentTintColor = HaruColors.onPrimaryAction
-          let cancelBtn = BoardButton(String(localized: "Cancel")) { [weak self] in
-            self?.addingMilestone = false
-            self?.refreshMacSections()
-          }
-          formRow.addArrangedSubview(tf)
-          formRow.addArrangedSubview(dateToggle)
-          formRow.addArrangedSubview(picker)
-          formRow.addArrangedSubview(addBtn)
-          formRow.addArrangedSubview(cancelBtn)
-          sec.addArrangedSubview(formRow)
-          formRow.widthAnchor.constraint(equalTo: sec.widthAnchor).isActive = true
-        }
-        return sec
-      }
-
-      private func makeEstimatesSectionMac(_ summary: TaskList.ListSummary) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 6
-        let heading = NSTextField(labelWithString: String(localized: "Estimates"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        sec.addArrangedSubview(heading)
-
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 20
-        if summary.estimatedOpenCount > 0 {
-          let h = summary.openDuration / 60
-          let m = summary.openDuration % 60
-          let formatted = h > 0 ? "\(h)h \(m)m" : "\(m)m"
-          row.addArrangedSubview(makeMetricColumn(String(localized: "Open duration"), value: formatted, secondary: true))
-        }
-        if summary.openEffort > 0 || summary.completedEffort > 0 {
-          row.addArrangedSubview(makeMetricColumn(
-            String(localized: "Effort"),
-            value: "\(summary.completedEffort) / \(summary.completedEffort + summary.openEffort) pts",
-            secondary: true
+        metricsSection.isHidden = !(currentSummary.totalCount > 0 || currentPlan.target != nil)
+        if !metricsSection.isHidden {
+          metricsSection.update(OverviewMetricsData(
+            completedCount: currentSummary.completedCount,
+            totalCount: currentSummary.totalCount,
+            openCount: currentSummary.openCount,
+            progress: currentSummary.progress,
+            target: currentPlan.target,
+            derivedTarget: currentSummary.derivedTarget,
+            childHealthCounts: currentSummary.childHealthCounts
           ))
         }
-        if summary.unestimatedOpenCount > 0 {
-          row.addArrangedSubview(makeMetricColumn(String(localized: "Unestimated"), value: "\(summary.unestimatedOpenCount) open", secondary: true))
+
+        let habits = w.catalog.groups(.habit).filter {
+          $0.habit?.listID == project.id && $0.habit?.stopped != true
+        }.map {
+          OverviewLinkData(id: $0.id, name: $0.name, icon: "repeat.circle", colorKey: $0.color)
         }
-        sec.addArrangedSubview(row)
-        return sec
-      }
+        habitsSection.isHidden = habits.isEmpty
+        if !habits.isEmpty { habitsSection.update(habits) }
 
-      private func makeActivitySectionMac(_ activity: [WeeklyActivityBucket]) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 8
-        let heading = NSTextField(labelWithString: String(localized: "Activity"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        let selected = activity.first { bucket in
-          guard let selectedActivityWeek else { return false }
-          return Calendar.current.isDate(bucket.weekStart, equalTo: selectedActivityWeek, toGranularity: .weekOfYear)
+        let children = immediateChildren.map { child -> OverviewSublistData in
+          let childSummary = w.listSummary(for: child.id, includeDescendants: true)
+          let childPlan = child.planning
+          return OverviewSublistData(
+            id: child.id,
+            name: child.name,
+            icon: child.listIconName,
+            colorKey: child.color,
+            health: childPlan?.health.flatMap { $0.isEmpty ? nil : $0 },
+            progress: childSummary.progress,
+            completed: childSummary.completedCount,
+            total: childSummary.totalCount
+          )
         }
-        let subtitleText = selected.map {
-          String(localized: "Week of \($0.weekStart.formatted(.dateTime.month().day())) · \($0.completed) completed")
-        } ?? String(localized: "Tasks completed over the last eight weeks")
-        let sub = NSTextField(labelWithString: subtitleText)
-        sub.font = HaruTypography.supporting
-        sub.textColor = HaruColors.textSecondary
+        sublistsSection.isHidden = children.isEmpty
+        if !children.isEmpty { sublistsSection.update(children) }
 
-        let chart = WeeklyActivityChartView()
-        chart.buckets = activity
-        chart.selectedWeek = selectedActivityWeek
-        chart.onSelect = { [weak self] week in
-          self?.selectedActivityWeek = week
-          self?.refreshMacSections()
-        }
-        chart.widthAnchor.constraint(equalToConstant: 460).isActive = true
-        chart.heightAnchor.constraint(equalToConstant: 110).isActive = true
-
-        sec.addArrangedSubview(heading)
-        sec.addArrangedSubview(sub)
-        sec.addArrangedSubview(chart)
-        return sec
-      }
-
-      private func makeDependenciesSectionMac(_ deps: [CollectionRecord]) -> NSView {
-        let sec = NSStackView()
-        sec.orientation = .vertical
-        sec.alignment = .leading
-        sec.spacing = 6
-        let heading = NSTextField(labelWithString: String(localized: "Dependencies"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        sec.addArrangedSubview(heading)
-
-        for dep in deps {
-          let row = NSStackView()
-          row.orientation = .horizontal
-          row.alignment = .centerY
-          row.spacing = 8
-          let btn = BoardButton(dep.name, symbol: dep.listIconName) { [weak w] in w?.browse(group: dep.id) }
-          btn.contentTintColor = dep.listTintColor
-          btn.font = HaruTypography.compactControl
-          let spacer = NSView()
-          spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-          let remove = BoardButton("", symbol: "xmark") { [weak self] in
-            self?.updatePlan { $0.requires.removeAll { $0 == dep.id } }
+        let milestones = currentPlan.milestones.map { milestone -> OverviewMilestoneData in
+          let counts = w.plan.milestones?[milestone.id]
+          if let counts, counts.count == 2, counts[1] > 0 {
+            return OverviewMilestoneData(milestone: milestone, completed: counts[0], total: counts[1])
           }
-          remove.contentTintColor = HaruColors.textTertiary
-          row.addArrangedSubview(btn)
-          row.addArrangedSubview(spacer)
-          row.addArrangedSubview(remove)
-          sec.addArrangedSubview(row)
-          row.widthAnchor.constraint(equalTo: sec.widthAnchor).isActive = true
+          return OverviewMilestoneData(milestone: milestone, completed: nil, total: nil)
         }
-        return sec
+        milestonesSection.update(milestones)
+        updateMilestoneVisibility()
+
+        let estimates = OverviewEstimatesData(
+          estimatedOpenCount: currentSummary.estimatedOpenCount,
+          openDuration: currentSummary.openDuration,
+          openEffort: currentSummary.openEffort,
+          completedEffort: currentSummary.completedEffort,
+          unestimatedOpenCount: currentSummary.unestimatedOpenCount
+        )
+        estimatesSection.isHidden = !(
+          currentSummary.estimatedOpenCount > 0 || currentSummary.openEffort > 0
+            || currentSummary.completedEffort > 0
+        )
+        if !estimatesSection.isHidden { estimatesSection.update(estimates) }
+
+        let weekly = weeklyActivity
+        activitySection.isHidden = weekly.isEmpty
+        if !weekly.isEmpty {
+          activitySection.update(OverviewActivityData(
+            buckets: weekly, selectedWeek: selectedActivityWeek))
+        }
+
+        let dependencies = dependencyLists.map {
+          OverviewLinkData(id: $0.id, name: $0.name, icon: $0.listIconName, colorKey: $0.color)
+        }
+        dependenciesSection.isHidden = dependencies.isEmpty
+        if !dependencies.isEmpty { dependenciesSection.update(dependencies) }
+
+        let note = currentPlan.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        notesSection.isHidden = note.isEmpty
+        if !note.isEmpty { notesSection.update(note: currentPlan.note) }
       }
 
+      private func showAddMenu() {
+        guard addButton.window != nil else { return }
+        var actions: [BoardAction] = [
+          BoardAction(String(localized: "Milestone"), "diamond") { [weak self] in
+            self?.milestonesSection.beginAdding()
+          }
+        ]
+        let available = availableDependencies
+        if !available.isEmpty {
+          actions.append(BoardAction(
+            String(localized: "Dependency"),
+            "arrow.triangle.branch",
+            children: available.map { dep in
+              BoardAction(dep.name, dep.listIconName, symbolTint: dep.listTintColor) { [weak self] in
+                self?.updatePlan { $0.requires.append(dep.id) }
+              }
+            }
+          ))
+        }
+        if plan.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          actions.append(BoardAction(String(localized: "Description"), "text.alignleft") { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.editor.owner.view)
+          })
+        }
+        actions.append(BoardAction(String(localized: "List settings…"), "gearshape") { [weak self] in
+          guard let self else { return }
+          self.w.listSettingsTarget = self.liveList
+        })
+        addPanel?.close()
+        let panel = BoardPanel(actions: actions, width: 260)
+        addPanel = panel
+        panel.closed = { [weak self] in self?.addPanel = nil }
+        panel.show(from: addButton, rect: addButton.bounds)
+      }
     #else
       private let scrollView = UIScrollView()
       private let contentStack = UIStackView()
       private let dynamicStack = UIStackView()
+      private let metricsSection = IOSOverviewMetricsSection()
+      private let sublistsSection = IOSOverviewSublistsSection()
+      private let milestonesSection = IOSOverviewMilestonesSection()
+      private let activitySection = IOSOverviewActivitySection()
+      private lazy var settingsButton: UIButton = {
+        let button = UIButton(type: .system, primaryAction: UIAction(
+          title: String(localized: "List settings…")
+        ) { [weak self] _ in
+          guard let self else { return }
+          self.w.listSettingsTarget = self.liveList
+        })
+        button.contentHorizontalAlignment = .leading
+        return button
+      }()
+      private var lastCatalog: UUID?
+      private var lastLibrary: UUID?
+      private var refreshScheduled = false
 
       init(w: TaskList, project: CollectionRecord) {
         self.w = w
@@ -901,99 +1899,76 @@
         dynamicStack.spacing = 18
         contentStack.addArrangedSubview(dynamicStack)
 
-        subscription = w.objectWillChange
-          .receive(on: DispatchQueue.main)
-          .sink { [weak self] _ in self?.refreshIOSSections() }
-        refreshIOSSections()
+        sublistsSection.onOpen = { [weak self] id in self?.w.browse(group: id) }
+        activitySection.onSelect = { [weak self] week in
+          guard let self else { return }
+          self.selectedActivityWeek = week
+          self.refresh(force: true)
+        }
+        for section in [metricsSection, sublistsSection, milestonesSection, activitySection] as [UIView] {
+          section.isHidden = true
+          dynamicStack.addArrangedSubview(section)
+        }
+        dynamicStack.addArrangedSubview(settingsButton)
+        subscription = w.objectWillChange.sink { [weak self] _ in
+          self?.scheduleIOSRefresh()
+        }
+        refresh(force: true)
       }
 
       override func viewWillDisappear(_ animated: Bool) {
+        saveTimer?.cancel()
+        saveTimer = nil
         super.viewWillDisappear(animated)
         saveDescription()
       }
 
-      private func refreshIOSSections() {
-        dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      private func scheduleIOSRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+          self?.refreshScheduled = false
+          self?.refresh()
+        }
+      }
+
+      private func refresh(force: Bool = false) {
+        let catalog = w.catalogRevision
+        let library = w.libraryRevision
+        guard force || catalog != lastCatalog || library != lastLibrary else { return }
+        lastCatalog = catalog
+        lastLibrary = library
         let currentPlan = plan
         let currentSummary = summary
 
-        if currentSummary.totalCount > 0 || currentPlan.target != nil {
-          let lbl = UILabel()
-          lbl.numberOfLines = 0
-          lbl.font = HaruTypography.body
-          lbl.textColor = HaruColors.textPrimary
-          var parts = [String]()
-          if currentSummary.totalCount > 0 {
-            parts.append(String(localized: "Completed: \(currentSummary.completedCount)/\(currentSummary.totalCount)"))
-            parts.append(String(localized: "Open: \(currentSummary.openCount)"))
-          }
-          if let target = currentPlan.target {
-            parts.append(String(localized: "Target: \(target.formatted(.dateTime.month(.abbreviated).day()))"))
-          }
-          lbl.text = parts.joined(separator: " · ")
-          dynamicStack.addArrangedSubview(lbl)
-          if let progress = currentSummary.progress {
-            let bar = UIProgressView(progressViewStyle: .default)
-            bar.progress = Float(progress)
-            bar.tintColor = Kind.tasks.tint
-            dynamicStack.addArrangedSubview(bar)
-          }
+        metricsSection.isHidden = !(currentSummary.totalCount > 0 || currentPlan.target != nil)
+        if !metricsSection.isHidden {
+          metricsSection.update(IOSOverviewMetricsData(
+            completedCount: currentSummary.completedCount,
+            totalCount: currentSummary.totalCount,
+            openCount: currentSummary.openCount,
+            progress: currentSummary.progress,
+            target: currentPlan.target
+          ))
         }
 
-        let children = immediateChildren
-        if !children.isEmpty {
-          let h = UILabel()
-          h.text = String(localized: "Sublists")
-          h.font = HaruTypography.inlineTitle
-          dynamicStack.addArrangedSubview(h)
-          for child in children {
-            var config = UIButton.Configuration.plain()
-            config.title = child.name
-            config.image = UIImage(systemName: child.listIconName)
-            config.imagePadding = 8
-            config.baseForegroundColor = child.listTintColor
-            let btn = UIButton(configuration: config, primaryAction: UIAction { [weak w] _ in w?.browse(group: child.id) })
-            btn.contentHorizontalAlignment = .leading
-            dynamicStack.addArrangedSubview(btn)
-          }
+        let children = immediateChildren.map {
+          IOSOverviewLinkData(
+            id: $0.id, name: $0.name, icon: $0.listIconName, colorKey: $0.color)
         }
+        sublistsSection.isHidden = children.isEmpty
+        if !children.isEmpty { sublistsSection.update(children) }
 
+        milestonesSection.isHidden = currentPlan.milestones.isEmpty
         if !currentPlan.milestones.isEmpty {
-          let h = UILabel()
-          h.text = String(localized: "Milestones")
-          h.font = HaruTypography.inlineTitle
-          dynamicStack.addArrangedSubview(h)
-          for milestone in currentPlan.milestones {
-            let lbl = UILabel()
-            lbl.text = "◆ " + milestone.name
-            lbl.font = HaruTypography.body
-            dynamicStack.addArrangedSubview(lbl)
-          }
+          milestonesSection.update(currentPlan.milestones)
         }
 
         let activity = weeklyActivity
+        activitySection.isHidden = activity.isEmpty
         if !activity.isEmpty {
-          let h = UILabel()
-          h.text = String(localized: "Activity")
-          h.font = HaruTypography.inlineTitle
-          dynamicStack.addArrangedSubview(h)
-          let chart = WeeklyActivityChartView()
-          chart.buckets = activity
-          chart.selectedWeek = selectedActivityWeek
-          chart.onSelect = { [weak self] wk in
-            self?.selectedActivityWeek = wk
-            self?.refreshIOSSections()
-          }
-          chart.heightAnchor.constraint(equalToConstant: 110).isActive = true
-          dynamicStack.addArrangedSubview(chart)
+          activitySection.update(buckets: activity, selectedWeek: selectedActivityWeek)
         }
-
-        let settingsBtn = UIButton(type: .system, primaryAction: UIAction(title: String(localized: "List settings…")) { [weak self] _ in
-          guard let self else { return }
-          self.w.listSettingsTarget = self.liveList
-        })
-        settingsBtn.contentHorizontalAlignment = .leading
-        dynamicStack.addArrangedSubview(settingsBtn)
       }
     #endif
   }

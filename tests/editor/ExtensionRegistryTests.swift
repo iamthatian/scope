@@ -52,7 +52,7 @@ enum ExtensionRegistryTests {
         check(standard, "~~~ swift ", "\n", key: "fence", payload: "swift")
         check(standard, "#######", " ")
         check(standard, "```bad`", "\n")
-        precondition(BlockSchema.spec(for: .code).exitsOnDoubleReturn)
+        precondition(BlockSchema.spec(for: .code).returnPolicy == .source(exitAfterTrailingBreaks: 2))
 
         var registry = ExtensionRegistry()
         let disabled = EditorProjection(extensions: registry)

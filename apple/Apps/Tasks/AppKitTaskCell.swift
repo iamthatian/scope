@@ -67,6 +67,8 @@ struct TaskRowLayoutSnapshot: Equatable {
   private var focus: Target?
   private var field: NSTextField?
   private var panel: BoardPanel?
+  private var menuPanel: BoardPanel?
+  private var menuGeneration = 0
   private var panelTarget: Target?
   private var timer: Timer?
   private var lastBackingSize: CGSize = .zero
@@ -281,6 +283,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   func configure(_ w: TaskList, row: Todo, section: TaskSection, properties: Set<TaskPropertyKey>,
     compactSubtasks: Bool = false, flatView: Bool = false,
     width: CGFloat, artwork: Artwork, style: TaskCellStyle) {
+    dismissMenu()
     let sameTask = task == row.id && model === w
     let nextState = TaskCellState(w, row)
     // A child's completion can change the count without changing this row.
@@ -430,9 +433,10 @@ struct TaskRowLayoutSnapshot: Equatable {
   private func rebuild() {
     guard let w = model, let row = slot else { return }
     let key = row.id.uuidString
-    let maxDepth = max(0, Int((width - 228) / TaskRowMetrics.indentation))
+    let isCompact = sidebarOwner != nil
+    let leading = TaskLeadingLayout(showsPriority: properties.contains(.priority), compact: isCompact)
+    let maxDepth = max(0, Int((width - (isCompact ? 176 : 228)) / TaskRowMetrics.indentation))
     let depth = flatView ? 0 : min(maxDepth, TaskRowMetrics.clampedDepth(w.plan.depth[key] ?? 0))
-    let leading = TaskLeadingLayout(showsPriority: properties.contains(.priority))
     let identifier = properties.contains(.identifier) ? w.catalog.identifier(for: row, inList: true) : nil
     let children = w.plan.children?[key]
     let editing = w.editingRowID == row.id
@@ -446,7 +450,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     // 1. Structural leading controls: selection, priority, lifecycle.
     if !row.trashed {
       parts.append(Part(target: .select,
-        frame: rect(TaskRowMetrics.rowLeading, TaskRowMetrics.selectionLane, 24), name: "",
+        frame: rect(leading.rowLeading, leading.selectionLane, 24), name: "",
         appearance: .glyph, interaction: .selection, cacheable: true, enabled: false))
     }
     if !row.trashed && leading.showsPriority {
@@ -466,10 +470,10 @@ struct TaskRowLayoutSnapshot: Equatable {
         cacheable: true, hint: action))
     }
     var x = row.trashed
-      ? (TaskRowMetrics.rowLeading + TaskRowMetrics.selectionLane + CGFloat(depth) * TaskRowMetrics.indentation)
+      ? leading.outlineX(depth: depth)
       : leading.contentX(depth: depth)
 
-    let right = max(0, width - 24)
+    let right = max(0, width - leading.trailingInset)
     var trailingRight = right
     let lane = w.isHistory ? CGFloat(66) : properties.contains(.created) ? style.createdLane(width: width) : 0
     if lane == 0, !row.trashed, properties.contains(.created), let date = row.created {
@@ -1256,8 +1260,8 @@ struct TaskRowLayoutSnapshot: Equatable {
         .map(\.frame.maxX)
         .max() {
         let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-        paintedWidth = max(ceil(maxPartX + 12),
-          ceil(TaskRowMetrics.titleX(depth: depth, showsPriority: properties.contains(.priority))))
+        let leading = TaskLeadingLayout(showsPriority: properties.contains(.priority), compact: sidebarOwner != nil)
+        paintedWidth = max(ceil(maxPartX + 12), ceil(leading.contentX(depth: depth)))
       }
     }
     if !updateTaskBacking(scale: style.scale, paintedWidth: paintedWidth, paint: {
@@ -1853,7 +1857,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private func showMenu(at point: CGPoint) {
-    guard sidebarOwner == nil, let w = model, let row = slot else { return }
+    guard sidebarOwner == nil, let w = model, let row = slot, window != nil else { return }
     guard style.interactive, !Privacy.shared.locked else { return }
     clearHover()
     dismissPanel()
@@ -1889,12 +1893,20 @@ struct TaskRowLayoutSnapshot: Equatable {
       }
       actions.insert(contentsOf: extras, at: 1)
     }
-    let menu = TaskMenuItem.menu(actions) { [weak self] key in
-      guard let self, self.task == row.id else { return }
-      let commands = BoardCommands(w: w, row: row, targets: targets)
-      self.present(commands.editor(key), .background, CGRect(origin: point, size: CGSize(width: 1, height: 1)))
-    }
-    menu.popUp(positioning: nil, at: point, in: self)
+    let commands = BoardCommands(w: w, row: row, targets: targets)
+    menuGeneration &+= 1
+    let generation = menuGeneration
+    menuPanel = BoardPanel.presentContextMenu(actions, at: point, in: self,
+      edit: { [weak self] key in
+        let editor = commands.editor(key)
+        self?.menuPanel = editor
+        return editor
+      },
+      onClose: { [weak self] in
+        guard let self, self.menuGeneration == generation else { return }
+        self.menuPanel = nil
+        self.refreshHover()
+      })
   }
 
   private func present(_ next: BoardPanel, _ target: Target, _ rect: CGRect) {
@@ -1911,7 +1923,16 @@ struct TaskRowLayoutSnapshot: Equatable {
     next.show(from: self, rect: rect)
   }
 
-  private func dismissPanel() { panel?.close() }
+  private func dismissMenu() {
+    menuGeneration &+= 1
+    menuPanel?.close()
+    menuPanel = nil
+  }
+
+  private func dismissPanel() {
+    panel?.close()
+    dismissMenu()
+  }
 
   private final class CellAction: NSAccessibilityElement {
     var action: (() -> Void)?
@@ -1987,12 +2008,12 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private var rowHighlightRect: CGRect {
-    CGRect(x: TaskRowMetrics.rowHighlightInset, y: 0,
-      width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: contentHeight)
+    let inset = TaskLeadingLayout(showsPriority: properties.contains(.priority), compact: sidebarOwner != nil).rowHighlightInset
+    return CGRect(x: inset, y: 0, width: max(0, width - inset * 2), height: contentHeight)
   }
 
   private func taskVisualRect(depth: Int, y: CGFloat, height: CGFloat) -> CGRect {
-    var rect = TaskLeadingLayout(showsPriority: properties.contains(.priority))
+    var rect = TaskLeadingLayout(showsPriority: properties.contains(.priority), compact: sidebarOwner != nil)
       .visualRect(depth: depth, width: width, y: y, height: height)
     if style.rtl { rect.origin.x = width - rect.maxX }
     return rect
@@ -2080,7 +2101,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private func resetInteraction() {
-    window?.interaction.releasePress(self)
+    window?.existingInteraction?.releasePress(self)
     MacDragController.shared.invalidatePress(for: self)
     dismissPanel()
     finishEditing(commit: true)

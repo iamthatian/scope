@@ -340,15 +340,19 @@ final class Product: DesktopSurface {
   private func showOptions() {
     let w = self.w
     display.presentActions { menu in
-      menu.add("List", "list.bullet", selected: !w.gallery) { w.gallery = false }
-      menu.add("Gallery", "square.grid.2x2", selected: w.gallery) { w.gallery = true }
-      menu.separator()
+      if w.scope != .trash {
+        menu.add("List", "list.bullet", selected: !w.gallery) { w.gallery = false }
+        menu.add("Gallery", "square.grid.2x2", selected: w.gallery) { w.gallery = true }
+        menu.separator()
+      }
       for (id, title, symbol) in [
         ("recent", "Recently edited", "clock"), ("oldest", "Oldest first", "clock.arrow.circlepath"),
         ("title", "Title", "textformat.abc"), ("manual", "Manual", "line.3.horizontal")
       ] { menu.add(title, symbol, selected: w.sort == id) { w.sort = id } }
       menu.separator()
-      menu.add("Use as Default for Notes") { w.useViewAsDefault() }
+      if w.scope != .trash {
+        menu.add("Use as Default for Notes") { w.useViewAsDefault() }
+      }
       menu.add("Reset View to Default") { w.resetView() }
     }
   }
@@ -634,6 +638,7 @@ private final class NoteSplit: NSSplitView {
     return view
   }
   func update(_ row: Note?) {
+    for case let pane as Pane in arrangedSubviews { pane.refresh() }
     let note = row.flatMap { $0.id == leftID ? nil : $0 }
     guard rightID != note?.id || arrangedSubviews.count == 1 else { return }
     if arrangedSubviews.count == 2 { arrangedSubviews[1].removeFromSuperview() }
@@ -645,26 +650,34 @@ private final class NoteSplit: NSSplitView {
   }
   private final class Pane: DesktopSurface {
     let id: UUID
+    private let w: Notebook
     let line = DesktopSurface(Kind.notes.tint)
     private let more = DesktopButton("ellipsis.circle", label: "Actions") {}
     private let folder = DesktopButton("", label: "Organize") {}
     private let body: NoteBody
     init(_ w: Notebook, row: Note, secondary: Bool, focus: @escaping () -> Void) {
+      self.w = w
       id = row.id
       body = NoteBody(w, row: row, secondary: secondary, onFocus: focus)
       super.init(HaruColors.surfaceBase)
       for view: NSView in [line, more, folder, body] { addSubview(view) }
-      more.run = { [weak more] in
-        if let more, let current = w.item(row.id) { Product.noteActions(more, w, current) }
+      more.run = { [weak more, weak w] in
+        if let more, let w, let current = w.item(row.id) { Product.noteActions(more, w, current) }
       }
-      folder.run = { [weak folder] in
-        if let current = w.item(row.id) { folder?.presentActions { $0.organize(w, row: current) } }
+      folder.run = { [weak folder, weak w] in
+        if let folder, let w, let current = w.item(row.id) {
+          folder.presentActions { $0.organize(w, row: current) }
+        }
       }
-      more.isHidden = row.revision == 0
-      folder.isHidden = more.isHidden
-      folder.title = row.collectionID.map { w.catalog.label($0) } ?? "Organize"
+      refresh()
     }
     required init?(coder: NSCoder) { nil }
+    func refresh() {
+      guard let current = w.item(id) else { return }
+      more.isHidden = current.revision == 0
+      folder.isHidden = more.isHidden
+      folder.title = current.collectionID.map { w.catalog.label($0) } ?? "Organize"
+    }
     override func layout() {
       super.layout()
       line.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 2)

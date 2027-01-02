@@ -33,9 +33,20 @@ pub struct PresentationCapabilities {
     pub collapsible: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReturnPolicy {
+    SplitParagraph,
+    SplitListItemOrLiftEmpty,
+    SplitContainerOrLiftEmpty,
+    Source { exit_after_trailing_breaks: usize },
+    InsertAdjacentParagraph,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeSpec {
     pub editing_role: EditingRole,
+    pub return_policy: ReturnPolicy,
     pub capabilities: PresentationCapabilities,
     pub allows_inline_marks: bool,
     pub isolating: bool,
@@ -45,6 +56,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
     match kind {
         NodeKind::Paragraph { .. } => NodeSpec {
             editing_role: EditingRole::TextFlow,
+            return_policy: ReturnPolicy::SplitParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: false,
                 source_editor: false,
@@ -58,6 +70,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::ListItem { .. } => NodeSpec {
             editing_role: EditingRole::TextFlow,
+            return_policy: ReturnPolicy::SplitListItemOrLiftEmpty,
             capabilities: PresentationCapabilities {
                 contextual_controls: false,
                 source_editor: false,
@@ -71,6 +84,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Heading { .. } => NodeSpec {
             editing_role: EditingRole::TextFlow,
+            return_policy: ReturnPolicy::SplitParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -85,6 +99,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         NodeKind::BulletList { .. } | NodeKind::OrderedList { .. } | NodeKind::Checklist { .. } => {
             NodeSpec {
                 editing_role: EditingRole::TextFlow,
+                return_policy: ReturnPolicy::SplitListItemOrLiftEmpty,
                 capabilities: PresentationCapabilities {
                     contextual_controls: false,
                     source_editor: false,
@@ -99,6 +114,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         }
         NodeKind::Blockquote { .. } | NodeKind::Callout { .. } => NodeSpec {
             editing_role: EditingRole::EditableContainer,
+            return_policy: ReturnPolicy::SplitContainerOrLiftEmpty,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -112,6 +128,9 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::CodeBlock { .. } => NodeSpec {
             editing_role: EditingRole::EditableContainer,
+            return_policy: ReturnPolicy::Source {
+                exit_after_trailing_breaks: 2,
+            },
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: true,
@@ -125,6 +144,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Divider => NodeSpec {
             editing_role: EditingRole::AtomicObject,
+            return_policy: ReturnPolicy::InsertAdjacentParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: false,
                 source_editor: false,
@@ -138,6 +158,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Table { .. } => NodeSpec {
             editing_role: EditingRole::InteractiveObject,
+            return_policy: ReturnPolicy::InsertAdjacentParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -151,6 +172,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Image { .. } => NodeSpec {
             editing_role: EditingRole::AtomicObject,
+            return_policy: ReturnPolicy::InsertAdjacentParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -164,6 +186,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Video { .. } => NodeSpec {
             editing_role: EditingRole::InteractiveObject,
+            return_policy: ReturnPolicy::InsertAdjacentParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -182,6 +205,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         | NodeKind::Drawing { .. }
         | NodeKind::Custom { .. } => NodeSpec {
             editing_role: EditingRole::InteractiveObject,
+            return_policy: ReturnPolicy::InsertAdjacentParagraph,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -195,6 +219,9 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Equation { .. } => NodeSpec {
             editing_role: EditingRole::AtomicObject,
+            return_policy: ReturnPolicy::Source {
+                exit_after_trailing_breaks: 2,
+            },
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: true,
@@ -208,6 +235,9 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         },
         NodeKind::Diagram { .. } => NodeSpec {
             editing_role: EditingRole::InteractiveObject,
+            return_policy: ReturnPolicy::Source {
+                exit_after_trailing_breaks: 2,
+            },
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: true,

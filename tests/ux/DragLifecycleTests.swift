@@ -1,7 +1,6 @@
 #if TASKS && os(macOS)
 import AppKit
 import Foundation
-import SwiftUI
 
 private final class Synthetic300x100View: NSView {
   override var isFlipped: Bool { true }
@@ -187,7 +186,7 @@ private func testPreviewPipelineAcrossSurfaces() {
   let visual = leading.visualRect(depth: 0, width: 640, y: 0, height: 34)
   guard let listPreview = NativeDragPreview.snapshot(
     of: cell, rect: visual, padding: 10, cornerRadius: 7,
-    surface: boardColor(HaruColors.surfaceBase),
+    surface: HaruColors.surfaceBase,
     outline: NSColor.labelColor.withAlphaComponent(0.08),
     shadow: true, scale: 2
   ) else { fatalError("Real AppKitTaskCell snapshot failed") }
@@ -201,7 +200,7 @@ private func testPreviewPipelineAcrossSurfaces() {
   // 3. Board card surface preview (254x126) & Matrix row surface preview (300x52)
   let boardCard = Synthetic300x100View(frame: NSRect(x: 0, y: 0, width: 254, height: 126))
   guard let boardImg = NativeDragPreview.snapshot(of: boardCard, padding: 10, cornerRadius: 10,
-    surface: boardColor(HaruColors.surfaceBase), shadow: true, scale: 2) else {
+    surface: HaruColors.surfaceBase, shadow: true, scale: 2) else {
     fatalError("Board card snapshot failed")
   }
   precondition(abs(boardImg.size.width - 274) < 1 && abs(boardImg.size.height - 146) < 1)
@@ -211,7 +210,7 @@ private func testPreviewPipelineAcrossSurfaces() {
 
   let matrixRow = Synthetic300x100View(frame: NSRect(x: 0, y: 0, width: 300, height: 52))
   guard let matrixImg = NativeDragPreview.snapshot(of: matrixRow, padding: 10, cornerRadius: 7,
-    surface: boardColor(HaruColors.surfaceSidebar), shadow: true, scale: 2) else {
+    surface: HaruColors.surfaceSidebar, shadow: true, scale: 2) else {
     fatalError("Matrix row snapshot failed")
   }
   precondition(abs(matrixImg.size.width - 320) < 1 && abs(matrixImg.size.height - 72) < 1)

@@ -493,6 +493,19 @@ struct PaletteSelectionState: Equatable {
 // MARK: - Native PaletteView
 
 #if os(macOS)
+  /// Layout-bearing container whose coordinate system stays top-down so manual
+  /// frame math matches the palette's visual order. `isFlipped` is not inherited
+  /// from a superview.
+  private final class PaletteFlippedView: NSView {
+    override var isFlipped: Bool { true }
+  }
+
+  /// Full-bounds decorative chrome that must not intercept clicks intended for the
+  /// input field, buttons, or result rows beneath it.
+  private final class PaletteOverlayView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
   private final class PaletteKeycapView: NSView {
     override var isFlipped: Bool { true }
     private var tokens: [String] = []
@@ -506,7 +519,11 @@ struct PaletteSelectionState: Equatable {
     required init?(coder: NSCoder) { nil }
 
     func set(shortcut: String) {
-      tokens = HaruKeyboardShortcut(parsing: shortcut).tokens
+      let shortcut = HaruKeyboardShortcut(parsing: shortcut)
+      tokens = shortcut.tokens
+      setAccessibilityElement(true)
+      setAccessibilityRole(.staticText)
+      setAccessibilityLabel(shortcut.accessibilityDescription)
       var total: CGFloat = 0
       for (index, token) in tokens.enumerated() {
         let joiner = token.lowercased() == "then" || token == "/"
@@ -613,12 +630,12 @@ struct PaletteSelectionState: Equatable {
 
   private final class PalettePanelView: NSView {
     override var isFlipped: Bool { true }
-    let clipView = NSView()
+    let clipView = PaletteFlippedView()
     let material = NSVisualEffectView()
-    let tintOverlay = NSView()
-    let borderOverlay = NSView()
-    let stepHeader = NSView()
-    let inputBar = NSView()
+    let tintOverlay = PaletteOverlayView()
+    let borderOverlay = PaletteOverlayView()
+    let stepHeader = PaletteFlippedView()
+    let inputBar = PaletteFlippedView()
     let divider = NSView()
     var onLayout: (() -> Void)?
 
@@ -629,7 +646,9 @@ struct PaletteSelectionState: Equatable {
       layer?.shadowColor = NSColor.black.cgColor
       layer?.shadowOpacity = 0.18
       layer?.shadowRadius = 26
-      layer?.shadowOffset = CGSize(width: 0, height: -12)
+      // Flipped backing layers use top-down geometry, so a positive height casts the
+      // shadow downward to match the pre-migration palette.
+      layer?.shadowOffset = CGSize(width: 0, height: 12)
 
       clipView.wantsLayer = true
       clipView.layer?.cornerRadius = 14
@@ -670,7 +689,7 @@ struct PaletteSelectionState: Equatable {
         tintOverlay.layer?.backgroundColor = HaruColors.surfaceBase.withAlphaComponent(0.76).cgColor
         borderOverlay.layer?.borderWidth = 1.0 / scale
         borderOverlay.layer?.borderColor = HaruColors.primaryTone(opacity: 0.14).cgColor
-        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        divider.layer?.backgroundColor = HaruColors.divider.withAlphaComponent(0.6).cgColor
       }
     }
 
@@ -1039,7 +1058,8 @@ struct PaletteSelectionState: Equatable {
       y += 52
 
       if !panel.divider.isHidden {
-        panel.divider.frame = CGRect(x: 0, y: y, width: w, height: 1)
+        let hairline = 1.0 / max(1.0, panel.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        panel.divider.frame = CGRect(x: 0, y: y, width: w, height: hairline)
         y += 1
       }
 

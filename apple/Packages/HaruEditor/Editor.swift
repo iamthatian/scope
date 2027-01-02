@@ -60,6 +60,7 @@ class WritingView: WritingScrollView {
   private var settings: AnyCancellable?
   private var previousScale: Double?
   private var scheduled = false
+  var onMeasurementInvalidated: (() -> Void)?
 
   init(view: ListTextView, bodyText: String, embeds: [DocumentEmbed] = [], snapshot: DocumentSnapshot? = nil,
     focus: Bool = false, fitsContent: Bool = false, journal: Bool = false,
@@ -233,6 +234,7 @@ class WritingView: WritingScrollView {
       self.invalidateIntrinsicContentSize()
       self.superview?.needsLayout = true
       self.superview?.invalidateIntrinsicContentSize()
+      self.onMeasurementInvalidated?()
     }
   }
 
@@ -961,6 +963,7 @@ class DocumentPane: NSView {
   let writing: WritingView
   let w: AppModel
   private let id: UUID
+  var recordID: UUID { id }
   private let shelf: NSView
   private let findBar = DocumentFindView()
   private let secondary: Bool
@@ -985,7 +988,7 @@ class DocumentPane: NSView {
   ) {
     self.w = w
     self.secondary = secondary
-    self.id = row.id
+    id = row.id
     self.query = query
     lastVisit = w.visitNumber
     lastBlock = w.blockVisit
@@ -1028,6 +1031,7 @@ class DocumentPane: NSView {
       }, onRecordAudio: { [weak owner] in owner?.recordingAudio = true }, onDraw: draw,
       library: w, record: row.id, presenter: owner.presenter)
     super.init(frame: .zero)
+    writing.onMeasurementInvalidated = { [weak self] in self?.preferredHeightNeedsUpdate() }
     addSubview(writing)
     addSubview(shelf)
     addSubview(findBar)
@@ -1149,6 +1153,7 @@ class DocumentPane: NSView {
     updateFind()
     needsLayout = true
     invalidateIntrinsicContentSize()
+    preferredHeightNeedsUpdate()
   }
 
   private func updateFind() {
@@ -1159,6 +1164,142 @@ class DocumentPane: NSView {
   @objc private func occurrence(_ sender: NSButton) {
     owner.view.navigate(writing.query, backward: sender === previous)
   }
+  // MARK: Advanced writing commands
+
+  var templates: [CollectionRecord] { w.catalog.groups(.template) }
+  var canModifyDocument: Bool { !owner.view.hasMarkedText() && !owner.view.sourceMode }
+
+  func applyTemplate(_ template: CollectionRecord) {
+    guard !template.body.isEmpty, canModifyDocument, owner.view.isEditable else { return }
+    owner.view.performEdit("template", label: template.body)
+  }
+
+  func manageTemplates() { w.managing = .template }
+
+  func copyParagraphLink() { owner.view.copyParagraphLink?() }
+  var canCopyParagraphLink: Bool { owner.view.copyParagraphLink != nil && !owner.view.hasMarkedText() }
+
+  func embedItem(_ kind: Kind) {
+    guard owner.view.isEditable, !owner.view.hasMarkedText(), !owner.view.sourceMode else { return }
+    let range = owner.view.selectedRange()
+    let text = owner.view.string as NSString
+    let selected = range.length > 0 && NSMaxRange(range) <= text.length
+      ? text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    owner.view.presentEmbedPicker(
+      kind: kind, source: EntityRef(domain: w.kind, id: recordID),
+      replacing: range, initialQuery: String(selected.prefix(180)))
+  }
+
+  #if NOTES
+    var canExtractSelection: Bool {
+      let range = owner.view.selectedRange()
+      guard let row = w.item(recordID), row.revision > 0, !row.trashed,
+        !w.hasDrafts, owner.view.isEditable, !owner.view.hasMarkedText(),
+        !owner.view.sourceMode, range.length > 0
+      else { return false }
+      let text = owner.view.string as NSString
+      return range.location >= 0 && NSMaxRange(range) <= text.length
+        && !text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func extractSelection() {
+      guard canExtractSelection, let row = w.item(recordID) else { return }
+      w.extract(row, selection: owner.view.selectedRange())
+    }
+  #endif
+
+  var canConvertSelectionToUnicodeMath: Bool {
+    let range = owner.view.selectedRange()
+    guard range.length > 0, !owner.view.hasMarkedText(), !owner.view.sourceMode,
+      owner.view.isEditable
+    else { return false }
+    return NSMaxRange(range) <= (owner.view.string as NSString).length
+  }
+
+  func convertSelectionToUnicodeMath() {
+    guard canConvertSelectionToUnicodeMath else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.performEdit("notation")
+  }
+
+  func insertDisplayEquation() {
+    guard canModifyDocument, owner.view.isEditable else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.performEdit("formula")
+  }
+
+  func insertFootnote() {
+    guard canModifyDocument, owner.view.isEditable else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.performEdit("footnote")
+  }
+
+  func insertTable() {
+    guard canModifyDocument, owner.view.isEditable else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.applyStyle(WritingAction.table)
+  }
+
+  var canEditTable: Bool {
+    guard canModifyDocument, owner.view.isEditable, let storage = owner.view.textStorage else { return false }
+    let text = storage.string as NSString
+    let selection = owner.view.selectedRange()
+    guard selection.location >= 0, selection.location <= text.length, text.length > 0 else { return false }
+    let probe = selection.location < text.length ? selection.location : text.length - 1
+    let line = text.lineRange(for: NSRange(location: probe, length: 0))
+    return line.length > 0 && text.character(at: line.location) == 0xfffc
+      && HaruTablePayload.table(
+        in: storage.attribute(RichRun.key("payload"), at: line.location, effectiveRange: nil)) != nil
+  }
+
+  func insertTableRow() {
+    guard canModifyDocument, owner.view.isEditable else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.performEdit("row")
+  }
+
+  func insertTableColumn() {
+    guard canModifyDocument, owner.view.isEditable else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.performEdit("column")
+  }
+
+  var isMarkdownSource: Bool { owner.view.sourceMode }
+  func toggleMarkdownSource() {
+    guard !owner.view.hasMarkedText() else { return }
+    owner.view.sourceMode.toggle()
+  }
+
+  var canPastePlainText: Bool {
+    owner.view.isEditable && !owner.view.hasMarkedText()
+      && NSPasteboard.general.string(forType: .string) != nil
+  }
+
+  func pastePlainText() {
+    guard canPastePlainText else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.pasteAsPlainText(nil)
+  }
+
+  func foldOrUnfoldSection() {
+    guard canModifyDocument else { return }
+    owner.view.window?.makeFirstResponder(owner.view)
+    owner.view.toggleFoldAtCaret()
+  }
+
+  var canFoldOrUnfoldSection: Bool {
+    canModifyDocument && owner.view.isEditable
+  }
+
+  var hasFoldedSections: Bool { !owner.view.folds.isEmpty }
+  func expandAllSections() {
+    guard owner.view.hasFolds else { return }
+    owner.view.unfold()
+  }
+
+  var outlineHeadings: [Storage.Heading] { Storage.outline(owner.view.string) }
+  func jumpToOutlineHeading(_ offset: Int) { owner.view.jumpToHeading(offset) }
+
   private func record() {
     guard let window, window.attachedSheet == nil else { owner.recordingAudio = false; return }
     let controller = VoiceAttachment(onSave: { [weak self] bytes, transcript in
@@ -1172,11 +1313,50 @@ class DocumentPane: NSView {
     window.beginSheet(panel) { [weak self] _ in self?.owner.recordingAudio = false }
   }
   private var shelfHeight: CGFloat { max(0, shelf.intrinsicContentSize.height) }
+  private var navigationWidth: CGFloat { previous.isHidden ? 0 : 60 }
+  private var lastPreferredWidth: CGFloat?
+  private var measuredPreferredHeight: CGFloat?
+
+  /// Width-dependent height of the editor and its attachment shelf. Uses the
+  /// existing TextKit measurement cache in `WritingView.measure(width:)`.
+  func preferredHeight(for width: CGFloat) -> CGFloat {
+    let available = width.isFinite && width > 0 ? width : max(1, bounds.width)
+    lastPreferredWidth = available
+    let height = computePreferredHeight(for: available)
+    measuredPreferredHeight = height
+    return height
+  }
+
+  /// Called after a coalesced text/layout invalidation. Only notify when the
+  /// measured height actually changes; hover, selection and scrolling never
+  /// invalidate this measurement.
+  private func preferredHeightNeedsUpdate() {
+    guard window != nil, onPreferredSizeChanged != nil else { return }
+    let width = lastPreferredWidth ?? bounds.width
+    guard width.isFinite, width > 0 else { return }
+    let height = computePreferredHeight(for: width)
+    guard let measuredPreferredHeight else {
+      self.measuredPreferredHeight = height
+      return
+    }
+    guard height != measuredPreferredHeight else { return }
+    self.measuredPreferredHeight = height
+    onPreferredSizeChanged?()
+  }
+
+  private func computePreferredHeight(for width: CGFloat) -> CGFloat {
+    let writingWidth = max(1, width - navigationWidth)
+    let writingHeight = writing.measure(width: writingWidth)?.height ?? 28
+    let attachmentsHeight = shelfHeight > 0 ? 10 + shelfHeight : 0
+    return ceil(writingHeight + attachmentsHeight)
+  }
+
+  var onPreferredSizeChanged: (() -> Void)?
+
   override var intrinsicContentSize: NSSize {
     #if TASKS
-    let width = max(1, bounds.width - (previous.isHidden ? 0 : 60))
-    let height = writing.measure(width: width)?.height ?? 24
-    return NSSize(width: NSView.noIntrinsicMetric, height: height + (shelfHeight > 0 ? 10 + shelfHeight : 0))
+    return NSSize(width: NSView.noIntrinsicMetric,
+      height: preferredHeight(for: max(1, bounds.width)))
     #else
     return super.intrinsicContentSize
     #endif

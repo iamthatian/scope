@@ -53,6 +53,11 @@ final class HaruNativeSwitch: NSButton {
     refresh(animated: false)
   }
 
+  override var intrinsicContentSize: NSSize {
+    let base = super.intrinsicContentSize
+    return NSSize(width: ceil(base.width) + 38, height: max(28, ceil(base.height)))
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     let text = bounds.divided(atDistance: 38, from: userInterfaceLayoutDirection == .rightToLeft ? .minXEdge : .maxXEdge).remainder
     let style = NSMutableParagraphStyle()

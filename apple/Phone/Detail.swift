@@ -81,6 +81,10 @@ final class PhoneDetail: UIViewController, UIDropInteractionDelegate {
     #if JOURNAL
       if w.history && !row.trashed { w.day = row.date }
     #endif
+    #if TASKS
+      w.prepareTitleEditing()
+      TaskSearchWarmup.start()
+    #endif
     if w.selected != id { w.selected = id }
     w.refresh()
   }
@@ -90,9 +94,15 @@ final class PhoneDetail: UIViewController, UIDropInteractionDelegate {
     refresh()
   }
 
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+    view.endEditing(true)
+  }
+
   func refresh() {
     guard isViewLoaded else { return }
     guard let row = w.item(id) else {
+      view.endEditing(true)
       column.isHidden = true
       var unavailable = UIContentUnavailableConfiguration.empty()
       unavailable.text = String(localized: "Item unavailable")
@@ -125,6 +135,7 @@ final class PhoneDetail: UIViewController, UIDropInteractionDelegate {
     #endif
     if !mounted { mounted = true; mount(row) }
     let disabled = row.trashed || w.isReadOnly(id)
+    if disabled { view.endEditing(true) }
     document.isUserInteractionEnabled = !disabled
     document.alpha = disabled ? 0.6 : 1
     #if TASKS
@@ -320,8 +331,20 @@ final class PhoneDetail: UIViewController, UIDropInteractionDelegate {
     #if TASKS
       let editable = !row.trashed && !w.isReadOnly(row.id)
       actions.append(phoneAction(row.completed == nil ? String(localized: "Complete") : String(localized: "Reopen"), enabled: editable) { w.toggle(row) })
-      actions += w.taskMenu(for: row).children
+      if editable {
+        let handled: Set<String> = [
+          String(localized: "Copy identifier"), String(localized: "Copy link"),
+          String(localized: "Move to Trash")
+        ]
+        actions += w.taskMenu(for: row).children.filter { !handled.contains($0.title) }
+      }
       actions.append(phoneAction(String(localized: "Copy link"), "link") { w.copyLinks([row]) })
+      if w.catalog.identifier(for: row) != nil {
+        actions.append(phoneAction(String(localized: "Copy identifier"), "number") { w.copyIdentifier(row) })
+        actions.append(phoneAction(String(localized: "Copy identifier with title"), "textformat") {
+          w.copyIdentifier(row, withTitle: true)
+        })
+      }
       if row.revision > 0 && !row.trashed {
         actions.append(phoneAction(String(localized: "View connections"), "arrow.triangle.branch") { [weak self] in
           w.showGraph(row.id)

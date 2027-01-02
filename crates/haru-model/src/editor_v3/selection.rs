@@ -124,7 +124,9 @@ fn validate_text_point(point: &TextPoint, doc: &DocumentV3) -> Result<()> {
         NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => {
             content.text.as_str()
         }
-        NodeKind::CodeBlock { source, .. } => source.as_str(),
+        NodeKind::CodeBlock { source, .. }
+        | NodeKind::Equation { source, .. }
+        | NodeKind::Diagram { source, .. } => source.as_str(),
         _ => return Err("TextPoint targets non-text node".into()),
     };
     let bounds = utf16_boundaries(text);

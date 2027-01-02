@@ -26,6 +26,8 @@ enum Application {
       self.syncStatus.problem = problem
       self.workspace.error = "iCloud: " + problem
     } else {
+      self.syncStatus.problem = nil
+      if self.workspace.error?.hasPrefix("iCloud:") == true { self.workspace.error = nil }
       #if TASKS
         self.workspace.refreshFromSync()
       #else
@@ -58,11 +60,18 @@ enum Application {
     guard !syncStatus.busy else { return }
     syncStatus.busy = true
     NSApp.registerForRemoteNotifications()
+    workspace.feedback.post(.statusChanged(.syncing))
     Task {
       defer { syncStatus.busy = false }
       if await cloud.syncNow() {
         syncStatus.lastSync = Date()
-        if !(await cloud.hasQuarantine) { syncStatus.problem = nil }
+        if !(await cloud.hasQuarantine) {
+          syncStatus.problem = nil
+          if workspace.error?.hasPrefix("iCloud:") == true { workspace.error = nil }
+          workspace.feedback.post(.statusChanged(.synced))
+        }
+      } else if syncStatus.problem == nil, workspace.feedback.status == .syncing {
+        workspace.feedback.post(.statusChanged(.idle))
       }
       if await cloud.isBound { UserDefaults.standard.set(true, forKey: "HaruCloudSync") }
     }
@@ -725,12 +734,12 @@ final class Root: NSView {
   private var resumed = false
   private var scheduled = false
   private let placesKey = "HaruLibraryPlaces.v1"
-  private var sheet: NSWindow?
-  private var sheetID: String?
   private var gate: PrivacyGate?
-  private var palette: PaletteSurface?
-  private var paletteToken: PresentationToken?
+  private let paletteHost = NativeModalHost()
+  private var paletteMode: PaletteMode?
   private weak var paletteOwner: AppModel?
+  private var statusIndicator: StatusIndicator?
+  private var observingFeedback = false
   #if TASKS
     private weak var observedPane: AppModel?
     private var paneSubscription: AnyCancellable?
@@ -774,10 +783,15 @@ final class Root: NSView {
   }
   required init?(coder: NSCoder) { nil }
 
+  override func layout() {
+    super.layout()
+    positionStatusIndicator()
+  }
+
   override func viewWillMove(toWindow next: NSWindow?) {
     if window != nil && next !== window {
       savePlaces()
-      removePalette()
+      removePalette(animated: false)
     }
     super.viewWillMove(toWindow: next)
   }
@@ -800,10 +814,11 @@ final class Root: NSView {
   }
 
   private func lock() {
-    removePalette()
-    if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
+    removePalette(animated: false)
+    window?.existingSheetPresenter?.dismissAll()
     window?.makeFirstResponder(nil)
     product?.isHidden = true
+    statusIndicator?.isHidden = true
     if gate == nil {
       let view = PrivacyGate()
       view.frame = bounds
@@ -867,10 +882,59 @@ final class Root: NSView {
         paneSubscription = observedPane?.objectWillChange.sink { [weak self] _ in self?.schedule() }
       }
     #endif
-    product?.refresh()
+    #if TASKS
+      // Product observes TaskList changes directly and applies scoped
+      // WorkspaceInvalidation masks. Root only owns window-level presentation.
+    #else
+      product?.refresh()
+    #endif
     notifyIfNeeded()
     refreshSheet(window)
     refreshPalette(window)
+    updateStatusIndicator()
+  }
+
+  private func updateStatusIndicator() {
+    guard window != nil else { return }
+    let feedback = w.feedback
+    if !observingFeedback {
+      observingFeedback = true
+      withObservationTracking {
+        _ = feedback.status
+        _ = feedback.synchronizationStatus
+      } onChange: { [weak self] in
+        DispatchQueue.main.async {
+          guard let self else { return }
+          self.observingFeedback = false
+          self.updateStatusIndicator()
+        }
+      }
+    }
+    let indicator = statusIndicator ?? {
+      let view = StatusIndicator(status: .idle)
+      addSubview(view, positioned: .above, relativeTo: nil)
+      statusIndicator = view
+      return view
+    }()
+    if let item = feedback.synchronizationStatus {
+      indicator.update(item: item)
+    } else {
+      indicator.update(status: feedback.status)
+    }
+    if Privacy.shared.locked { indicator.isHidden = true }
+    positionStatusIndicator()
+  }
+
+  private func positionStatusIndicator() {
+    guard let indicator = statusIndicator, window != nil else { return }
+    let fitting = indicator.fittingSize
+    let width = max(1, fitting.width)
+    let height = max(1, fitting.height > 0 ? fitting.height : 22)
+    indicator.frame = CGRect(
+      x: max(12, bounds.width - width - 14),
+      y: bounds.height - height - 50,
+      width: width,
+      height: height)
   }
 
   private func refreshSheet(_ window: NSWindow) {
@@ -920,56 +984,23 @@ final class Root: NSView {
       clear = { if w.openGraphTarget == target { w.openGraphTarget = nil } }
     }
     #endif
-    if let sheet {
-      if id != sheetID && window.attachedSheet === sheet { window.endSheet(sheet) }
+    let presenter = window.sheetPresenter
+    if presenter.presented != nil, presenter.presentedKey?.hasPrefix("root.") == true {
+      presenter.dismiss(ifKeyNotEqualTo: id.map { "root.\($0)" })
       return
     }
-    guard let build, let id, window.attachedSheet == nil else { return }
+    guard let build, let id, !presenter.isPresenting else { return }
     let controller = build()
-    let next = NSWindow(contentViewController: controller)
-    next.isReleasedWhenClosed = false
-    if controller.preferredContentSize.width > 0 { next.setContentSize(controller.preferredContentSize) }
-    installHaruTooltips(in: next)
-    sheet = next
-    sheetID = id
-    window.beginSheet(next) { [weak self] _ in
-      self?.sheet = nil
-      self?.sheetID = nil
+    presenter.present(controller, key: "root.\(id)") { [weak self] in
       clear?()
       self?.schedule()
     }
   }
 
-  private final class PaletteSurface: DesktopSurface {
-    let controller: NSViewController
-    let close: () -> Void
-    let mode: PaletteMode
-    override var acceptsFirstResponder: Bool { true }
-    init(controller: NSViewController, mode: PaletteMode, close: @escaping () -> Void) {
-      self.controller = controller
-      self.close = close
-      self.mode = mode
-      super.init(HaruColors.blackOverlay(opacity: 0.04))
-      addSubview(controller.view)
-    }
-    required init?(coder: NSCoder) { nil }
-    override func layout() {
-      super.layout()
-      let preferred = controller.preferredContentSize
-      let width = min(max(0, bounds.width - 48), preferred.width)
-      controller.view.frame = CGRect(x: (bounds.width - width) / 2, y: 76,
-        width: width, height: min(max(0, bounds.height - 90), preferred.height))
-    }
-    override func mouseDown(with event: NSEvent) {
-      if !controller.view.frame.contains(convert(event.locationInWindow, from: nil)) { close() }
-    }
-    override func cancelOperation(_ sender: Any?) { close() }
-  }
-
   private func refreshPalette(_ window: NSWindow) {
     let pane = current
-    if paletteOwner !== pane || palette?.mode != pane.paletteMode { removePalette() }
-    guard palette == nil, let mode = pane.paletteMode, let container = window.contentView else { return }
+    if paletteOwner !== pane || paletteMode != pane.paletteMode { removePalette(animated: true) }
+    guard !paletteHost.isPresented, let mode = pane.paletteMode else { return }
     let close: () -> Void = { [weak pane] in pane?.paletteMode = nil }
     #if TASKS
       let commands = TasksCommandProvider(w: pane)
@@ -982,34 +1013,21 @@ final class Root: NSView {
       let search = JournalSearchProvider(w: pane)
     #endif
     let controller = PaletteView(mode: mode, commandProvider: commands, searchProvider: search, close: close)
-    let surface = PaletteSurface(controller: controller, mode: mode, close: close)
-    surface.frame = container.bounds
-    surface.autoresizingMask = [.width, .height]
-    let token = window.interaction.begin(surface)
-    palette = surface
-    paletteToken = token
+    paletteMode = mode
     paletteOwner = pane
-    container.addSubview(surface, positioned: .above, relativeTo: nil)
-    window.interaction.didPresent(token)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      surface.wantsLayer = true
-      surface.alphaValue = 0
-      NSAnimationContext.runAnimationGroup { context in
-        context.duration = 0.14
-        surface.animator().alphaValue = 1
-      }
-    }
+    paletteHost.present(
+      controller,
+      in: window,
+      configuration: mode == .command ? .commandPalette : .searchPalette,
+      onEscape: close,
+      onOutsideClick: close)
   }
 
-  private func removePalette() {
-    guard let surface = palette, let token = paletteToken else { return }
-    let policy = surface.window?.interaction
-    policy?.beginDismissal(token)
-    surface.removeFromSuperview()
-    policy?.didDismiss(token)
-    palette = nil
-    paletteToken = nil
+  private func removePalette(animated: Bool = true) {
+    guard paletteHost.isPresented || paletteOwner != nil || paletteMode != nil else { return }
+    paletteMode = nil
     paletteOwner = nil
+    paletteHost.dismiss(animated: animated)
   }
 
   private func backup() {

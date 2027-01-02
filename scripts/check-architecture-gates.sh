@@ -1,0 +1,17 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h:h}"
+work=$(mktemp -d /tmp/haru-arch.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+mkdir -p build/modules "$work/library"
+cp -R apple/Apps apple/Packages build/bindings target/release/libharu_ffi.a "$work/"
+swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 8 -parse-as-library \
+  -module-cache-path build/modules -enable-bare-slash-regex \
+  -import-objc-header "$work/Packages/HaruCoreBridge/Core.h" \
+  -I "$work/bindings" -Xcc -fmodule-map-file="$work/bindings/haru_ffiFFI.modulemap" \
+  "$work/bindings/haru_ffi.swift" \
+  "$work"/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruUI,HaruDocument,HaruSharedUI,HaruEditor}/*.swift \
+  "$work"/Apps/Tasks/*.swift tests/ux/ArchitectureBench.swift \
+  "$work/libharu_ffi.a" \
+  -framework Metal -framework QuartzCore -lsqlite3 -o "$work/arch-bench"
+HARU_TEST_DIR="$work/library" "$work/arch-bench"

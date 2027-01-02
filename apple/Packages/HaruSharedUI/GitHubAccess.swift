@@ -21,7 +21,7 @@
       guard result == errSecSuccess, let data = value as? Data,
         let text = String(data: data, encoding: .utf8)
       else {
-        throw Failure("Keychain unavailable. Unlock this device and try again.")
+        throw Failure(String(localized: "Keychain unavailable. Unlock this device and try again."))
       }
       return text
     }
@@ -30,7 +30,7 @@
       guard let token else {
         let status = SecItemDelete(q as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound {
-          throw Failure("Couldn’t remove GitHub access.")
+          throw Failure(String(localized: "Couldn’t remove GitHub access."))
         }
         return
       }
@@ -44,13 +44,13 @@
         status = SecItemAdd(q as CFDictionary, nil)
       }
       guard status == errSecSuccess else {
-        throw Failure("Couldn’t save GitHub access to Keychain.")
+        throw Failure(String(localized: "Couldn’t save GitHub access to Keychain."))
       }
     }
     struct Backoff: LocalizedError {
       let until: Date
       var errorDescription: String? {
-        "GitHub rate limit reached. Retry after "
+        String(localized: "GitHub rate limit reached. Retry after ")
           + until.formatted(date: .omitted, time: .shortened) + "."
       }
     }

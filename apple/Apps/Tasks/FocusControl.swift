@@ -2,10 +2,13 @@ import AppKit
 
 @MainActor final class TaskFocusPresentation: NSObject, NSPopoverDelegate {
   private let popup = NSPopover()
+  private let popoverHandle = WindowPopoverHandle(peerID: "focusControl")
   private let close: () -> Void
+  private let request: TaskList.FocusPresentationRequest?
   private weak var w: TaskList?
   init(_ w: TaskList, in pane: NSView, close: @escaping () -> Void) {
     self.w = w
+    self.request = w.focusRequest
     self.close = close
     super.init()
     let controller = TaskFocusView(w: w, target: w.requestedFocusTask)
@@ -15,14 +18,18 @@ import AppKit
     popup.behavior = .transient
     popup.delegate = self
     DispatchQueue.main.async { [weak self, weak pane] in
-      guard let self, let pane, pane.window != nil else { return }
+      guard let self, let pane, let window = pane.window else { return }
+      self.popoverHandle.track(self.popup, in: window)
       let anchor = w.requestedFocusTask.flatMap { w.taskWindow?.focusAnchor(for: $0, in: w) }
       let rect = CGRect(x: anchor?.x ?? pane.bounds.midX, y: (anchor?.y ?? pane.bounds.midY) + 44, width: 2, height: 2)
       self.popup.show(relativeTo: rect, of: pane, preferredEdge: .maxX)
     }
   }
   func popoverDidClose(_ notification: Notification) {
-    w?.focusRequest = nil
+    popoverHandle.release()
+    if let request, w?.focusRequest == request {
+      w?.focusRequest = nil
+    }
     close()
   }
 }

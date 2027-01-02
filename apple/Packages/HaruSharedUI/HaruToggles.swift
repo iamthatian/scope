@@ -204,11 +204,11 @@
       ])
 
       for (index, segment) in segments.enumerated() {
-        let btn = NSButton(title: iconOnly && segment.systemImage != nil ? "" : segment.title, target: self, action: #selector(handlePress(_:)))
+        let btn = HaruTooltipNSButton(title: iconOnly && segment.systemImage != nil ? "" : segment.title, target: self, action: #selector(handlePress(_:)))
         btn.tag = index
         btn.isBordered = false
         btn.wantsLayer = true
-        btn.toolTip = segment.help ?? segment.title
+        btn.haruTip = segment.help.map { HaruTooltipContent(title: $0) }
         btn.setAccessibilityLabel(segment.title)
         if let icon = segment.systemImage {
           btn.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
@@ -224,6 +224,13 @@
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize {
+      let fitted = stack.fittingSize
+      return NSSize(
+        width: ceil(fitted.width) + 6,
+        height: max(scale.minHeight, ceil(fitted.height) + 6))
+    }
 
     @objc private func handlePress(_ sender: NSButton) {
       guard segments.indices.contains(sender.tag) else { return }
@@ -268,6 +275,8 @@
         }
         btn.setAccessibilitySelected(active)
       }
+      invalidateIntrinsicContentSize()
+      superview?.needsLayout = true
     }
   }
 #else
@@ -393,9 +402,17 @@
         control.refresh(animated: false)
       }
     }
+    var isEnabled: Bool {
+      get { control.isEnabled }
+      set {
+        control.isEnabled = newValue
+        alphaValue = newValue ? 1 : 0.45
+      }
+    }
     var onChange: ((Bool) -> Void)?
 
     private let control: HaruNativeSwitch
+    private let scale: HaruControlScale
 
     init(
       title: String,
@@ -405,6 +422,7 @@
       onChange: ((Bool) -> Void)? = nil
     ) {
       self.control = HaruNativeSwitch(label: title, accent: accent)
+      self.scale = scale
       self.onChange = onChange
       super.init(frame: .zero)
       control.state = isOn ? .on : .off
@@ -423,6 +441,11 @@
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize {
+      let fitted = control.intrinsicContentSize
+      return NSSize(width: fitted.width, height: max(scale.minHeight, fitted.height))
+    }
 
     @objc private func handleToggle() {
       control.refresh(animated: true)

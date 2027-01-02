@@ -289,5 +289,10 @@ extension NSWindow {
     objc_setAssociatedObject(self, &Self.interactionKey, context, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     return context
   }
+  /// Read-only lookup for teardown paths. Never creates a context: forming one
+  /// on a deallocating window aborts when the context stores its `weak` window.
+  var existingInteraction: InteractionContext? {
+    objc_getAssociatedObject(self, &Self.interactionKey) as? InteractionContext
+  }
 }
 #endif

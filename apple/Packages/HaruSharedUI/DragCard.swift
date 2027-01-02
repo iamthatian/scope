@@ -13,24 +13,80 @@ import UIKit
   weak var canvas: MarkerView?
   private(set) var sourceSize = CGSize.zero
   #if os(macOS)
-  private final class Face: NSImageView {
+  private final class Face: NSView {
+    private let imageView = NSImageView()
+    private let radius: CGFloat
+    var image: NSImage? { imageView.image }
+
+    init(image: NSImage, radius: CGFloat, background: CGColor, shadow: Bool) {
+      self.radius = radius
+      super.init(frame: .zero)
+      wantsLayer = true
+      layer?.backgroundColor = background
+      layer?.cornerRadius = radius
+      layer?.cornerCurve = .continuous
+      layer?.shadowColor = NSColor.black.cgColor
+      layer?.shadowOpacity = shadow ? 0.18 : 0
+      layer?.shadowRadius = 4
+      imageView.image = image
+      imageView.imageScaling = .scaleAxesIndependently
+      imageView.wantsLayer = true
+      imageView.layer?.cornerRadius = radius
+      imageView.layer?.cornerCurve = .continuous
+      imageView.layer?.masksToBounds = true
+      addSubview(imageView)
+    }
+    required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+      super.layout()
+      imageView.frame = bounds
+      layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius,
+        cornerHeight: radius, transform: nil)
+    }
   }
+  private var faceBackground: CGColor?
   private var content: Face?
   #else
-  private var content: UIImageView?
+  private final class Face: UIView {
+    private let imageView = UIImageView()
+    private let radius: CGFloat
+    var image: UIImage? { imageView.image }
+
+    init(image: UIImage, radius: CGFloat, background: UIColor) {
+      self.radius = radius
+      super.init(frame: .zero)
+      isUserInteractionEnabled = false
+      layer.cornerRadius = radius
+      layer.cornerCurve = .continuous
+      layer.shadowColor = UIColor.black.cgColor
+      layer.shadowOpacity = 0.18
+      layer.shadowRadius = 4
+      layer.shadowOffset = CGSize(width: 0, height: 2)
+      imageView.image = image
+      imageView.contentMode = .scaleToFill
+      imageView.backgroundColor = background
+      imageView.layer.cornerRadius = radius
+      imageView.layer.cornerCurve = .continuous
+      imageView.layer.masksToBounds = true
+      imageView.isUserInteractionEnabled = false
+      addSubview(imageView)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      imageView.frame = bounds
+      layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: radius).cgPath
+    }
+  }
+  private var faceBackground: UIColor = .systemBackground
+  private var content: Face?
   #endif
   private var grab = CGPoint(x: 0.5, y: 0.5)
   var cornerRadius: CGFloat = 6
   private(set) var frame: CGRect? {
-    didSet {
-      guard let content else { return }
-      #if os(macOS)
-      if overflow != nil { content.isHidden = true; return }
-      #endif
-      content.isHidden = frame == nil
-      if let frame, !settling { content.frame = frame }
-    }
+    didSet { updateInlineContent() }
   }
   var inHours = false {
     didSet {
@@ -63,33 +119,69 @@ import UIKit
   func begin(source: MarkerView, canvas: MarkerView) {
     let size = source.bounds.size
     guard size.width > 0, size.height > 0 else { return }
+    Regions.shared.leave()
+    reset()
     self.canvas = canvas
+    grab = CGPoint(x: 0.5, y: 0.5)
+    sourceSize = size
+    cornerRadius = 6
+    inHours = false
     #if os(macOS)
-    guard let image = NativeDragPreview.snapshot(of: source, padding: 0, cornerRadius: 6, shadow: false) else { return }
-    let content = Face(image: image)
-    content.wantsLayer = true
-    content.imageScaling = .scaleAxesIndependently
-    content.shadow = NSShadow()
-    content.layer?.shadowOpacity = 0.16
-    content.layer?.shadowRadius = 6
+    let appearance = source.effectiveAppearance
+    guard let image = NativeDragPreview.snapshot(of: source, padding: 0,
+      cornerRadius: cornerRadius, shadow: false, appearance: appearance) else { return }
+    var background = CGColor(gray: 1, alpha: 1)
+    appearance.performAsCurrentDrawingAppearance {
+      background = NSColor.windowBackgroundColor.cgColor
+    }
+    faceBackground = background
+    let content = Face(image: image, radius: cornerRadius, background: background, shadow: true)
     #else
     let image = UIGraphicsImageRenderer(size: size).image { ctx in
       source.layer.render(in: ctx.cgContext)
     }
-    let content = UIImageView(image: image)
-    content.isUserInteractionEnabled = false
-    content.layer.shadowOpacity = 0.16
-    content.layer.shadowRadius = 6
+    let content = Face(image: image, radius: cornerRadius, background: faceBackground)
     #endif
     content.isHidden = true
     canvas.addSubview(content)
-    Regions.shared.leave()
-    reset()
-    grab = CGPoint(x: 0.5, y: 0.5)
-    sourceSize = size
     self.content = content
-    cornerRadius = 6
-    inHours = false
+  }
+
+  private func place(_ view: Face, at rect: CGRect) {
+    #if os(macOS)
+    // Translate at the layer level while the size is stable. Only a container
+    // width change needs a full frame update (and new image scaling).
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if abs(view.frame.width - rect.width) < 0.01,
+      abs(view.frame.height - rect.height) < 0.01 {
+      view.setFrameOrigin(rect.origin)
+    } else {
+      view.frame = rect
+      view.layoutSubtreeIfNeeded()
+    }
+    CATransaction.commit()
+    #else
+    if abs(view.frame.width - rect.width) < 0.01,
+      abs(view.frame.height - rect.height) < 0.01 {
+      view.center = CGPoint(x: rect.midX, y: rect.midY)
+    } else {
+      view.frame = rect
+      view.layoutIfNeeded()
+    }
+    #endif
+  }
+
+  private func updateInlineContent() {
+    guard let content else { return }
+    #if os(macOS)
+    if overflow != nil {
+      content.isHidden = true
+      return
+    }
+    #endif
+    content.isHidden = frame == nil
+    if let frame, !settling { place(content, at: frame) }
   }
 
   // Capture before the first layout pass can collapse the native source.
@@ -201,7 +293,7 @@ import UIKit
   }
 
   private func showOverflow(_ rect: CGRect) {
-    guard let screen = screenFrame(for: rect), let content else { return }
+    guard let screen = screenFrame(for: rect), let content, let image = content.image else { return }
     if let overflow {
       overflow.setFrame(screen, display: true)
       return
@@ -216,11 +308,10 @@ import UIKit
     panel.isExcludedFromWindowsMenu = true
     panel.hidesOnDeactivate = false
     let host = NSView(frame: CGRect(origin: .zero, size: screen.size))
-    let face = Face(frame: host.bounds.insetBy(dx: 12, dy: 12))
-    face.image = content.image
-    face.imageScaling = .scaleAxesIndependently
+    let background = faceBackground ?? NSColor.windowBackgroundColor.cgColor
+    let face = Face(image: image, radius: cornerRadius, background: background, shadow: true)
+    face.frame = host.bounds.insetBy(dx: 12, dy: 12)
     face.autoresizingMask = [.width, .height]
-    face.shadow = NSShadow()
     host.addSubview(face)
     panel.contentView = host
     panel.setFrame(screen, display: true)
@@ -247,7 +338,11 @@ import UIKit
     if canvas.bounds.contains(next) { hideOverflow() }
     else { showOverflow(next) }
     #endif
-    if next != frame { frame = next }
+    if next != frame {
+      frame = next
+    } else {
+      updateInlineContent()
+    }
   }
 }
 

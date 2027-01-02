@@ -1,11 +1,12 @@
+import AppKit
 import CoreGraphics
 import Foundation
-import SwiftUI
 
 enum Kind: String, CaseIterable {
   case tasks = "Tasks"
   case notes = "Notes"
   case journal = "Journal"
+  var stamp: NSColor { .controlAccentColor }
 }
 
 private func check(

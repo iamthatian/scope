@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor struct SidebarItem {
-  enum Style {
+  enum Style: Equatable {
     case note, journal, task, project, compose, caption, journalHeading, create
   }
   struct Editor {
@@ -98,6 +98,12 @@ final class SidebarFooter: SidebarCell {
   }
 }
 
+@MainActor final class SidebarNode: NSObject {
+  var item: SidebarItem
+  var children: [SidebarNode] = []
+  init(_ item: SidebarItem) { self.item = item }
+}
+
 final class SidebarOutline: NSScrollView, NSOutlineViewDataSource, NSOutlineViewDelegate {
   private let spacing: CGFloat
   private let inset: CGFloat
@@ -137,37 +143,178 @@ final class SidebarOutline: NSScrollView, NSOutlineViewDataSource, NSOutlineView
   }
   required init?(coder: NSCoder) { nil }
 
-  private final class Node: NSObject {
-    var item: SidebarItem
-    var children: [Node] = []
-    init(_ item: SidebarItem) { self.item = item }
+  /// The projection separates structure, row appearance, selection and
+  /// expansion so an unrelated refresh does not reload or reconfigure the tree.
+  /// Hover lives on the mounted cell and is never routed through this update.
+  @MainActor private struct Projection: Equatable {
+    struct Entry: Equatable {
+      let id: String
+      let depth: Int
+    }
+    struct ColorValue: Equatable {
+      let color: NSColor
+      static func == (lhs: ColorValue, rhs: ColorValue) -> Bool {
+        if lhs.color == rhs.color { return true }
+        // Adaptive colors are recreated on each read; resolve once to compare.
+        return lhs.color.cgColor == rhs.color.cgColor
+      }
+    }
+    struct Appearance: Equatable {
+      let title: String
+      let icon: String?
+      let style: SidebarItem.Style
+      let tint: ColorValue
+      let iconTint: ColorValue?
+      let count: Int
+      let depth: Int
+      let height: CGFloat
+      let isFooter: Bool
+      let addLabel: String?
+      let controls: UInt16
+
+      @MainActor init(_ item: SidebarItem) {
+        title = item.title
+        icon = item.icon
+        style = item.style
+        tint = ColorValue(color: item.tint)
+        iconTint = item.iconTint.map { ColorValue(color: $0) }
+        count = item.count
+        depth = item.depth
+        height = item.height
+        isFooter = item.isFooter
+        addLabel = item.add?.label
+        var flags: UInt16 = 0
+        if item.editIcon != nil { flags |= 1 << 0 }
+        if item.menu != nil { flags |= 1 << 1 }
+        if item.drop != nil { flags |= 1 << 2 }
+        if item.drag != nil { flags |= 1 << 3 }
+        if item.editor != nil { flags |= 1 << 4 }
+        if item.toggle != nil { flags |= 1 << 5 }
+        if item.add != nil { flags |= 1 << 6 }
+        controls = flags
+      }
+    }
+
+    let structure: [Entry]
+    let rows: [String: Appearance]
+    let selected: Set<String>
+    let expanded: Set<String>
   }
 
-  private var roots: [Node] = []
-  private var nodes: [String: Node] = [:]
+  private var roots: [SidebarNode] = []
+  private var nodes: [String: SidebarNode] = [:]
+  private var lastProjection: Projection?
+  #if HARU_BENCH
+  private(set) var reloadCount = 0
+  private(set) var reconfiguredRowCount = 0
+  func resetBenchCounters() {
+    reloadCount = 0
+    reconfiguredRowCount = 0
+  }
+  #endif
+
+  /// Updates only the cells whose selection state changed without rebuilding
+  /// the navigation tree or reloading the outline.
+  func updateSelection(_ selectedIDs: Set<String>) {
+    guard let previous = lastProjection, previous.selected != selectedIDs else { return }
+    let changed = previous.selected.symmetricDifference(selectedIDs)
+    lastProjection = Projection(
+      structure: previous.structure,
+      rows: previous.rows,
+      selected: selectedIDs,
+      expanded: previous.expanded)
+    for id in changed {
+      guard let node = nodes[id] else { continue }
+      node.item.selected = selectedIDs.contains(id)
+      let row = outline.row(forItem: node)
+      guard row >= 0,
+        let cell = outline.rowView(atRow: row, makeIfNecessary: false)?
+          .view(atColumn: 0) as? SidebarCell else { continue }
+      cell.configure(node, inset: inset)
+      #if HARU_BENCH
+      reconfiguredRowCount += 1
+      #endif
+    }
+  }
 
   func update(items: [SidebarItem]) {
-    var next: [String: Node] = [:]
-    var structureChanged = false
-    var resized = [Node]()
-    func reconcile(_ items: [SidebarItem], previous: [Node]) -> [Node] {
-      if items.count != previous.count || !zip(items, previous).allSatisfy({ $0.id == $1.item.id }) {
-        structureChanged = true
-      }
-      return items.map { item in
-        let node = nodes[item.id] ?? Node(item)
-        if node.item.height != item.height { resized.append(node) }
+    var nextNodes = [String: SidebarNode]()
+    var structure = [Projection.Entry]()
+    var rows = [String: Projection.Appearance]()
+    var selected = Set<String>()
+    var expanded = Set<String>()
+    func reconcile(_ items: [SidebarItem], depth: Int) -> [SidebarNode] {
+      items.map { item in
+        structure.append(.init(id: item.id, depth: depth))
+        rows[item.id] = .init(item)
+        if item.selected { selected.insert(item.id) }
+        if item.expanded { expanded.insert(item.id) }
+        let node = nodes[item.id] ?? SidebarNode(item)
         node.item = item
-        next[item.id] = node
-        node.children = reconcile(item.children, previous: node.children)
+        nextNodes[item.id] = node
+        node.children = reconcile(item.children, depth: depth + 1)
         return node
       }
     }
-    roots = reconcile(items, previous: roots)
-    nodes = next
-    if structureChanged { outline.reloadData() }
-    let animate = !structureChanged && outline.window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    func expand(_ rows: [Node]) {
+    roots = reconcile(items, depth: 0)
+    nodes = nextNodes
+    let projection = Projection(structure: structure, rows: rows, selected: selected, expanded: expanded)
+    let previous = lastProjection
+    lastProjection = projection
+    guard let previous else {
+      #if HARU_BENCH
+      reloadCount += 1
+      #endif
+      outline.reloadData()
+      syncExpansion(animate: false)
+      return
+    }
+    if previous.structure != projection.structure {
+      #if HARU_BENCH
+      reloadCount += 1
+      #endif
+      outline.reloadData()
+      syncExpansion(animate: false)
+      return
+    }
+    var appearanceChanged = Set<String>()
+    for (id, row) in rows where previous.rows[id] != row { appearanceChanged.insert(id) }
+    let selectionChanged = previous.selected.symmetricDifference(selected)
+    let expansionChanged = previous.expanded.symmetricDifference(expanded)
+    let resized = appearanceChanged.filter { id in
+      guard let before = previous.rows[id], let after = rows[id] else { return false }
+      return before.height != after.height
+    }
+    if !expansionChanged.isEmpty {
+      let animate = outline.window?.isVisible == true
+        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      syncExpansion(animate: animate)
+    }
+    if !resized.isEmpty {
+      let indexes = IndexSet(resized.compactMap { id -> Int? in
+        guard let node = nodes[id] else { return nil }
+        let row = outline.row(forItem: node)
+        return row >= 0 ? row : nil
+      })
+      if !indexes.isEmpty { outline.noteHeightOfRows(withIndexesChanged: indexes) }
+    }
+    let affected = appearanceChanged.union(selectionChanged).union(expansionChanged)
+    guard !affected.isEmpty else { return }
+    for id in affected {
+      guard let node = nodes[id] else { continue }
+      let row = outline.row(forItem: node)
+      guard row >= 0,
+        let cell = outline.rowView(atRow: row, makeIfNecessary: false)?
+          .view(atColumn: 0) as? SidebarCell else { continue }
+      cell.configure(node, inset: inset)
+      #if HARU_BENCH
+      reconfiguredRowCount += 1
+      #endif
+    }
+  }
+
+  private func syncExpansion(animate: Bool) {
+    func expand(_ rows: [SidebarNode]) {
       for node in rows where !node.children.isEmpty {
         if node.item.expanded {
           if !outline.isItemExpanded(node) { (animate ? outline.animator() : outline).expandItem(node) }
@@ -181,37 +328,28 @@ final class SidebarOutline: NSScrollView, NSOutlineViewDataSource, NSOutlineView
       context.duration = animate ? 0.16 : 0
       expand(roots)
     }
-    if !structureChanged {
-      if !resized.isEmpty {
-        outline.noteHeightOfRows(withIndexesChanged: IndexSet(resized.map { outline.row(forItem: $0) }.filter { $0 >= 0 }))
-      }
-      outline.enumerateAvailableRowViews { [outline] rowView, index in
-        guard let node = outline.item(atRow: index) as? Node,
-          let cell = rowView.view(atColumn: 0) as? SidebarCell else { return }
-        cell.configure(node.item, inset: self.inset)
-      }
-    }
   }
 
   func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-    ((item as? Node)?.children ?? roots).count
+    ((item as? SidebarNode)?.children ?? roots).count
   }
   func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-    ((item as? Node)?.children ?? roots)[index]
+    ((item as? SidebarNode)?.children ?? roots)[index]
   }
   func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-    (item as? Node)?.children.isEmpty == false
+    (item as? SidebarNode)?.children.isEmpty == false
   }
   func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { false }
   func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-    let node = item as! Node
+    let node = item as! SidebarNode
     return node.item.height + spacing
   }
   func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
     let id = NSUserInterfaceItemIdentifier("sidebar-item")
     let cell = outlineView.makeView(withIdentifier: id, owner: self) as? SidebarCell ?? SidebarCell()
     cell.identifier = id
-    cell.configure((item as! Node).item, inset: inset)
+    guard let node = item as? SidebarNode else { return cell }
+    cell.configure(node, inset: inset)
     return cell
   }
 }

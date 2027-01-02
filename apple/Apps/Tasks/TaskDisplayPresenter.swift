@@ -91,7 +91,9 @@ enum DisplayTiming {
       controller.apply(next, animated: motion && isPresented, force: force)
     }
     let rect = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
-    let available = window.screen.map { max(rect.minY - $0.visibleFrame.minY, $0.visibleFrame.maxY - rect.maxY) - 40 } ?? 600
+    let available = window.screen.map {
+      max(rect.minY - $0.visibleFrame.minY, $0.visibleFrame.maxY - rect.maxY) - HaruMetrics.Menu.padding * 4
+    } ?? 600
     let size = DisplayTiming.measure("Measure popover") { controller.measure(maxHeight: available) }
     DisplayTiming.measure("Resize menu") {
       if popover.anchor != nil { popover.position(size: size, animated: motion) }
@@ -100,7 +102,10 @@ enum DisplayTiming {
   }
 
   func dismiss(_ reason: DismissReason) {
-    popover?.close()
+    guard let popover else { return }
+    popover.close()
+    // A panel that never acquired a parent cannot fire didClose.
+    if self.popover === popover { clear() }
   }
 
   private func clear() {

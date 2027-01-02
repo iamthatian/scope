@@ -20,6 +20,14 @@ enum HaruTypography {
     static var sectionCaption: NSFont { .systemFont(ofSize: 12, weight: .medium) }
     static var body: NSFont { .systemFont(ofSize: 13.5, weight: .regular) }
     static var inlineTitle: NSFont { .systemFont(ofSize: 15, weight: .semibold) }
+    /// Standard action-row label inside menus, dropdowns, and menu-like settings panels.
+    static var menuAction: NSFont { .systemFont(ofSize: HaruMetrics.Menu.textSize, weight: .regular) }
+    /// Emphasized menu action label (selected option, grouped trigger).
+    static var menuActionMedium: NSFont { .systemFont(ofSize: HaruMetrics.Menu.textSize, weight: .medium) }
+    /// Menu section heading and group title.
+    static var menuSection: NSFont { .systemFont(ofSize: 12, weight: .medium) }
+    /// Menu shortcut hint and compact footer caption.
+    static var menuHint: NSFont { .systemFont(ofSize: 10, weight: .regular) }
   #else
     private static func preferred(_ style: UIFont.TextStyle, weight: UIFont.Weight) -> UIFont {
       let descriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style)
@@ -37,5 +45,13 @@ enum HaruTypography {
     static var sectionCaption: UIFont { preferred(.footnote, weight: .medium) }
     static var body: UIFont { .preferredFont(forTextStyle: .body) }
     static var inlineTitle: UIFont { preferred(.title3, weight: .semibold) }
+    /// Standard action-row label inside menus, dropdowns, and menu-like settings panels.
+    static var menuAction: UIFont { .preferredFont(forTextStyle: .subheadline) }
+    /// Emphasized menu action label (selected option, grouped trigger).
+    static var menuActionMedium: UIFont { preferred(.subheadline, weight: .medium) }
+    /// Menu section heading and group title.
+    static var menuSection: UIFont { preferred(.footnote, weight: .medium) }
+    /// Menu shortcut hint and compact footer caption.
+    static var menuHint: UIFont { .preferredFont(forTextStyle: .caption2) }
   #endif
 }

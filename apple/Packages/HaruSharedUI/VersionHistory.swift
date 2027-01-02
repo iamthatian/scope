@@ -140,6 +140,7 @@ final class VersionHistory<Record: Entity>: NSViewController {
     versionPopup.target = self
     versionPopup.action = #selector(versionChanged)
     versionPopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    versionPopup.setAccessibilityLabel(String(localized: "Version"))
 
     let pickerRow = NSStackView(views: [pickerTitle, versionPopup])
     pickerRow.orientation = .horizontal
@@ -468,6 +469,7 @@ final class VersionHistory<Record: Entity>: UIViewController {
     pickerConfig.cornerStyle = .medium
     versionButton.configuration = pickerConfig
     versionButton.showsMenuAsPrimaryAction = true
+    versionButton.accessibilityLabel = String(localized: "Version")
 
     modeControl.selectedSegmentIndex = 0
     modeControl.accessibilityLabel = String(localized: "Display")

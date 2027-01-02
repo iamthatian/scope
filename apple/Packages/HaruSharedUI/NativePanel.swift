@@ -166,7 +166,6 @@ struct NativePanel {
             (control as? PanelSwitch)?.state = isOn ? .on : .off
           case .action(let name, _):
             (control as? PanelButton)?.title = name
-            control.toolTip = name
           case .segments(_, let titles, let index, _):
             guard let segments = control as? PanelSegments else { continue }
             segments.segmentCount = titles.count
@@ -240,6 +239,7 @@ struct NativePanel {
   func fittingSize(forWidth width: CGFloat) -> CGSize {
     #if os(macOS)
       setFrameSize(CGSize(width: width, height: frame.height))
+      layoutSubtreeIfNeeded()
       return CGSize(width: width, height: fittingSize.height)
     #else
       return systemLayoutSizeFitting(

@@ -11,6 +11,10 @@ struct HaruBlockLayoutMetrics: Equatable {
   let externalSpacing: CGFloat
   let topPadding: CGFloat
   let bottomPadding: CGFloat
+  let codeTopPadding: CGFloat
+  let codeBottomPadding: CGFloat
+  let codeLineSpacing: CGFloat
+  let quotePadding: CGFloat
   let horizontalPadding: CGFloat
   let cornerRadius: CGFloat
   let codeLineHeight: CGFloat
@@ -23,12 +27,16 @@ struct HaruBlockLayoutMetrics: Equatable {
   static func forScale(_ s: CGFloat) -> HaruBlockLayoutMetrics {
     let clamped = max(0.75, s)
     return HaruBlockLayoutMetrics(
-      externalSpacing: ((14 * clamped) * 2).rounded() / 2,
+      externalSpacing: ((16 * clamped) * 2).rounded() / 2,
       topPadding: 12,
       bottomPadding: 12,
+      codeTopPadding: 15,
+      codeBottomPadding: 15,
+      codeLineSpacing: ((3 * clamped) * 2).rounded() / 2,
+      quotePadding: ((4 * clamped) * 2).rounded() / 2,
       horizontalPadding: 14,
       cornerRadius: 7,
-      codeLineHeight: ((19.5 * clamped) * 2).rounded() / 2,
+      codeLineHeight: ((17 * clamped) * 2).rounded() / 2,
       emptySourceMinHeight: 44,
       codeGutterGap: 12,
       calloutLeadingIndent: 38,
@@ -108,8 +116,7 @@ struct HaruBlockLayoutMetrics: Equatable {
   }
 
   static func inlineCodeFont(base: EditorFont) -> EditorFont {
-    let s = scale(for: base)
-    return .monospacedSystemFont(ofSize: roundToHalf(12.5 * s), weight: .regular)
+    return .monospacedSystemFont(ofSize: base.pointSize, weight: .regular)
   }
 
   /// Dynamic line-number gutter width (minimum 24 pt, expands for 3+ digit line counts).
@@ -146,11 +153,11 @@ struct HaruBlockLayoutMetrics: Equatable {
     let s = scale(for: base)
     let metrics = HaruBlockLayoutMetrics.forScale(s)
     let digits = showLineNumbers ? max(2, String(max(1, lineCount)).count) : 0
-    let desiredBefore: CGFloat = firstLine ? metrics.externalSpacing + metrics.topPadding : 0
+    let desiredBefore: CGFloat = firstLine ? metrics.externalSpacing + metrics.codeTopPadding : 0
     let desiredAfter: CGFloat = lastLine
-      ? (nextIsEmpty ? metrics.bottomPadding : metrics.externalSpacing + metrics.bottomPadding)
-      : 0
-    let before = isFirstBlock ? 0 : (firstLine ? max(metrics.topPadding, desiredBefore - previousAfter) : 0)
+      ? metrics.externalSpacing + metrics.codeBottomPadding
+      : metrics.codeLineSpacing
+    let before = isFirstBlock ? 0 : (firstLine ? max(metrics.codeTopPadding, desiredBefore - previousAfter) : 0)
     let after = desiredAfter
 
     let key = CodeStyleCacheKey(
@@ -167,8 +174,10 @@ struct HaruBlockLayoutMetrics: Equatable {
     let style = NSMutableParagraphStyle()
     style.paragraphSpacingBefore = before
     style.paragraphSpacing = after
-    style.minimumLineHeight = metrics.codeLineHeight
-    style.lineHeightMultiple = 1.0
+    style.minimumLineHeight = 0
+    style.maximumLineHeight = 0
+    style.lineHeightMultiple = continuousLineHeightMultiple
+    style.lineSpacing = 0
     style.lineBreakMode = wrapLines ? .byWordWrapping : .byCharWrapping
     let leading = codeContentLeadingIndent(lineCount: lineCount, scale: s, showLineNumbers: showLineNumbers)
     style.firstLineHeadIndent = leading
@@ -205,28 +214,33 @@ struct HaruBlockLayoutMetrics: Equatable {
 
   /// Desired vertical spacing before and after each block kind (at 1.0x scale).
   static func desiredSpacing(for kind: BlockKind, scale s: CGFloat) -> (before: CGFloat, after: CGFloat) {
+    let blockGap = roundToHalf(16 * s)
     switch kind {
-    case .heading(1): return (28 * s, 10 * s)
-    case .heading(2): return (24 * s, 8 * s)
-    case .heading(3): return (18 * s, 6 * s)
-    case .heading: return (14 * s, 4 * s)
-    case .body: return (0, 12 * s)
+    case .heading(1): return (28 * s, blockGap)
+    case .heading(2): return (24 * s, blockGap)
+    case .heading(3): return (18 * s, blockGap)
+    case .heading: return (14 * s, blockGap)
+    case .body: return (0, blockGap)
     case .listItem(_, let first, let last):
-      return (first ? 6 * s : 0, last ? 12 * s : 3 * s)
+      return (first ? blockGap : 0, last ? blockGap : roundToHalf(7 * s))
     case .codeBlock(let first, let last):
       let metrics = HaruBlockLayoutMetrics.forScale(s)
       return (
-        first ? metrics.externalSpacing + metrics.topPadding : 0,
-        last ? metrics.externalSpacing + metrics.bottomPadding : 0
+        first ? metrics.externalSpacing + metrics.codeTopPadding : 0,
+        last ? metrics.externalSpacing + metrics.codeBottomPadding : metrics.codeLineSpacing
       )
     case .tableAttachment:
-      return (16 * s, 16 * s)
+      return (blockGap, blockGap)
     case .tableHeader(let first, let last):
-      return (first ? 14 * s : 6 * s, last ? 16 * s : 8 * s)
+      return (first ? blockGap : 6 * s, last ? blockGap : 8 * s)
     case .tableRow(let last):
-      return (8 * s, last ? 16 * s : 8 * s)
+      return (8 * s, last ? blockGap : 8 * s)
     case .quote(let first, let last):
-      return (first ? 12 * s : 0, last ? 12 * s : 3 * s)
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      return (
+        first ? metrics.externalSpacing + metrics.quotePadding : 0,
+        last ? metrics.externalSpacing + metrics.quotePadding : roundToHalf(4 * s)
+      )
     case .callout(let first, let last):
       let metrics = HaruBlockLayoutMetrics.forScale(s)
       return (
@@ -234,9 +248,9 @@ struct HaruBlockLayoutMetrics: Equatable {
         last ? metrics.externalSpacing + metrics.bottomPadding : 4 * s
       )
     case .rule:
-      return (20 * s, 20 * s)
+      return (blockGap, blockGap)
     case .empty:
-      return (0, 12 * s)
+      return (0, blockGap)
     }
   }
 
@@ -261,11 +275,12 @@ struct HaruBlockLayoutMetrics: Equatable {
     let s = scale(for: base)
     let desired = desiredSpacing(for: kind, scale: s)
     let before: CGFloat
-    if case .quote(true, _) = kind {
-      before = desired.before
-    } else if case .callout(true, _) = kind {
+    if case .callout(true, _) = kind {
       let metrics = HaruBlockLayoutMetrics.forScale(s)
       before = isFirstBlock ? 0 : max(metrics.topPadding, desired.before - previousAfter)
+    } else if case .quote(true, _) = kind {
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      before = isFirstBlock ? metrics.quotePadding : max(metrics.quotePadding, desired.before - previousAfter)
     } else if isFirstBlock {
       before = 0
     } else if case .tableRow = kind {
@@ -312,13 +327,20 @@ struct HaruBlockLayoutMetrics: Equatable {
       style.maximumLineHeight = 0
       style.lineHeightMultiple = continuousLineHeightMultiple
       style.lineSpacing = 0
-      let levelIndent = CGFloat(indent) * 18 * s
+      // Shared measured marker column so bullets, checkboxes, and single-digit
+      // ordered numbers align wrapped text to the same content edge per depth.
+      let measuredDigitWidth = ("9. " as NSString).size(withAttributes: [.font: base]).width
+      let markerColumn = max(roundToHalf(18 * s), roundToHalf(measuredDigitWidth + 2 * s))
+      let levelIndent = CGFloat(indent) * markerColumn
       style.firstLineHeadIndent = levelIndent
-      style.headIndent = levelIndent + 18 * s
+      style.headIndent = levelIndent + markerColumn
+      style.tabStops = [NSTextTab(textAlignment: .left, location: levelIndent + markerColumn)]
     case .codeBlock:
       let metrics = HaruBlockLayoutMetrics.forScale(s)
-      style.minimumLineHeight = metrics.codeLineHeight
-      style.lineHeightMultiple = 1.0
+      style.minimumLineHeight = 0
+      style.maximumLineHeight = 0
+      style.lineHeightMultiple = continuousLineHeightMultiple
+      style.lineSpacing = 0
       style.firstLineHeadIndent = metrics.horizontalPadding
       style.headIndent = metrics.horizontalPadding
       style.tailIndent = -metrics.horizontalPadding

@@ -110,8 +110,8 @@ final class GalleryThumbnail<Record: Entity>: PlatformView {
   private let cache: GalleryThumbnails
   private let rowID: UUID
   private let key: String
-  private let subtitle: String
-  private let action: () -> Void
+  private var subtitle: String
+  private var action: () -> Void
 
   private let canvas = MediaPreviewImage.Canvas(frame: .zero)
   private let gradientLayer = CAGradientLayer()
@@ -154,6 +154,23 @@ final class GalleryThumbnail<Record: Entity>: PlatformView {
 
   deinit {
     loadTask?.cancel()
+  }
+
+  var contentKey: String { key }
+
+  func update(subtitle: String, action: @escaping () -> Void) {
+    self.subtitle = subtitle
+    self.action = action
+    #if os(macOS)
+      captionLabel.stringValue = subtitle
+      toolTip = String(localized: "Preview attachment")
+      setAccessibilityLabel(
+        subtitle.isEmpty ? String(localized: "Preview attachment") : subtitle)
+    #else
+      captionLabel.text = subtitle
+      accessibilityLabel = subtitle.isEmpty
+        ? String(localized: "Preview attachment") : subtitle
+    #endif
   }
 
   private func setup() {
@@ -214,10 +231,13 @@ final class GalleryThumbnail<Record: Entity>: PlatformView {
 
   private func load() {
     loadTask?.cancel()
+    let cache = self.cache
+    let library = self.library
+    let rowID = self.rowID
+    let key = self.key
     loadTask = Task { [weak self] in
-      guard let self else { return }
-      let cg = await self.cache.thumbnail(self.key, row: self.rowID, library: self.library)
-      guard !Task.isCancelled, let cg else { return }
+      let cg = await cache.thumbnail(key, row: rowID, library: library)
+      guard !Task.isCancelled, let cg, let self else { return }
       self.canvas.display(MediaPreviewImage(image: cg, fill: true))
     }
   }
@@ -269,6 +289,11 @@ final class GalleryThumbnail<Record: Entity>: PlatformView {
       contextMenuBuilder?()
     }
 
+    override func accessibilityPerformPress() -> Bool {
+      action()
+      return true
+    }
+
     private func updateHoverAppearance() {
       gradientLayer.isHidden = !hovering
       captionLabel.isHidden = !hovering
@@ -284,6 +309,11 @@ final class GalleryThumbnail<Record: Entity>: PlatformView {
 
     @objc private func handleTap() {
       action()
+    }
+
+    override func accessibilityActivate() -> Bool {
+      action()
+      return true
     }
   #endif
 }
@@ -364,6 +394,8 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
   private var ocrJob: Task<Void, Never>?
   private var preloadTask: Task<Void, Never>?
   private var observation: AnyCancellable?
+  private var photoTiles: [String: GalleryThumbnail<Record>] = [:]
+  private var columns = 4
 
   private let searchField = NSSearchField()
   private let scrollView = NSScrollView()
@@ -481,10 +513,32 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
     preloadOCR()
   }
 
+  override func viewWillAppear() {
+    super.viewWillAppear()
+    if let preloadTask, !preloadTask.isCancelled { return }
+    preloadOCR()
+  }
+
   override func viewWillDisappear() {
     super.viewWillDisappear()
     ocrJob?.cancel()
     preloadTask?.cancel()
+    presenter.detach()
+  }
+
+  override func viewDidLayout() {
+    super.viewDidLayout()
+    let next = galleryColumns()
+    if next != columns {
+      columns = next
+      rebuild()
+    }
+  }
+
+  private func galleryColumns() -> Int {
+    let available = max(0, view.bounds.width - 32)
+    let width = available > 0 ? available : 588
+    return max(1, Int((width + 10) / (132 + 10)))
   }
 
   func controlTextDidChange(_ obj: Notification) {
@@ -505,6 +559,31 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
     }
   }
 
+  private func photoTile(for item: GalleryItem<Record>) -> GalleryThumbnail<Record> {
+    let action: () -> Void = { [weak self] in
+      guard let self else { return }
+      self.presenter.presentPreview(
+        key: item.key, name: item.name, library: self.library, rowID: item.row.id,
+        recordID: item.recordID)
+    }
+    if let tile = photoTiles[item.id], tile.contentKey == item.key {
+      tile.update(subtitle: item.row.name, action: action)
+      return tile
+    }
+    photoTiles.removeValue(forKey: item.id)
+    let tile = GalleryThumbnail(
+      library: library,
+      cache: thumbnails,
+      rowID: item.row.id,
+      key: item.key,
+      subtitle: item.row.name,
+      action: action
+    )
+    tile.heightAnchor.constraint(equalToConstant: 120).isActive = true
+    photoTiles[item.id] = tile
+    return tile
+  }
+
   private func rebuild() {
     for sub in contentStack.arrangedSubviews {
       contentStack.removeArrangedSubview(sub)
@@ -513,6 +592,10 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
     let items = collectGalleryItems(library: library, query: query, recognized: recognized)
     let photos = items.filter { $0.kind == .image }
     let files = items.filter { $0.kind != .image }
+    let photoIDs = Set(photos.map(\.id))
+    for id in photoTiles.keys.filter({ !photoIDs.contains($0) }) {
+      photoTiles.removeValue(forKey: id)?.removeFromSuperview()
+    }
 
     if items.isEmpty {
       scrollView.isHidden = true
@@ -535,30 +618,19 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
     }
 
     if !photos.isEmpty {
-      let columns = 4
+      let columnCount = max(1, columns)
       var idx = 0
       while idx < photos.count {
         let rowStack = NSStackView()
         rowStack.orientation = .horizontal
         rowStack.distribution = .fillEqually
         rowStack.spacing = 10
-        for col in 0..<columns {
+        for col in 0..<columnCount {
           let i = idx + col
           if i < photos.count {
             let item = photos[i]
-            let tile = GalleryThumbnail(
-              library: library,
-              cache: thumbnails,
-              rowID: item.row.id,
-              key: item.key,
-              subtitle: item.row.name
-            ) { [weak self] in
-              guard let self else { return }
-              self.presenter.presentPreview(
-                key: item.key, name: item.name, library: self.library, rowID: item.row.id, recordID: item.recordID
-              )
-            }
-            tile.heightAnchor.constraint(equalToConstant: 120).isActive = true
+            let tile = photoTile(for: item)
+            tile.removeFromSuperview()
             tile.contextMenuBuilder = { [weak self] in self?.buildContextMenu(for: item) ?? NSMenu() }
             rowStack.addArrangedSubview(tile)
           } else {
@@ -569,7 +641,7 @@ final class AttachmentBrowser<Record: Entity>: NSViewController, NSSearchFieldDe
         }
         contentStack.addArrangedSubview(rowStack)
         rowStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -32).isActive = true
-        idx += columns
+        idx += columnCount
       }
     }
 
@@ -915,6 +987,8 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
   private var ocrJob: Task<Void, Never>?
   private var preloadTask: Task<Void, Never>?
   private var observation: AnyCancellable?
+  private var photoTiles: [String: GalleryThumbnail<Record>] = [:]
+  private var columns = 2
 
   private let searchController = UISearchController(searchResultsController: nil)
   private let scrollView = UIScrollView()
@@ -1000,10 +1074,36 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
     preloadOCR()
   }
 
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    if let preloadTask, !preloadTask.isCancelled { return }
+    preloadOCR()
+  }
+
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
     ocrJob?.cancel()
     preloadTask?.cancel()
+    if isBeingDismissed || isMovingFromParent
+      || navigationController?.isBeingDismissed == true
+    {
+      presenter.detach()
+    }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    let next = galleryColumns()
+    if next != columns {
+      columns = next
+      rebuild()
+    }
+  }
+
+  private func galleryColumns() -> Int {
+    let available = max(0, view.bounds.width - 32)
+    let width = available > 0 ? available : 358
+    return max(1, Int((width + 10) / (132 + 10)))
   }
 
   func updateSearchResults(for searchController: UISearchController) {
@@ -1024,6 +1124,31 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
     }
   }
 
+  private func photoTile(for item: GalleryItem<Record>) -> GalleryThumbnail<Record> {
+    let action: () -> Void = { [weak self] in
+      guard let self else { return }
+      self.presenter.presentPreview(
+        key: item.key, name: item.name, library: self.library, rowID: item.row.id,
+        recordID: item.recordID)
+    }
+    if let tile = photoTiles[item.id], tile.contentKey == item.key {
+      tile.update(subtitle: item.row.name, action: action)
+      return tile
+    }
+    photoTiles.removeValue(forKey: item.id)
+    let tile = GalleryThumbnail(
+      library: library,
+      cache: thumbnails,
+      rowID: item.row.id,
+      key: item.key,
+      subtitle: item.row.name,
+      action: action
+    )
+    tile.heightAnchor.constraint(equalToConstant: 120).isActive = true
+    photoTiles[item.id] = tile
+    return tile
+  }
+
   private func rebuild() {
     for sub in contentStack.arrangedSubviews {
       contentStack.removeArrangedSubview(sub)
@@ -1032,6 +1157,10 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
     let items = collectGalleryItems(library: library, query: query, recognized: recognized)
     let photos = items.filter { $0.kind == .image }
     let files = items.filter { $0.kind != .image }
+    let photoIDs = Set(photos.map(\.id))
+    for id in photoTiles.keys.filter({ !photoIDs.contains($0) }) {
+      photoTiles.removeValue(forKey: id)?.removeFromSuperview()
+    }
 
     if items.isEmpty {
       scrollView.isHidden = true
@@ -1056,30 +1185,19 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
     }
 
     if !photos.isEmpty {
-      let columns = 2
+      let columnCount = max(1, columns)
       var idx = 0
       while idx < photos.count {
         let rowStack = UIStackView()
         rowStack.axis = .horizontal
         rowStack.distribution = .fillEqually
         rowStack.spacing = 10
-        for col in 0..<columns {
+        for col in 0..<columnCount {
           let i = idx + col
           if i < photos.count {
             let item = photos[i]
-            let tile = GalleryThumbnail(
-              library: library,
-              cache: thumbnails,
-              rowID: item.row.id,
-              key: item.key,
-              subtitle: item.row.name
-            ) { [weak self] in
-              guard let self else { return }
-              self.presenter.presentPreview(
-                key: item.key, name: item.name, library: self.library, rowID: item.row.id, recordID: item.recordID
-              )
-            }
-            tile.heightAnchor.constraint(equalToConstant: 120).isActive = true
+            let tile = photoTile(for: item)
+            tile.removeFromSuperview()
             tile.contextMenuBuilder = { [weak self] in self?.buildContextMenu(for: item) ?? UIMenu() }
             rowStack.addArrangedSubview(tile)
           } else {
@@ -1089,7 +1207,7 @@ final class AttachmentBrowser<Record: Entity>: UIViewController, UISearchResults
           }
         }
         contentStack.addArrangedSubview(rowStack)
-        idx += columns
+        idx += columnCount
       }
     }
 

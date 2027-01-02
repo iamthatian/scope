@@ -191,25 +191,32 @@ import UIKit
     var title: String {
       switch self {
       case .dismissWithChanges:
-        return "Discard unsaved task?"
+        return String(localized: "Discard unsaved task?")
       case .explicitDiscard:
-        return "Discard this draft?"
+        return String(localized: "Discard this draft?")
       case .replaceRetainedDraft:
-        return "Replace unfinished task draft?"
+        return String(localized: "Replace unfinished task draft?")
       }
     }
 
     var message: String {
       switch self {
       case .dismissWithChanges:
-        return "You have unsaved changes in this task. You can save it as a draft to finish later or discard it."
+        return String(
+          localized:
+            "You have unsaved changes in this task. You can save it as a draft to finish later or discard it."
+        )
       case .explicitDiscard:
-        return "Your changes to this new task will be permanently discarded."
+        return String(localized: "Your changes to this new task will be permanently discarded.")
       case .replaceRetainedDraft(_, let draftTitle):
         if let draftTitle, !draftTitle.isEmpty {
-          return "You have an unfinished task draft (“\(draftTitle)”). Starting a new task here will discard it."
+          return String(
+            localized:
+              "You have an unfinished task draft (“\(draftTitle)”). Starting a new task here will discard it."
+          )
         }
-        return "You have an unfinished task draft. Starting a new task here will discard it."
+        return String(
+          localized: "You have an unfinished task draft. Starting a new task here will discard it.")
       }
     }
   }
@@ -236,6 +243,7 @@ import UIKit
     @Published var submitting = false
     @Published var pendingDiscardPrompt: TaskComposerDiscardPrompt? = nil
     @Published var pendingSubtaskText = ""
+    private var validationFeedbackDocumentID: UUID?
 
     init(persistDrafts: Bool = true) {
       self.persistDrafts = persistDrafts
@@ -248,6 +256,25 @@ import UIKit
     var hasUnsavedInput: Bool {
       draft.hasMeaningfulContent
         || !pendingSubtaskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: - Typed Validation Feedback
+
+    /// Publishes user-facing validation through the shared feedback pipeline while
+    /// retaining the draft's authoritative validationError for existing callers.
+    private func failValidation(_ message: String, field: String? = nil, in w: TaskList) {
+      validationError = message
+      let id = draft.operationID
+      validationFeedbackDocumentID = id
+      w.feedback.post(
+        .invalidPropertyInput(documentID: id, field: field, message: message))
+    }
+
+    /// Clears the typed inline validation item owned by this draft attempt.
+    func resolveValidationFeedback(in w: TaskList) {
+      guard let id = validationFeedbackDocumentID else { return }
+      validationFeedbackDocumentID = nil
+      w.feedback.post(.invalidPropertyResolved(documentID: id, field: nil))
     }
 
     private var retainedDraftRow: CaptureRow? = nil
@@ -384,6 +411,7 @@ import UIKit
       validationError = nil
       revalidationNotice = nil
       pendingDiscardPrompt = nil
+      resolveValidationFeedback(in: w)
 
       composingHabit = habit
       retainedDraftRow = nil
@@ -403,6 +431,7 @@ import UIKit
         draft = restored
         pendingSubtaskText = ""
         isPresented = true
+        resolveValidationFeedback(in: w)
         focusTitleNonce += 1
         return
       }
@@ -421,6 +450,7 @@ import UIKit
     }
 
     func applyFreshContext(_ context: TaskCreationContext, in w: TaskList) {
+      resolveValidationFeedback(in: w)
       let resolved = Self.resolveContext(context, catalog: w.buildCatalogSnapshot(), now: Date())
       var next = TaskComposerDraft()
       next.origin = resolved.origin
@@ -518,11 +548,10 @@ import UIKit
     }
 
     func cancelDiscardPrompt() {
-      let wasPresented = isPresented
+      // The modal presentation token restores the editor's responder and
+      // selection. Re-focusing the title here would steal focus from a
+      // description edit that was in progress before the prompt appeared.
       pendingDiscardPrompt = nil
-      if wasPresented {
-        focusTitleNonce += 1
-      }
     }
 
     func confirmReplaceRetainedDraft(with context: TaskCreationContext, in w: TaskList) {
@@ -535,6 +564,7 @@ import UIKit
 
     func resumeRetainedDraft(in w: TaskList) {
       pendingDiscardPrompt = nil
+      resolveValidationFeedback(in: w)
       if let restored = loadRetainedDraft() {
         draft = restored
         pendingSubtaskText = ""
@@ -622,6 +652,7 @@ import UIKit
 
       revalidationNotice = reval.notice
       validationError = nil
+      resolveValidationFeedback(in: w)
     }
 
     func setStatus(_ stage: Stage?, defaultStageID: String) {
@@ -798,7 +829,7 @@ import UIKit
         let record = CollectionRecord(habit: definition, id: "group:" + draft.operationID.uuidString,
           kind: .habit, name: draft.title.trimmingCharacters(in: .whitespacesAndNewlines))
         guard w.saveGroup(record) else {
-          validationError = w.error ?? String(localized: "Could not save habit.")
+          failValidation(w.error ?? String(localized: "Could not save habit."), in: w)
           return false
         }
         discardDraft()
@@ -807,20 +838,22 @@ import UIKit
       }
       let finalTitle = normalizedTitle
       guard !finalTitle.isEmpty else {
-        validationError = "Enter a task title."
+        failValidation(String(localized: "Enter a task title."), field: "title", in: w)
         return false
       }
 
       let catalog = w.buildCatalogSnapshot()
       let validation = Self.validateDraft(draft: buildValidationInput(titleOverride: finalTitle), catalog: catalog)
       guard validation.valid else {
-        validationError = validation.errors.first ?? "Check task properties before creating."
+        failValidation(
+          validation.errors.first ?? String(localized: "Check task properties before creating."),
+          field: "properties", in: w)
         return false
       }
 
       if let parent = effectiveParentID.flatMap(UUID.init(uuidString:)),
         !w.canAddSubtask(to: parent, additionalDepth: draft.subtasks.isEmpty ? 0 : 1) {
-        validationError = TaskList.taskDepthHint
+        failValidation(TaskList.taskDepthHint, field: "parent", in: w)
         return false
       }
       submitting = true
@@ -913,6 +946,7 @@ import UIKit
         }
 
         clearRetainedDraft()
+        resolveValidationFeedback(in: w)
 
         if continueAdding {
           // Retain original creation context, clear title/description/per-task overrides & operationID
@@ -930,7 +964,7 @@ import UIKit
         }
         return true
       } catch {
-        validationError = error.localizedDescription
+        failValidation(error.localizedDescription, in: w)
         return false
       }
     }
@@ -1003,7 +1037,8 @@ import UIKit
       if let decoded = try? JSONDecoder().decode(DraftValidationResult.self, from: Data(raw.utf8)) {
         return decoded
       }
-      return DraftValidationResult(valid: false, errors: ["Unable to validate task draft."])
+      return DraftValidationResult(
+        valid: false, errors: [String(localized: "Unable to validate task draft.")])
     }
 
     // MARK: - Local Encrypted Draft Storage (CaptureQueue)

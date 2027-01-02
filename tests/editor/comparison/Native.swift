@@ -347,5 +347,184 @@ import AppKit
     run("A27", "abcdef", 0, 0, "heading", back)
     run("code2", "foo", 3, 0, "fence") { enter($0); enter($0) }
     run("code3", "foo", 3, 0, "fence") { enter($0); enter($0); enter($0) }
+
+    // Semantic editing regression acceptance checks (P0/P1 cutover).
+    // 1. Populated code with auto-indent: triple-Return exits cleanly; Undo/Redo restores.
+    run(nil, "fn main() {\n    println!(\"hi\");", 31, 0, "fence") { view in
+      enter(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");\n    ")
+      enter(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");\n\n    ")
+      enter(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");\n")
+      precondition(view.typingAttributes[RichRun.key("fence")] == nil)
+      precondition(view.performSemanticUndo())
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");\n\n    ")
+      precondition(view.performSemanticRedo())
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");\n")
+      // Backspace re-entry after exit returns to end of code without losing content.
+      back(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "fn main() {\n    println!(\"hi\");")
+    }
+    // 2. Deliberate user-typed whitespace is NOT treated as disposable auto-indent.
+    run(nil, "let v = 1", 9, 0, "fence") { view in
+      enter(view)
+      view.insertText("  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+      enter(view)
+      enter(view)
+      precondition(view.typingAttributes[RichRun.key("fence")] as? String == "swift")
+    }
+    // 3. Interior blank lines stay inside source; Shift-Return always stays inside.
+    run(nil, "line1\n\nline3", 6, 0, "fence") { view in
+      enter(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "line1\n\n\nline3")
+      precondition(view.textStorage!.attribute(RichRun.key("fence"), at: 6, effectiveRange: nil) as? String == "swift")
+    }
+    run(nil, "let x = 1\n\n", 11, 0, "fence") { view in
+      view.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "let x = 1\n\n\n")
+      precondition(view.typingAttributes[RichRun.key("fence")] as? String == "swift")
+    }
+    // 4. Mid-document code triple-Return exits cleanly before following prose.
+    run(nil, "let a = 1\nFollowing", 9) { view in
+      view.loadRich("let a = 1\nFollowing", runs: [RichRun(kind: "fence", start: 0, length: 10, value: "swift")], embeds: [])
+      view.setSelectedRange(NSRange(location: 9, length: 0))
+      enter(view); enter(view); enter(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "let a = 1\n\nFollowing")
+      precondition(view.selectedRange() == NSRange(location: 10, length: 0))
+      precondition(view.typingAttributes[RichRun.key("fence")] == nil)
+    }
+    // 5. Mermaid & LaTeX source blocks use identical triple-Return exit and render preview.
+    for (lang, src) in [("mermaid-source", "graph LR\nA --> B"), ("latex-source", #"E = mc^2"#)] {
+      run(nil, src, src.utf16.count) { view in
+        view.loadRich(src, runs: [RichRun(kind: "fence", start: 0, length: src.utf16.count, value: lang)], embeds: [])
+        view.setSelectedRange(NSRange(location: src.utf16.count, length: 0))
+        enter(view)
+        precondition(WritingObject.read(view.textStorage!, at: 0) == nil)
+        enter(view)
+        precondition(WritingObject.read(view.textStorage!, at: 0) == nil)
+        enter(view)
+        let restored = WritingObject.read(view.textStorage!, at: 0)
+        precondition(restored?.0.source == src)
+        precondition(view.typingAttributes[RichRun.key("fence")] == nil)
+      }
+    }
+    // 6. Callout & blockquote exit on 2nd Return at EOF and mid-document identically.
+    for quoteVal in ["NOTE", "1"] {
+      for trailing in ["", "\nNext"] {
+        let body = "Hello" + trailing
+        let runLen = trailing.isEmpty ? 5 : 6
+        run(nil, body, 5) { view in
+          view.loadRich(body, runs: [RichRun(kind: "quote", start: 0, length: runLen, value: quoteVal)], embeds: [])
+          view.setSelectedRange(NSRange(location: 5, length: 0))
+          enter(view)
+          precondition(view.typingAttributes[RichRun.key("quote")] != nil, "1st Return must stay inside \(quoteVal)")
+          enter(view)
+          precondition(view.typingAttributes[RichRun.key("quote")] == nil, "2nd Return must exit \(quoteVal) (trailing=\(trailing.debugDescription))")
+        }
+      }
+    }
+    // 7. Cmd-Return inside code exits without triggering submitDraft.
+    run(nil, "let q = 1", 9, 0, "fence") { view in
+      var submitted = false
+      view.submitDraft = { submitted = true }
+      let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: 0, windowNumber: view.window!.windowNumber, context: nil,
+        characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+      precondition(view.performKeyEquivalent(with: ev))
+      precondition(!submitted, "Cmd-Return inside code must not submit draft")
+      precondition(view.typingAttributes[RichRun.key("fence")] == nil)
+    }
+    // 8. N01 & N02: Typing replaces selected object; arrow navigation does not mutate content.
+    run(nil, "Tail", 0) { view in
+      let img = HaruEmbedAttachment(embedID: "n01-native", kindRaw: "image")
+      precondition(view.insertEmbeds([img]))
+      view.setSelectedRange(NSRange(location: 0, length: 1))
+      let beforeNav = HaruBlockSentinel.logicalString(of: view.textStorage!)
+      let revBefore = view.documentRevision
+      view.doCommand(by: #selector(NSResponder.moveLeft(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == beforeNav)
+      precondition(view.documentRevision == revBefore)
+      view.setSelectedRange(NSRange(location: 0, length: 1))
+      view.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "X\nTail")
+      precondition(view.selectedRange() == NSRange(location: 1, length: 0))
+    }
+    // 9. Non-table 0xFFFC payload classification in BlockDropResolver.
+    do {
+      let s = NSMutableAttributedString(string: "\u{fffc}\n\u{fffc}\n")
+      s.addAttribute(RichRun.key("payload"), value: "\"E = mc^2\"", range: NSRange(location: 0, length: 1))
+      s.addAttribute(RichRun.key("math"), value: "tex", range: NSRange(location: 0, length: 1))
+      s.addAttribute(RichRun.key("payload"), value: "\"graph LR\"", range: NSRange(location: 2, length: 1))
+      precondition(BlockDropResolver.structuralBlock(at: 0, in: s, logicalLength: s.length)?.kind == .equation)
+      precondition(BlockDropResolver.structuralBlock(at: 2, in: s, logicalLength: s.length)?.kind == .diagram)
+    }
+    // 10. H01, H03, H05: Heading shortcut reversal, first typed H1 character, and uniform Backspace join.
+    run(nil, "Prior\n#", 7) { view in
+      view.insertText(" ", replacementRange: view.selectedRange())
+      back(view)
+      precondition(HaruBlockSentinel.logicalString(of: view.textStorage!) == "Prior\n# ",
+        "H01: Immediate Backspace after `# ` must restore literal trigger without eating prior newline, got \(HaruBlockSentinel.logicalString(of: view.textStorage!).debugDescription)")
+    }
+    run(nil, "Prior\n#", 7) { view in
+      view.insertText(" ", replacementRange: view.selectedRange())
+      view.insertText("A", replacementRange: view.selectedRange())
+      let snap = view.projection.publication(in: view.textStorage!)
+      precondition(snap.body == "Prior\nA", "H03 body mismatch: \(snap.body.debugDescription)")
+      precondition(snap.runs.contains(where: { $0.kind == "heading" && $0.start == 6 && $0.length == 1 }),
+        "H03: First typed letter after `# ` must belong to H1, got runs \(snap.runs)")
+    }
+    run(nil, "Prior\nTitle", 6) { view in
+      view.loadRich("Prior\nTitle", runs: [RichRun(kind: "heading", start: 6, length: 5, value: "1")], embeds: [])
+      view.setSelectedRange(NSRange(location: 6, length: 0))
+      back(view)
+      let snap = view.projection.publication(in: view.textStorage!)
+      precondition(snap.body == "PriorTitle" && view.selectedRange() == NSRange(location: 5, length: 0))
+      precondition(!snap.runs.contains(where: { $0.kind == "heading" }),
+        "H05: Joining H1 into preceding prose must not leave a half-heading paragraph: \(snap.runs)")
+    }
+    // 11. A22: Rectangular table paste (tile 1x2 over 2x2, clip 3x3 over 2x2 without mutating neighbors).
+    do {
+      let base = HaruTableBlock(
+        alignments: [.left, .left, .left],
+        header: HaruTableRow([HaruTableCell("H0"), HaruTableCell("H1"), HaruTableCell("H2")]),
+        rows: [
+          HaruTableRow([HaruTableCell("R1C0"), HaruTableCell("R1C1"), HaruTableCell("R1C2")]),
+          HaruTableRow([HaruTableCell("R2C0"), HaruTableCell("R2C1"), HaruTableCell("R2C2")]),
+        ]
+      )
+      let tiled = base.pastingCells([[HaruTableCell("X"), HaruTableCell("Y")]], into: (minRow: 1, maxRow: 2, minCol: 0, maxCol: 1))
+      precondition(tiled.rows[0].cells.map(\.text) == ["X", "Y", "R1C2"])
+      precondition(tiled.rows[1].cells.map(\.text) == ["X", "Y", "R2C2"])
+      let clipped = base.pastingCells([
+        [HaruTableCell("A"), HaruTableCell("B"), HaruTableCell("C")],
+        [HaruTableCell("D"), HaruTableCell("E"), HaruTableCell("F")],
+        [HaruTableCell("G"), HaruTableCell("H"), HaruTableCell("I")],
+      ], into: (minRow: 1, maxRow: 2, minCol: 0, maxCol: 1))
+      precondition(clipped.totalRowCount == 3 && clipped.columnCount == 3)
+      precondition(clipped.rows[0].cells.map(\.text) == ["A", "B", "R1C2"])
+      precondition(clipped.rows[1].cells.map(\.text) == ["D", "E", "R2C2"])
+    }
+    // 12. A17: Clipboard equivalence across 32,767 / 32,768 / 32,769 UTF-16 boundary.
+    for size in [32_767, 32_768, 32_769] {
+      let body = String(repeating: "a", count: size)
+      run(nil, body, 0, size, "bold") { view in
+        view.copy(nil)
+        view.loadRich("", runs: [], embeds: [])
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.paste(nil)
+        let snap = view.projection.publication(in: view.textStorage!)
+        precondition(snap.body.utf16.count == size, "Clipboard size mismatch at \(size): got \(snap.body.utf16.count)")
+        precondition(snap.runs.contains(where: { $0.kind == "bold" && $0.start == 0 && $0.length == size }),
+          "Clipboard lost bold mark across \(size) UTF-16 boundary")
+      }
+    }
+    // 13. EditorInputContext & BlockLayoutDescriptor consistency.
+    run(nil, "let x = 1\nlet y = 2", 0, 0, "fence") { view in
+      let ctx = EditorInputContext.resolve(in: view.textStorage!, selection: NSRange(location: 0, length: 0), projection: view.projection)
+      precondition(ctx.kind == .code && ctx.returnPolicy == .source(exitAfterTrailingBreaks: 2))
+      let desc = view.geometry.blockLayoutDescriptor(for: NSRange(location: 0, length: 19), nodeID: "code-1", ensureLayout: true)
+      precondition(desc != nil && desc!.logicalLines.count == 2 && desc!.outerBounds.height > 0)
+    }
   }
 }

@@ -1460,15 +1460,28 @@ final class HaruTableView: NSView, NSTextViewDelegate, TableHistoryResponder {
       ?? HaruTableCellPos(row: 0, col: 0)
     isEditingCell = false
     cellEditor.isHidden = true
-    let updated = attachment.table.pastingCells(grid, atRow: origin.row, col: origin.col)
-    commitTableMutation(updated)
-    cellSelection = HaruTableCellRange(
-      anchor: origin,
-      focus: HaruTableCellPos(
-        row: min(updated.totalRowCount - 1, origin.row + grid.count - 1),
-        col: min(updated.columnCount - 1, origin.col + (grid.map(\.count).max() ?? 1) - 1)
+    let isMultiCellSelection = cellSelection.map { ($0.maxRow > $0.minRow) || ($0.maxCol > $0.minCol) } ?? false
+    let updated: HaruTableBlock
+    let nextSelection: HaruTableCellRange
+    if isMultiCellSelection, let sel = cellSelection {
+      // Explicit multi-cell rectangle: tile/clip strictly within the selected rectangle.
+      updated = attachment.table.pastingCells(
+        grid,
+        into: (minRow: sel.minRow, maxRow: sel.maxRow, minCol: sel.minCol, maxCol: sel.maxCol)
       )
-    )
+      nextSelection = sel
+    } else {
+      updated = attachment.table.pastingCells(grid, atRow: origin.row, col: origin.col)
+      nextSelection = HaruTableCellRange(
+        anchor: origin,
+        focus: HaruTableCellPos(
+          row: min(updated.totalRowCount - 1, origin.row + grid.count - 1),
+          col: min(updated.columnCount - 1, origin.col + (grid.map(\.count).max() ?? 1) - 1)
+        )
+      )
+    }
+    commitTableMutation(updated)
+    cellSelection = nextSelection
     window?.makeFirstResponder(self)
     refreshLayout()
     return true

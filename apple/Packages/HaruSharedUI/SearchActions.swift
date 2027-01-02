@@ -9,6 +9,10 @@ import Foundation
 // MARK: - SearchActions (Filter Popover)
 
 #if os(macOS)
+  private final class FlippedSearchActionsContainer: NSView {
+    override var isFlipped: Bool { true }
+  }
+
   @MainActor
   final class SearchActions<Record: Entity>: NSViewController {
     private let w: Library<Record>
@@ -43,16 +47,23 @@ import Foundation
       stack.spacing = 8
       stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
       stack.translatesAutoresizingMaskIntoConstraints = false
-      scroll.documentView = stack
+      let container = FlippedSearchActionsContainer()
+      container.translatesAutoresizingMaskIntoConstraints = false
+      container.addSubview(stack)
+      scroll.documentView = container
 
       NSLayoutConstraint.activate([
         scroll.topAnchor.constraint(equalTo: root.topAnchor),
         scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
         scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-        stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-        stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-        stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+        container.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+        container.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        container.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+        stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        stack.topAnchor.constraint(equalTo: container.topAnchor),
+        stack.bottomAnchor.constraint(equalTo: container.bottomAnchor)
       ])
 
       rebuild()
@@ -699,6 +710,27 @@ import Foundation
 
   // MARK: - TaskViewStrip (macOS NSView & iOS UIView)
 
+  @MainActor
+  private enum SavedViewDrop {
+    static func handler(
+      session: SavedMove,
+      id: String,
+      move: @escaping (String) -> Bool
+    ) -> SpatialStringDropDelegate {
+      SpatialStringDropDelegate(
+        onEntered: { _ in session.hover(id, over: true) },
+        onUpdated: { _ in .move },
+        onExited: { session.hover(id, over: false) },
+        onPerform: { [weak session] ids, _ in
+          guard let session, let source = session.source, ids == [source], session.target == id
+          else { return false }
+          session.end()
+          return source != id && move(source)
+        }
+      )
+    }
+  }
+
   #if os(macOS)
     @MainActor
     final class TaskViewStrip: NSView {
@@ -707,17 +739,57 @@ import Foundation
       private let scroll = NSScrollView()
       private let pillsStack = NSStackView()
       private let actionsStack = NSStackView()
+      private let dragSurface = CalendarDragSurface(frame: .zero)
+      private let savedMove = SavedMove()
+      private var savedSlots = [String: SavedPillSlot]()
+      private var savedOrder = [String]()
+      private struct StripSnapshot: Equatable {
+        struct SavedEntry: Equatable {
+          let id: String
+          let name: String
+          let modified: Bool
+        }
+        let hasProjectOverview: Bool
+        let showingOverview: Bool
+        let activeView: TaskList.ViewIdentity
+        let defaultModified: Bool
+        let saved: [SavedEntry]
+        let temporary: [TaskList.ViewIdentity]
+        let viewModified: Bool
+        let viewConflict: Bool
+        let hasActiveFilter: Bool
+      }
+      private var lastSnapshot: StripSnapshot?
+      private var pendingReload = false
       private var subscription: AnyCancellable?
+      private var savedSubscription: AnyCancellable?
+      private var landingSubscription: AnyCancellable?
 
       private final class ViewPillButton: NSButton {
         var onTap: (() -> Void)?
         var contextMenuBuilder: (() -> NSMenu?)?
+        var dragEntry: MacDragController.Entry?
         var isSelectedPill = false { didSet { needsDisplay = true } }
         var isModifiedPill = false { didSet { needsDisplay = true } }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+          if window != nil && window !== newWindow {
+            MacDragController.shared.unregister(for: self)
+          }
+          super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+          super.viewDidMoveToWindow()
+          if window != nil, let dragEntry {
+            MacDragController.shared.register(dragEntry, for: self)
+          }
+        }
 
         override init(frame frameRect: NSRect) {
           super.init(frame: frameRect)
           isBordered = false
+          focusRingType = .none
           font = HaruTypography.compactControl
           target = self
           action = #selector(handleClick)
@@ -750,11 +822,13 @@ import Foundation
         self.w = w
         super.init(frame: CGRect(x: 0, y: 0, width: 400, height: TaskHeaderMetrics.strip))
 
+        addSubview(dragSurface)
+
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = false
         scroll.hasVerticalScroller = false
         scroll.documentView = pillsStack
-        addSubview(scroll)
+        dragSurface.addSubview(scroll)
 
         pillsStack.orientation = .horizontal
         pillsStack.alignment = .centerY
@@ -763,18 +837,31 @@ import Foundation
         actionsStack.orientation = .horizontal
         actionsStack.alignment = .centerY
         actionsStack.spacing = 6
-        addSubview(actionsStack)
+        dragSurface.addSubview(actionsStack)
 
         reload()
         subscription = w.objectWillChange
           .receive(on: RunLoop.main)
           .sink { [weak self] _ in self?.reload() }
+        savedSubscription = savedMove.$source
+          .merge(with: savedMove.$target)
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.updateSavedMoveLayout() }
+        landingSubscription = LandingVisibility.shared.$ids
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.updateSavedMoveLayout() }
       }
 
       required init?(coder: NSCoder) { nil }
 
+      override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { savedMove.end() }
+        super.viewWillMove(toWindow: newWindow)
+      }
+
       override func layout() {
         super.layout()
+        dragSurface.frame = bounds
         let actionsSize = actionsStack.fittingSize
         let actionsW = actionsStack.arrangedSubviews.isEmpty ? 0 : actionsSize.width
         actionsStack.frame = CGRect(x: bounds.width - actionsW, y: 0, width: actionsW, height: bounds.height)
@@ -782,9 +869,43 @@ import Foundation
         scroll.frame = CGRect(x: 0, y: 0, width: scrollW, height: bounds.height)
         let pillsW = max(scrollW, pillsStack.fittingSize.width)
         pillsStack.frame = CGRect(x: 0, y: 0, width: pillsW, height: bounds.height)
+        updateSavedMoveLayout(animated: false)
       }
 
-      private func reload() {
+        override var isHidden: Bool {
+          didSet {
+            if !isHidden && pendingReload { reload() }
+          }
+        }
+
+        private func reload() {
+          if isHidden {
+            pendingReload = true
+            return
+          }
+          pendingReload = false
+          let records = w.savedViews
+          let snapshot = StripSnapshot(
+            hasProjectOverview: w.hasProjectOverview,
+            showingOverview: w.showingOverview,
+            activeView: w.activeView,
+            defaultModified: w.modified(.defaultView),
+            saved: records.map {
+              .init(id: $0.id, name: $0.name, modified: w.modified(.saved($0.id)))
+            },
+            temporary: w.temporaryViews,
+            viewModified: w.viewModified,
+            viewConflict: w.viewConflict,
+            hasActiveFilter: w.hasActiveFilter
+          )
+          if snapshot == lastSnapshot { return }
+          lastSnapshot = snapshot
+          let order = records.map(\.id)
+        if order != savedOrder {
+          savedMove.end()
+          savedOrder = order
+        }
+        savedSlots.removeAll()
         pillsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         actionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
@@ -809,16 +930,14 @@ import Foundation
           menu: { [weak self] in self?.makeDefaultMenu(selected: defaultSelected) }
         )
 
-        for record in w.savedViews {
+        for record in records {
           let identity = TaskList.ViewIdentity.saved(record.id)
           let selected = !w.showingOverview && w.activeView == identity
-          addPill(
-            title: record.name,
+          addSavedPill(
+            record: record,
+            identity: identity,
             selected: selected,
-            modified: w.modified(identity),
-            temporary: false,
-            tap: { [weak self] in self?.w.activateView(identity) },
-            menu: { [weak self] in self?.makeSavedMenu(record, selected: selected) }
+            modified: w.modified(identity)
           )
         }
 
@@ -855,17 +974,18 @@ import Foundation
             addConfigButton(saveTitle, action: #selector(saveCurrentView))
           }
         }
+        updateSavedMoveLayout(animated: false)
         needsLayout = true
       }
 
-      private func addPill(
+      private func makePillButton(
         title: String,
         selected: Bool,
         modified: Bool,
         temporary: Bool,
         tap: @escaping () -> Void,
         menu: @escaping () -> NSMenu?
-      ) {
+      ) -> (ViewPillButton, CGFloat) {
         let btn = ViewPillButton()
         if temporary {
           let italic = NSFontManager.shared.convert(HaruTypography.compactControl, toHaveTrait: .italicFontMask)
@@ -884,9 +1004,141 @@ import Foundation
         btn.setAccessibilitySelected(selected)
         let extra = modified ? 28.0 : 20.0
         let width = ceil((title as NSString).size(withAttributes: [.font: HaruTypography.compactControl]).width) + extra
+        return (btn, width)
+      }
+
+      private func addPill(
+        title: String,
+        selected: Bool,
+        modified: Bool,
+        temporary: Bool,
+        tap: @escaping () -> Void,
+        menu: @escaping () -> NSMenu?
+      ) {
+        let (btn, width) = makePillButton(
+          title: title, selected: selected, modified: modified, temporary: temporary, tap: tap, menu: menu
+        )
         btn.widthAnchor.constraint(equalToConstant: width).isActive = true
         btn.heightAnchor.constraint(equalToConstant: 27).isActive = true
         pillsStack.addArrangedSubview(btn)
+      }
+
+      private func addSavedPill(
+        record: CollectionRecord,
+        identity: TaskList.ViewIdentity,
+        selected: Bool,
+        modified: Bool
+      ) {
+        let (btn, width) = makePillButton(
+          title: record.name,
+          selected: selected,
+          modified: modified,
+          temporary: false,
+          tap: { [weak self] in self?.w.activateView(identity) },
+          menu: { [weak self] in self?.makeSavedMenu(record, selected: selected) }
+        )
+        savedMove.widths[record.id] = width
+        let dropHandler = SavedViewDrop.handler(session: savedMove, id: record.id) { [weak self] source in
+          self?.w.moveView(source, to: record.id) ?? false
+        }
+        let slot = SavedPillSlot(id: record.id, button: btn, move: savedMove, handler: dropHandler)
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        slot.widthAnchor.constraint(equalToConstant: width).isActive = true
+        slot.heightAnchor.constraint(equalToConstant: 27).isActive = true
+        btn.dragEntry = MacDragController.Entry(
+          view: btn,
+          direct: true,
+          isEnabled: { [weak self] in self?.w.savedViews.contains { $0.id == record.id } ?? false },
+          payload: { record.id },
+          nativePreview: { [weak btn] in
+            guard let btn else { return nil }
+            return NativeDragPreview.snapshot(of: btn, padding: 0, cornerRadius: 13.5, shadow: false)
+          },
+          sourceView: { [weak btn] in btn },
+          onBegin: { [weak self, weak btn] in
+            guard let self, let btn, btn.window != nil else { return }
+            self.savedMove.begin(record.id, order: self.w.savedViews.map(\.id))
+            DragCard.shared.begin(source: btn, canvas: self.dragSurface)
+          },
+          onEnd: { [weak self] _ in self?.savedMove.end() }
+        )
+        pillsStack.addArrangedSubview(slot)
+        savedSlots[record.id] = slot
+      }
+
+      private func updateSavedMoveLayout(animated: Bool = true) {
+        for slot in savedSlots.values { slot.update(animated: animated) }
+      }
+
+      private final class SavedPillSlot: NSView {
+        override var isFlipped: Bool { true }
+        let id: String
+        let button: ViewPillButton
+        let marker: Region.Marker
+        let landing: NSView
+        private let move: SavedMove
+        private let highlight = NSView()
+
+        init(id: String, button: ViewPillButton, move: SavedMove, handler: SpatialStringDropDelegate) {
+          self.id = id
+          self.button = button
+          self.move = move
+          self.marker = Region(handler: handler, savedMove: move).make()
+          self.landing = Landing.make()
+          super.init(frame: .zero)
+          highlight.wantsLayer = true
+          highlight.layer?.cornerRadius = DragDropTuning.previewCornerRadius
+          highlight.layer?.cornerCurve = .continuous
+          highlight.isHidden = true
+          highlight.setAccessibilityElement(false)
+          addSubview(highlight)
+          addSubview(button)
+          addSubview(landing)
+          addSubview(marker)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidChangeEffectiveAppearance() {
+          super.viewDidChangeEffectiveAppearance()
+          updateHighlight()
+        }
+
+        override func layout() {
+          super.layout()
+          highlight.frame = bounds
+          marker.frame = bounds
+          landing.frame = bounds
+          if bounds.width > 0 { move.widths[id] = bounds.width }
+          button.frame = bounds.offsetBy(dx: move.displacement(id), dy: 0)
+          button.alphaValue = dragHidden ? 0 : 1
+          highlight.isHidden = move.target != id
+          updateHighlight()
+        }
+
+        func update(animated: Bool) {
+          guard bounds.width > 0 else { return }
+          move.widths[id] = bounds.width
+          let target = bounds.offsetBy(dx: move.displacement(id), dy: 0)
+          let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+          if animated && !reduceMotion && move.source != nil {
+            button.moveWithSpring(to: target, reduceMotion: false)
+          } else if button.frame != target {
+            button.frame = target
+          }
+          button.alphaValue = dragHidden ? 0 : 1
+          highlight.isHidden = move.target != id
+          updateHighlight()
+        }
+
+        private var dragHidden: Bool {
+          move.source == id || LandingVisibility.shared.ids.contains(id)
+        }
+
+        private func updateHighlight() {
+          effectiveAppearance.performAsCurrentDrawingAppearance {
+            highlight.layer?.backgroundColor = Kind.tasks.tint.withAlphaComponent(0.075).cgColor
+          }
+        }
       }
 
       private func addConfigButton(_ title: String, action: Selector) {
@@ -1061,7 +1313,31 @@ import Foundation
       private let scroll = UIScrollView()
       private let pillsStack = UIStackView()
       private let actionsStack = UIStackView()
+      private let dragSurface = CalendarDragSurface(frame: .zero)
+      private let savedMove = SavedMove()
+      private var savedSlots = [String: SavedPillSlot]()
+      private var savedOrder = [String]()
+      private struct StripSnapshot: Equatable {
+        struct SavedEntry: Equatable {
+          let id: String
+          let name: String
+          let modified: Bool
+        }
+        let hasProjectOverview: Bool
+        let showingOverview: Bool
+        let activeView: TaskList.ViewIdentity
+        let defaultModified: Bool
+        let saved: [SavedEntry]
+        let temporary: [TaskList.ViewIdentity]
+        let viewModified: Bool
+        let viewConflict: Bool
+        let hasActiveFilter: Bool
+      }
+      private var lastSnapshot: StripSnapshot?
+      private var pendingReload = false
       private var subscription: AnyCancellable?
+      private var savedSubscription: AnyCancellable?
+      private var landingSubscription: AnyCancellable?
 
       init(w: TaskList) {
         self.w = w
@@ -1069,12 +1345,15 @@ import Foundation
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: TaskHeaderMetrics.strip).isActive = true
 
+        dragSurface.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dragSurface)
+
         let row = UIStackView()
         row.axis = .horizontal
         row.alignment = .center
         row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        dragSurface.addSubview(row)
 
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
@@ -1093,10 +1372,15 @@ import Foundation
         row.addArrangedSubview(actionsStack)
 
         NSLayoutConstraint.activate([
-          row.topAnchor.constraint(equalTo: topAnchor),
-          row.leadingAnchor.constraint(equalTo: leadingAnchor),
-          row.trailingAnchor.constraint(equalTo: trailingAnchor),
-          row.bottomAnchor.constraint(equalTo: bottomAnchor),
+          dragSurface.topAnchor.constraint(equalTo: topAnchor),
+          dragSurface.leadingAnchor.constraint(equalTo: leadingAnchor),
+          dragSurface.trailingAnchor.constraint(equalTo: trailingAnchor),
+          dragSurface.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+          row.topAnchor.constraint(equalTo: dragSurface.topAnchor),
+          row.leadingAnchor.constraint(equalTo: dragSurface.leadingAnchor),
+          row.trailingAnchor.constraint(equalTo: dragSurface.trailingAnchor),
+          row.bottomAnchor.constraint(equalTo: dragSurface.bottomAnchor),
 
           pillsStack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
           pillsStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
@@ -1109,9 +1393,21 @@ import Foundation
         subscription = w.objectWillChange
           .receive(on: RunLoop.main)
           .sink { [weak self] _ in self?.reload() }
+        savedSubscription = savedMove.$source
+          .merge(with: savedMove.$target)
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.updateSavedMoveLayout() }
+        landingSubscription = LandingVisibility.shared.$ids
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.updateSavedMoveLayout() }
       }
 
       required init?(coder: NSCoder) { nil }
+
+      override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { savedMove.end() }
+      }
 
       private var presenter: UIViewController? {
         var next: UIResponder? = self
@@ -1122,7 +1418,40 @@ import Foundation
         return nil
       }
 
-      private func reload() {
+        override var isHidden: Bool {
+          didSet {
+            if !isHidden && pendingReload { reload() }
+          }
+        }
+
+        private func reload() {
+          if isHidden {
+            pendingReload = true
+            return
+          }
+          pendingReload = false
+          let records = w.savedViews
+          let snapshot = StripSnapshot(
+            hasProjectOverview: w.hasProjectOverview,
+            showingOverview: w.showingOverview,
+            activeView: w.activeView,
+            defaultModified: w.modified(.defaultView),
+            saved: records.map {
+              .init(id: $0.id, name: $0.name, modified: w.modified(.saved($0.id)))
+            },
+            temporary: w.temporaryViews,
+            viewModified: w.viewModified,
+            viewConflict: w.viewConflict,
+            hasActiveFilter: w.hasActiveFilter
+          )
+          if snapshot == lastSnapshot { return }
+          lastSnapshot = snapshot
+          let order = records.map(\.id)
+        if order != savedOrder {
+          savedMove.end()
+          savedOrder = order
+        }
+        savedSlots.removeAll()
         pillsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         actionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
@@ -1151,7 +1480,7 @@ import Foundation
           ]) : nil
         )
 
-        for record in w.savedViews {
+        for record in records {
           let identity = TaskList.ViewIdentity.saved(record.id)
           let selected = !w.showingOverview && w.activeView == identity
           var items: [UIAction] = [
@@ -1167,12 +1496,11 @@ import Foundation
           items.append(UIAction(title: "Delete view", attributes: .destructive) { [weak self] _ in
             self?.confirmDelete(record)
           })
-          addPill(
-            title: record.name,
+          addSavedPill(
+            record: record,
+            identity: identity,
             selected: selected,
             modified: w.modified(identity),
-            temporary: false,
-            tap: { [weak self] in self?.w.activateView(identity) },
             menu: UIMenu(children: items)
           )
         }
@@ -1208,16 +1536,16 @@ import Foundation
             addAction(title) { [weak self] in self?.saveCurrentView() }
           }
         }
+        updateSavedMoveLayout(animated: false)
       }
 
-      private func addPill(
+      private func makePillButton(
         title: String,
         selected: Bool,
         modified: Bool,
         temporary: Bool,
-        tap: @escaping () -> Void,
-        menu: UIMenu?
-      ) {
+        tap: @escaping () -> Void
+      ) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
         config.title = modified ? "\(title) •" : title
@@ -1235,10 +1563,150 @@ import Foundation
           return out
         }
         let button = UIButton(configuration: config, primaryAction: UIAction { _ in tap() })
-        button.menu = menu
         button.accessibilityTraits = selected ? [.button, .selected] : [.button]
         button.accessibilityValue = modified ? String(localized: "Unsaved changes") : nil
+        return button
+      }
+
+      private func addPill(
+        title: String,
+        selected: Bool,
+        modified: Bool,
+        temporary: Bool,
+        tap: @escaping () -> Void,
+        menu: UIMenu?
+      ) {
+        let button = makePillButton(
+          title: title, selected: selected, modified: modified, temporary: temporary, tap: tap
+        )
+        button.menu = menu
         pillsStack.addArrangedSubview(button)
+      }
+
+      private func addSavedPill(
+        record: CollectionRecord,
+        identity: TaskList.ViewIdentity,
+        selected: Bool,
+        modified: Bool,
+        menu: UIMenu
+      ) {
+        let button = makePillButton(
+          title: record.name,
+          selected: selected,
+          modified: modified,
+          temporary: false,
+          tap: { [weak self] in self?.w.activateView(identity) }
+        )
+        button.menu = menu
+        let dropHandler = SavedViewDrop.handler(session: savedMove, id: record.id) { [weak self] source in
+          self?.w.moveView(source, to: record.id) ?? false
+        }
+        let slot = SavedPillSlot(
+          id: record.id,
+          button: button,
+          move: savedMove,
+          handler: dropHandler,
+          onBegin: { [weak self, weak button] in
+            guard let self else { return }
+            self.savedMove.begin(record.id, order: self.w.savedViews.map(\.id))
+            if let button, let root = button.window {
+              DragCard.shared.begin(source: button, canvas: root)
+            }
+          },
+          onEnd: { [weak self] _ in self?.savedMove.end() }
+        )
+        savedMove.widths[record.id] = slot.intrinsicContentSize.width
+        pillsStack.addArrangedSubview(slot)
+        savedSlots[record.id] = slot
+      }
+
+      private func updateSavedMoveLayout(animated: Bool = true) {
+        for slot in savedSlots.values { slot.update(animated: animated) }
+      }
+
+      private final class SavedPillSlot: UIView {
+        let id: String
+        let button: UIButton
+        let marker: Region.Marker
+        let landing: UIView
+        let dragSource: NativeDragSource
+        private let move: SavedMove
+        private let highlight = UIView()
+
+        init(
+          id: String,
+          button: UIButton,
+          move: SavedMove,
+          handler: SpatialStringDropDelegate,
+          onBegin: @escaping () -> Void,
+          onEnd: @escaping (Bool) -> Void
+        ) {
+          self.id = id
+          self.button = button
+          self.move = move
+          self.marker = Region(handler: handler, savedMove: move).make()
+          self.landing = Landing.make()
+          self.dragSource = NativeDragSource(
+            view: button, payload: { id }, onBegin: onBegin, onEnd: onEnd
+          )
+          super.init(frame: .zero)
+          clipsToBounds = false
+          backgroundColor = .clear
+          highlight.isUserInteractionEnabled = false
+          highlight.layer.cornerRadius = DragDropTuning.previewCornerRadius
+          highlight.isHidden = true
+          addSubview(highlight)
+          addSubview(button)
+          addSubview(landing)
+          addSubview(marker)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override var intrinsicContentSize: CGSize {
+          let size = button.intrinsicContentSize
+          if size.width > 1, size.height > 1 { return size }
+          return button.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude))
+        }
+
+        override func layoutSubviews() {
+          super.layoutSubviews()
+          highlight.frame = bounds
+          marker.frame = bounds
+          landing.frame = bounds
+          button.bounds = CGRect(origin: .zero, size: bounds.size)
+          button.center = CGPoint(x: bounds.midX, y: bounds.midY)
+          if bounds.width > 0 { move.widths[id] = bounds.width }
+          highlight.backgroundColor = Kind.tasks.tint.withAlphaComponent(0.075)
+          applyMove(animated: false)
+        }
+
+        func update(animated: Bool) {
+          guard bounds.width > 0 else { return }
+          move.widths[id] = bounds.width
+          applyMove(animated: animated)
+        }
+
+        private func applyMove(animated: Bool) {
+          let target = CGAffineTransform(translationX: move.displacement(id), y: 0)
+          let hidden = move.source == id || LandingVisibility.shared.ids.contains(id)
+          highlight.isHidden = move.target != id
+          if animated && move.source != nil && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(
+              withDuration: DragDropTuning.displacementSpringResponse,
+              delay: 0,
+              usingSpringWithDamping: DragDropTuning.displacementSpringDamping,
+              initialSpringVelocity: 0,
+              options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+              self.button.transform = target
+              self.button.alpha = hidden ? 0 : 1
+            }
+          } else {
+            button.transform = target
+            button.alpha = hidden ? 0 : 1
+          }
+        }
       }
 
       private func addAction(_ title: String, run: @escaping () -> Void) {

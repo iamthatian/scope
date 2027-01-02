@@ -35,6 +35,16 @@
         }
       }
     },
+    "%@ · %lld m" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ · %2$lld m"
+          }
+        }
+      }
+    },
     "%@ · %lldm" : {
       "localizations" : {
         "en" : {
@@ -44,6 +54,12 @@
           }
         }
       }
+    },
+    "%@ · Off" : {
+
+    },
+    "%@ · On" : {
+
     },
     "%@ (from %@)" : {
       "localizations" : {
@@ -55,6 +71,15 @@
         }
       }
     },
+    "%@ changed to %@" : {
+
+    },
+    "%@ cleared" : {
+
+    },
+    "%@ exported" : {
+
+    },
     "%@ insights" : {
 
     },
@@ -65,6 +90,9 @@
 
     },
     "%@ per week" : {
+
+    },
+    "%@ set to %@" : {
 
     },
     "%@ this week" : {
@@ -144,6 +172,9 @@
       }
     },
     "%lld attachments" : {
+
+    },
+    "%lld changes" : {
 
     },
     "%lld characters" : {
@@ -557,6 +588,12 @@
 
     },
     "%lld min" : {
+
+    },
+    "%lld min before" : {
+
+    },
+    "%lld minutes" : {
 
     },
     "%lld notes" : {
@@ -1008,6 +1045,12 @@
     "%lld selected" : {
 
     },
+    "%lld selected · %lld hidden" : {
+
+    },
+    "%lld similar tasks" : {
+
+    },
     "%lld subtasks are unfinished." : {
 
     },
@@ -1406,6 +1449,15 @@
         }
       }
     },
+    "%lld tasks selected" : {
+
+    },
+    "%lld tasks will be moved to Trash." : {
+
+    },
+    "%lld unchecked items will become subtasks:" : {
+
+    },
     "%lld visible stages — Clicking a task circle opens the status picker." : {
 
     },
@@ -1448,10 +1500,29 @@
     "%lldd" : {
 
     },
+    "%lldh" : {
+
+    },
     "%lldm" : {
 
     },
     "%lldpt" : {
+
+    },
+    "• Estimate scale: %@ · Deadline lead: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "• Estimate scale: %1$@ · Deadline lead: %2$@"
+          }
+        }
+      }
+    },
+    "• Focus timer on In progress: %@" : {
+
+    },
+    "• Move to Todo when unblocked: %@" : {
 
     },
     "+%lld" : {
@@ -1478,6 +1549,9 @@
     "1 attachment" : {
 
     },
+    "1 day before" : {
+
+    },
     "1 entry" : {
 
     },
@@ -1490,13 +1564,25 @@
     "1 pinned entry" : {
 
     },
+    "1 similar task" : {
+
+    },
     "1 subtask belongs to this task." : {
 
     },
     "1 subtask is unfinished." : {
 
     },
+    "1 unchecked item will become a subtask:" : {
+
+    },
     "1 word" : {
+
+    },
+    "1h 30m" : {
+
+    },
+    "2 days before" : {
 
     },
     "A habit changed since the widget refreshed. Review its check-in in Tasks." : {
@@ -1563,7 +1649,22 @@
     "Add a moment today" : {
 
     },
+    "Add action" : {
+
+    },
+    "Add blocked by" : {
+
+    },
+    "Add blocks" : {
+
+    },
     "Add card" : {
+
+    },
+    "Add column" : {
+
+    },
+    "Add condition" : {
 
     },
     "Add connection" : {
@@ -1575,6 +1676,9 @@
     "Add custom condition" : {
 
     },
+    "Add dependency…" : {
+
+    },
     "Add details…" : {
 
     },
@@ -1582,6 +1686,9 @@
 
     },
     "Add event" : {
+
+    },
+    "Add group" : {
 
     },
     "Add label" : {
@@ -1593,13 +1700,25 @@
     "Add private text" : {
 
     },
+    "Add project" : {
+
+    },
     "Add property" : {
 
     },
     "Add pull request…" : {
 
     },
+    "Add related" : {
+
+    },
     "Add routine step" : {
+
+    },
+    "Add row" : {
+
+    },
+    "Add rule" : {
 
     },
     "Add stage" : {
@@ -1609,6 +1728,9 @@
 
     },
     "Add subtask" : {
+
+    },
+    "Add subtask…" : {
 
     },
     "Add sync key from another device" : {
@@ -2147,10 +2269,19 @@
         }
       }
     },
+    "All time" : {
+
+    },
     "All-day" : {
 
     },
     "Allow only one child label per task" : {
+
+    },
+    "Allow place reminders" : {
+
+    },
+    "Allow place reminders so iOS can check this location region." : {
 
     },
     "Amount" : {
@@ -2168,6 +2299,9 @@
     "Any %@" : {
 
     },
+    "Any dates" : {
+
+    },
     "Anyone with the file can read your library, including Trash and attachments. For an encrypted copy, use Manage backups." : {
 
     },
@@ -2175,6 +2309,9 @@
 
     },
     "Append" : {
+
+    },
+    "Append the description, transfer subtasks and redirect dependents. The duplicate stays in Canceled." : {
 
     },
     "Append to" : {
@@ -2189,6 +2326,9 @@
     "Apply" : {
 
     },
+    "Apply parsed date %@" : {
+
+    },
     "Apply task details" : {
 
     },
@@ -2196,6 +2336,9 @@
 
     },
     "Arrange selection" : {
+
+    },
+    "Arriving" : {
 
     },
     "At least" : {
@@ -2270,6 +2413,9 @@
     "Back to current month" : {
 
     },
+    "Back to journals" : {
+
+    },
     "Back to task" : {
 
     },
@@ -2306,10 +2452,16 @@
     "Blocked issue…" : {
 
     },
+    "Blocked task name" : {
+
+    },
     "Blocking issue…" : {
 
     },
     "Blocking others" : {
+
+    },
+    "Blocking task name" : {
 
     },
     "Blocking…" : {
@@ -2334,6 +2486,9 @@
 
     },
     "Both changed. Choose which version to keep." : {
+
+    },
+    "Break · round %lld" : {
 
     },
     "Briefcase" : {
@@ -2482,7 +2637,29 @@
         }
       }
     },
+    "Cancel %lld tasks (%lld hidden)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cancel %1$lld tasks (%2$lld hidden)"
+          }
+        }
+      }
+    },
+    "Cancel snooze" : {
+
+    },
+    "Cancel snooze (%@)" : {
+
+    },
+    "Cancel subtask creation" : {
+
+    },
     "Cancel task" : {
+
+    },
+    "Cancel tasks" : {
 
     },
     "Canceled" : {
@@ -2873,6 +3050,9 @@
     "Changes since then" : {
 
     },
+    "Check dates and selected days." : {
+
+    },
     "Check in" : {
 
     },
@@ -2888,16 +3068,43 @@
     "Check in on this device" : {
 
     },
+    "Check repository permissions or retry after the GitHub rate limit resets." : {
+
+    },
     "Check security and device access" : {
 
     },
     "Check status" : {
 
     },
+    "Check task properties before creating." : {
+
+    },
+    "Check that the link matches the issue or pull request returned by GitHub." : {
+
+    },
+    "Check the %@ value" : {
+
+    },
+    "Check the task details." : {
+
+    },
+    "Check the token for spaces or line breaks." : {
+
+    },
+    "Check this value" : {
+
+    },
     "Check-ins" : {
 
     },
+    "Checked %@" : {
+
+    },
     "Checked in" : {
+
+    },
+    "Checking…" : {
 
     },
     "Checklist" : {
@@ -2987,7 +3194,13 @@
     "Clear all" : {
 
     },
+    "Clear all conditions" : {
+
+    },
     "Clear date" : {
+
+    },
+    "Clear dates" : {
 
     },
     "Clear deadline" : {
@@ -2996,10 +3209,31 @@
     "Clear due date" : {
 
     },
+    "Clear duration" : {
+
+    },
+    "Clear early alerts" : {
+
+    },
+    "Clear effort" : {
+
+    },
     "Clear estimate" : {
 
     },
     "Clear filters" : {
+
+    },
+    "Clear health" : {
+
+    },
+    "Clear parent task" : {
+
+    },
+    "Clear priority" : {
+
+    },
+    "Clear recurrence" : {
 
     },
     "Clear reminder" : {
@@ -3012,6 +3246,9 @@
 
     },
     "Clear Someday" : {
+
+    },
+    "Clear status" : {
 
     },
     "Clear waiting" : {
@@ -3041,6 +3278,12 @@
     "Close Split" : {
 
     },
+    "Closed" : {
+
+    },
+    "Code block" : {
+
+    },
     "Collapse %@" : {
 
     },
@@ -3050,10 +3293,19 @@
     "Collapse attachments" : {
 
     },
+    "Collapse list" : {
+
+    },
+    "Collapse section" : {
+
+    },
     "Collapse subtasks" : {
 
     },
     "collapsed" : {
+
+    },
+    "Collapsed" : {
 
     },
     "Color" : {
@@ -3104,7 +3356,13 @@
     "Complete all" : {
 
     },
+    "Complete linked task" : {
+
+    },
     "Complete parent only" : {
+
+    },
+    "Complete selected tasks" : {
 
     },
     "Complete task" : {
@@ -3241,7 +3499,16 @@
     "Completed tasks" : {
 
     },
+    "Completed: %lld/%lld" : {
+
+    },
     "Completed. Choose Sync Now to refresh this device." : {
+
+    },
+    "Completion" : {
+
+    },
+    "Condition options" : {
 
     },
     "Conditions" : {
@@ -3269,6 +3536,12 @@
 
     },
     "Connect to an existing task…" : {
+
+    },
+    "Connected repositories refresh when you open this link. The task body stays private." : {
+
+    },
+    "Connected to %@" : {
 
     },
     "Connection" : {
@@ -3402,7 +3675,22 @@
     "Controls the lifecycle of tasks in this list." : {
 
     },
+    "Convert checklist" : {
+
+    },
+    "Convert checklist to subtasks…" : {
+
+    },
+    "Convert selection to Unicode math" : {
+
+    },
     "Convert to" : {
+
+    },
+    "Convert to project" : {
+
+    },
+    "Convert to project…" : {
 
     },
     "Copied" : {
@@ -3447,6 +3735,9 @@
     "Copy Selected Tasks" : {
 
     },
+    "Copy task links" : {
+
+    },
     "Copy title" : {
 
     },
@@ -3457,6 +3748,12 @@
 
     },
     "Could not interpret date." : {
+
+    },
+    "Could not open or save private text. Check the passphrase, storage and 1 MiB limit." : {
+
+    },
+    "Could not save drawing" : {
 
     },
     "Could not save habit." : {
@@ -3474,7 +3771,25 @@
     "Couldn’t assign this label." : {
 
     },
+    "Couldn't move %lld tasks" : {
+
+    },
+    "Couldn't move task" : {
+
+    },
+    "Couldn’t reach GitHub. Try again later." : {
+
+    },
+    "Couldn’t remove GitHub access." : {
+
+    },
     "Couldn’t save changes." : {
+
+    },
+    "Couldn’t save GitHub access to Keychain." : {
+
+    },
+    "Count from" : {
 
     },
     "Countdown" : {
@@ -3489,7 +3804,22 @@
     "Create “%@”" : {
 
     },
+    "Create %lld" : {
+
+    },
+    "Create %lld subtasks?" : {
+
+    },
     "Create a connected task…" : {
+
+    },
+    "Create a project with this task and its subtasks. Their links and history stay intact." : {
+
+    },
+    "Create blocked task" : {
+
+    },
+    "Create blocking task" : {
 
     },
     "Create habit" : {
@@ -3501,7 +3831,13 @@
     "Create note" : {
 
     },
+    "Create parent task" : {
+
+    },
     "Create related" : {
+
+    },
+    "Create related task" : {
 
     },
     "Create sublist" : {
@@ -3543,7 +3879,13 @@
     "Current amount" : {
 
     },
+    "Custom" : {
+
+    },
     "Cyan" : {
+
+    },
+    "Cycle" : {
 
     },
     "Cycle global outline visibility (Folded / Children / Subtree)" : {
@@ -3564,16 +3906,16 @@
     "Date" : {
 
     },
-    "Date ✓" : {
-
-    },
-    "Date range" : {
+    "Date must be within the allowed range." : {
 
     },
     "Dates" : {
 
     },
     "Day" : {
+
+    },
+    "Days from today" : {
 
     },
     "Deadline lead in Today" : {
@@ -3600,11 +3942,24 @@
     "Delete" : {
 
     },
+    "Delete \"%@\"?" : {
+
+    },
     "Delete “%@”?" : {
       "comment" : "Delete tag confirmation"
     },
     "Delete %@" : {
 
+    },
+    "Delete %lld tasks (%lld hidden)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Delete %1$lld tasks (%2$lld hidden)"
+          }
+        }
+      }
     },
     "Delete %lld tasks?" : {
 
@@ -3639,6 +3994,9 @@
     "Delete Permanently…" : {
 
     },
+    "Delete rule" : {
+
+    },
     "Delete saved search" : {
 
     },
@@ -3669,9 +4027,6 @@
     "Dependency" : {
 
     },
-    "Dependency: %@" : {
-
-    },
     "Depends on " : {
 
     },
@@ -3681,7 +4036,13 @@
     "Description" : {
 
     },
+    "Description…" : {
+
+    },
     "Deselect" : {
+
+    },
+    "Deselect %@" : {
 
     },
     "Deselect all" : {
@@ -3691,6 +4052,9 @@
 
     },
     "Destination" : {
+
+    },
+    "Destination: %@" : {
 
     },
     "Detach subtasks" : {
@@ -3711,16 +4075,25 @@
     "Discard" : {
 
     },
+    "Discard & Start New" : {
+
+    },
     "Discard draft" : {
 
     },
     "Discard this draft?" : {
 
     },
+    "Discard unsaved task?" : {
+
+    },
     "Disconnect" : {
 
     },
     "Disconnect Apple Calendar" : {
+
+    },
+    "Disconnect repository" : {
 
     },
     "Dismiss" : {
@@ -3732,7 +4105,16 @@
     "Display options" : {
 
     },
+    "Display properties" : {
+
+    },
+    "Divider" : {
+
+    },
     "Document" : {
+
+    },
+    "Document needs review" : {
 
     },
     "Done" : {
@@ -3783,6 +4165,12 @@
     "Due date" : {
 
     },
+    "Due date is set" : {
+
+    },
+    "Due date: %@" : {
+
+    },
     "Due today" : {
 
     },
@@ -3798,13 +4186,28 @@
     "Duplicate of…" : {
 
     },
+    "Duplicates" : {
+
+    },
     "Duration" : {
 
     },
     "Duration (minutes)" : {
 
     },
+    "Duration: %@" : {
+
+    },
+    "e.g. 45m, 1h 30m, 2h" : {
+
+    },
     "Each Haru library stays linked to the Apple Account it first synced with. If sync pauses after an account change, switch back to the original account and choose Sync now." : {
+
+    },
+    "Earlier" : {
+
+    },
+    "Early alerts" : {
 
     },
     "Edit" : {
@@ -3826,6 +4229,9 @@
 
     },
     "Edit link" : {
+
+    },
+    "Edit list appearance" : {
 
     },
     "Edit recurrence…" : {
@@ -3856,6 +4262,9 @@
 
     },
     "Embed item" : {
+
+    },
+    "Embed note…" : {
 
     },
     "Empty Trash?" : {
@@ -3903,10 +4312,31 @@
     "End must follow start" : {
 
     },
+    "End on date" : {
+
+    },
+    "End time" : {
+
+    },
+    "End: %@" : {
+
+    },
     "Enlarge selection" : {
 
     },
+    "Enter a date" : {
+
+    },
     "Enter a full URL (https://…) to insert a web link." : {
+
+    },
+    "Enter a task title." : {
+
+    },
+    "Enter a value." : {
+
+    },
+    "Enter a whole number." : {
 
     },
     "Enter another device’s key…" : {
@@ -3936,7 +4366,13 @@
     "Estimate" : {
 
     },
+    "Estimate %lld min" : {
+
+    },
     "Estimate scale" : {
+
+    },
+    "Estimate: %lld minutes" : {
 
     },
     "Estimates" : {
@@ -3946,6 +4382,45 @@
 
     },
     "Event removed, unavailable or no longer a supported time block. The task is unchanged." : {
+
+    },
+    "Every %lld days" : {
+
+    },
+    "Every %lld months" : {
+
+    },
+    "Every %lld weeks" : {
+
+    },
+    "Every %lld years" : {
+
+    },
+    "Every %lldd" : {
+
+    },
+    "Every %lldmo" : {
+
+    },
+    "Every %lldw" : {
+
+    },
+    "Every %lldy" : {
+
+    },
+    "Every 2 weeks" : {
+
+    },
+    "Every day" : {
+
+    },
+    "Every month" : {
+
+    },
+    "Every week" : {
+
+    },
+    "Every year" : {
 
     },
     "Exclude" : {
@@ -3963,10 +4438,25 @@
     "Expand %@" : {
 
     },
+    "Expand all sections" : {
+
+    },
     "Expand all subtasks" : {
 
     },
     "Expand attachments" : {
+
+    },
+    "Expand composer" : {
+
+    },
+    "Expand list" : {
+
+    },
+    "Expand section" : {
+
+    },
+    "Expand subtask composer" : {
 
     },
     "Expand subtasks" : {
@@ -3976,6 +4466,9 @@
 
     },
     "expanded" : {
+
+    },
+    "Expanded" : {
 
     },
     "Export" : {
@@ -3996,7 +4489,13 @@
     "Export library as JSON…" : {
 
     },
+    "Export Markdown" : {
+
+    },
     "Export Markdown…" : {
+
+    },
+    "Export PDF…" : {
 
     },
     "Export readable JSON…" : {
@@ -4017,10 +4516,16 @@
     "Extra tab" : {
 
     },
+    "Extract selection into a note" : {
+
+    },
     "Extract text" : {
 
     },
     "Favorite" : {
+
+    },
+    "Favorite / Pin" : {
 
     },
     "Favorites only" : {
@@ -4044,6 +4549,9 @@
     "Filter" : {
 
     },
+    "Filter and sort tasks" : {
+
+    },
     "Filter tasks" : {
 
     },
@@ -4053,10 +4561,31 @@
     "Find" : {
 
     },
+    "Find a blocker to remove…" : {
+
+    },
+    "Find a blocking task…" : {
+
+    },
     "Find a note" : {
 
     },
+    "Find a parent task…" : {
+
+    },
+    "Find a task to block…" : {
+
+    },
+    "Find a task to parent…" : {
+
+    },
+    "Find a task…" : {
+
+    },
     "Find and replace" : {
+
+    },
+    "Find and replace…" : {
 
     },
     "Find and Replace…" : {
@@ -4075,6 +4604,9 @@
 
     },
     "Find options" : {
+
+    },
+    "Find original task…" : {
 
     },
     "Find Previous" : {
@@ -4214,13 +4746,28 @@
         }
       }
     },
+    "Focus · round %lld of 4" : {
+
+    },
+    "Focus duration" : {
+
+    },
     "Focus here" : {
 
     },
     "Focus section (Narrow)" : {
 
     },
+    "Focus session" : {
+
+    },
     "Focused: %@" : {
+
+    },
+    "Focusing on %@" : {
+
+    },
+    "Fold or unfold section" : {
 
     },
     "Folder" : {
@@ -4230,6 +4777,9 @@
 
     },
     "Folders" : {
+
+    },
+    "Follow selection" : {
 
     },
     "Follow up tomorrow" : {
@@ -4253,13 +4803,46 @@
     "Four rounds · includes breaks" : {
 
     },
+    "Frequency" : {
+
+    },
     "From" : {
+
+    },
+    "From Calendar · %@" : {
+
+    },
+    "From Tasks · %@" : {
+
+    },
+    "Gallery" : {
 
     },
     "General" : {
 
     },
     "Getting current location…" : {
+
+    },
+    "GitHub" : {
+
+    },
+    "GitHub issue or pull request URL" : {
+
+    },
+    "GitHub item reopens" : {
+
+    },
+    "GitHub link" : {
+
+    },
+    "GitHub link…" : {
+
+    },
+    "GitHub rate limit reached. Retry after " : {
+
+    },
+    "GitHub token" : {
 
     },
     "Give tasks a prefix and number, like ABC-123." : {
@@ -4334,6 +4917,9 @@
     "Has events" : {
 
     },
+    "Has subtasks" : {
+
+    },
     "Health" : {
 
     },
@@ -4386,6 +4972,9 @@
 
     },
     "High" : {
+
+    },
+    "High priority" : {
 
     },
     "Highlight color" : {
@@ -4537,10 +5126,19 @@
     "Icon & color" : {
 
     },
+    "ID" : {
+
+    },
     "Identifier" : {
 
     },
+    "Identifier: %@" : {
+
+    },
     "Identity and hierarchy" : {
+
+    },
+    "If stage is" : {
 
     },
     "Image" : {
@@ -4595,6 +5193,9 @@
 
     },
     "In %@" : {
+
+    },
+    "In %@: None" : {
 
     },
     "In %lld days" : {
@@ -4731,6 +5332,9 @@
         }
       }
     },
+    "Include" : {
+
+    },
     "Include nested groups and %@" : {
 
     },
@@ -4740,7 +5344,16 @@
     "Include time" : {
 
     },
+    "Includes %lld selected tasks hidden from the current view." : {
+
+    },
+    "Includes 1 selected task hidden from the current view." : {
+
+    },
     "Includes linked files. Anyone with the exported folder can read them." : {
+
+    },
+    "Incompatible with stage/focus actions" : {
 
     },
     "Incomplete" : {
@@ -4785,7 +5398,13 @@
     "Insert clipboard text" : {
 
     },
+    "Insert display equation" : {
+
+    },
     "Insert embed" : {
+
+    },
+    "Insert footnote" : {
 
     },
     "Insert inline" : {
@@ -4803,10 +5422,19 @@
     "Inside" : {
 
     },
+    "Interval" : {
+
+    },
     "Invert selection" : {
 
     },
     "Is" : {
+
+    },
+    "Is a subtask" : {
+
+    },
+    "Issue is completed" : {
 
     },
     "Issue or pull request URL" : {
@@ -4816,6 +5444,12 @@
 
     },
     "Item actions" : {
+
+    },
+    "Item unavailable" : {
+
+    },
+    "Item unavailable. Check the link and token access to this repository." : {
 
     },
     "Items in Trash are permanently deleted after %lld days." : {
@@ -4830,6 +5464,9 @@
     "Journal lock" : {
 
     },
+    "Journal locked" : {
+
+    },
     "Journal name" : {
 
     },
@@ -4839,7 +5476,19 @@
     "Journals" : {
 
     },
+    "Jump calendar to this task's scheduled date" : {
+
+    },
     "Jump to date" : {
+
+    },
+    "Keep as one" : {
+
+    },
+    "Keep checklist" : {
+
+    },
+    "Keep Editing" : {
 
     },
     "Keep separate" : {
@@ -4870,10 +5519,19 @@
     "Key saved on this device" : {
 
     },
+    "Keyboard shortcuts" : {
+
+    },
+    "Keychain unavailable. Unlock this device and try again." : {
+
+    },
     "Label" : {
 
     },
     "Labels" : {
+
+    },
+    "Labels: %@" : {
 
     },
     "Laptop" : {
@@ -4885,6 +5543,9 @@
     "Last 30 days" : {
 
     },
+    "Last blocker clears" : {
+
+    },
     "Last eight weeks" : {
 
     },
@@ -4892,6 +5553,12 @@
 
     },
     "Last seven days" : {
+
+    },
+    "Last weekday" : {
+
+    },
+    "Later" : {
 
     },
     "Latest scheduled" : {
@@ -4907,6 +5574,9 @@
 
     },
     "Leaf" : {
+
+    },
+    "Leaving" : {
 
     },
     "Library" : {
@@ -4954,6 +5624,9 @@
     "Link notes with [[ to see backlinks and references here." : {
 
     },
+    "Linked note" : {
+
+    },
     "Linked notes" : {
 
     },
@@ -4961,6 +5634,9 @@
 
     },
     "List actions" : {
+
+    },
+    "List appearance" : {
 
     },
     "List name" : {
@@ -4993,6 +5669,9 @@
     "Location" : {
 
     },
+    "Location access is off. Allow it in Settings to use place reminders." : {
+
+    },
     "Lock Journal" : {
 
     },
@@ -5003,6 +5682,12 @@
 
     },
     "Low" : {
+
+    },
+    "Low priority" : {
+
+    },
+    "Maintenance" : {
 
     },
     "Make a copy…" : {
@@ -5026,6 +5711,9 @@
     "Manage Haru sync security." : {
 
     },
+    "Manage labels" : {
+
+    },
     "Manage labels…" : {
 
     },
@@ -5035,13 +5723,16 @@
     "Manage Projects…" : {
 
     },
-    "Manage templates" : {
+    "Manage templates…" : {
 
     },
     "Manage…" : {
 
     },
     "Manual" : {
+
+    },
+    "Map" : {
 
     },
     "Map URL" : {
@@ -5053,10 +5744,22 @@
     "Mark as" : {
 
     },
+    "Mark task as waiting" : {
+
+    },
+    "Mark waiting" : {
+
+    },
     "Markdown" : {
 
     },
     "Match" : {
+
+    },
+    "Match all" : {
+
+    },
+    "Match any" : {
 
     },
     "Match Case" : {
@@ -5074,6 +5777,9 @@
     "Medium" : {
 
     },
+    "Medium priority" : {
+
+    },
     "Meeting notes" : {
 
     },
@@ -5086,7 +5792,13 @@
     "Merge into" : {
 
     },
+    "Merge into %@?" : {
+
+    },
     "Merge into…" : {
+
+    },
+    "Merged" : {
 
     },
     "Mermaid" : {
@@ -5096,6 +5808,9 @@
 
     },
     "Milestone" : {
+
+    },
+    "Milestone date" : {
 
     },
     "Milestone name" : {
@@ -5108,6 +5823,9 @@
 
     },
     "Minimap" : {
+
+    },
+    "Minimum priority" : {
 
     },
     "Mint" : {
@@ -5128,7 +5846,16 @@
     "Month" : {
 
     },
+    "Month and year" : {
+
+    },
+    "Monthly" : {
+
+    },
     "Mood" : {
+
+    },
+    "More" : {
 
     },
     "More actions" : {
@@ -5146,10 +5873,16 @@
     "Move “%@”" : {
 
     },
+    "Move / extend selection" : {
+
+    },
     "Move %@ to Trash?" : {
 
     },
     "Move down" : {
+
+    },
+    "Move list" : {
 
     },
     "Move list and all its contents to Trash" : {
@@ -5170,16 +5903,34 @@
     "Move section up" : {
 
     },
+    "Move selected tasks to a project" : {
+
+    },
     "Move task to Todo when blockers finish" : {
 
     },
     "Move to" : {
 
     },
+    "Move to %@" : {
+
+    },
+    "Move to project" : {
+
+    },
+    "Move to project or Inbox" : {
+
+    },
+    "Move to stage" : {
+
+    },
     "Move to Trash" : {
 
     },
     "Move to…" : {
+
+    },
+    "Move unchecked list items into subtasks. Checked items and other text stay in the description." : {
 
     },
     "Move up" : {
@@ -5191,6 +5942,9 @@
     "Music" : {
 
     },
+    "Must be between %lld and %lld." : {
+
+    },
     "Name" : {
 
     },
@@ -5198,6 +5952,9 @@
 
     },
     "Navigate" : {
+
+    },
+    "Needs attention" : {
 
     },
     "NEEDS ATTENTION" : {
@@ -5427,10 +6184,19 @@
     "No active projects" : {
 
     },
+    "No available tasks" : {
+
+    },
     "No body text." : {
 
     },
     "No custom properties yet." : {
+
+    },
+    "No date" : {
+
+    },
+    "No description" : {
 
     },
     "No documents need attention" : {
@@ -5442,6 +6208,9 @@
     "No earlier versions" : {
 
     },
+    "No end" : {
+
+    },
     "No entries match the selected filters." : {
 
     },
@@ -5449,6 +6218,9 @@
 
     },
     "No entries yet" : {
+
+    },
+    "No estimate" : {
 
     },
     "No events" : {
@@ -5502,10 +6274,16 @@
     "No Matching Media" : {
 
     },
+    "No matching projects" : {
+
+    },
     "No matching tasks" : {
 
     },
     "No Media" : {
+
+    },
+    "No milestone" : {
 
     },
     "No other notes in this view" : {
@@ -5517,7 +6295,13 @@
     "No priority" : {
 
     },
+    "No projects available" : {
+
+    },
     "No projects yet" : {
+
+    },
+    "No property changes recorded." : {
 
     },
     "No recorded focus sessions" : {
@@ -5535,6 +6319,9 @@
     "No tasks match the current filters." : {
 
     },
+    "No unchecked list items found." : {
+
+    },
     "No upcoming date is available for this schedule." : {
 
     },
@@ -5550,6 +6337,9 @@
     "None (from %@) — Clicking a task circle toggles completion." : {
 
     },
+    "Not" : {
+
+    },
     "Not scheduled" : {
 
     },
@@ -5560,6 +6350,9 @@
 
     },
     "Note details" : {
+
+    },
+    "Note reference" : {
 
     },
     "Notes" : {
@@ -5687,10 +6480,19 @@
     "Nothing replaced. Check for attachments, protected list markers or read-only text." : {
 
     },
+    "Notifications" : {
+
+    },
     "Occurrence" : {
 
     },
+    "Occurrence limit" : {
+
+    },
     "Off" : {
+
+    },
+    "Offline" : {
 
     },
     "OK" : {
@@ -5727,6 +6529,9 @@
 
     },
     "Open" : {
+
+    },
+    "Open / close" : {
 
     },
     "Open %@" : {
@@ -5897,6 +6702,9 @@
 
     },
     "Open original library on next launch" : {
+
+    },
+    "Open overview" : {
 
     },
     "Open Quick Capture" : {
@@ -6149,7 +6957,13 @@
     "Open View Beside" : {
 
     },
+    "Open: %lld" : {
+
+    },
     "Opens on your next launch with sync off. Your original library stays untouched." : {
+
+    },
+    "Operator" : {
 
     },
     "Optional title" : {
@@ -6162,6 +6976,9 @@
 
     },
     "Organization" : {
+
+    },
+    "Organize" : {
 
     },
     "Organize and link" : {
@@ -6203,6 +7020,9 @@
     "Parallel" : {
 
     },
+    "Parent" : {
+
+    },
     "Parent “%@” is still completed." : {
 
     },
@@ -6221,6 +7041,12 @@
     "Parent task" : {
 
     },
+    "Parent task name" : {
+
+    },
+    "Parent task: %@" : {
+
+    },
     "Parent task…" : {
 
     },
@@ -6228,6 +7054,9 @@
 
     },
     "Passphrase" : {
+
+    },
+    "Passphrase not accepted." : {
 
     },
     "Paste and Match Style" : {
@@ -6248,6 +7077,9 @@
     "Paste map link" : {
 
     },
+    "Paste plain text" : {
+
+    },
     "Pause" : {
 
     },
@@ -6264,6 +7096,9 @@
 
     },
     "Pen color and width" : {
+
+    },
+    "Pencil" : {
 
     },
     "Permanently delete “%@”?" : {
@@ -6309,6 +7144,9 @@
     "Pinned only" : {
 
     },
+    "Place reminder" : {
+
+    },
     "Plan" : {
 
     },
@@ -6342,6 +7180,9 @@
     "Presets" : {
 
     },
+    "Press ⇧⌘Return to add another." : {
+
+    },
     "Preview" : {
 
     },
@@ -6352,6 +7193,9 @@
 
     },
     "Preview attachments" : {
+
+    },
+    "Preview only. Health and Photos data stay out of your entries and exports." : {
 
     },
     "Preview unavailable. Check the source or save it to edit later." : {
@@ -6399,6 +7243,9 @@
     "Priority %lld" : {
 
     },
+    "Priority changes" : {
+
+    },
     "Priority: %@" : {
 
     },
@@ -6408,7 +7255,13 @@
     "Private inbox" : {
 
     },
+    "Private repository access" : {
+
+    },
     "Private text" : {
+
+    },
+    "Progress" : {
 
     },
     "Progress including sublists" : {
@@ -6418,6 +7271,18 @@
 
     },
     "Project properties" : {
+
+    },
+    "Project rules" : {
+
+    },
+    "Project: %@ · this task and %lld subtasks" : {
+
+    },
+    "Project: %@ · this task and 1 subtask" : {
+
+    },
+    "Project: %@ · this task only" : {
 
     },
     "Project…" : {
@@ -6436,6 +7301,9 @@
 
     },
     "Public enrollment key" : {
+
+    },
+    "Pull request merges" : {
 
     },
     "Purple" : {
@@ -6602,6 +7470,9 @@
     "Recent places" : {
 
     },
+    "Recent projects" : {
+
+    },
     "Recently Deleted" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6739,7 +7610,13 @@
     "Recorded observations" : {
 
     },
+    "Recorded status" : {
+
+    },
     "Recording… Click to stop" : {
+
+    },
+    "Recording… Tap to stop" : {
 
     },
     "Recover older iCloud edits" : {
@@ -6757,6 +7634,9 @@
     "Recurrence" : {
 
     },
+    "Recurrence: %@" : {
+
+    },
     "Recurring" : {
 
     },
@@ -6766,7 +7646,16 @@
     "Red" : {
 
     },
+    "Redirected relationships: %lld dependents" : {
+
+    },
+    "Redirected relationships: 1 dependent" : {
+
+    },
     "Redo" : {
+
+    },
+    "Referenced by" : {
 
     },
     "References" : {
@@ -6903,6 +7792,12 @@
     "Refresh status" : {
 
     },
+    "Refresh watched links on this device" : {
+
+    },
+    "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow." : {
+
+    },
     "Regular Expression" : {
 
     },
@@ -6915,10 +7810,22 @@
     "Related items (%lld)" : {
 
     },
+    "Related task name" : {
+
+    },
     "Related to" : {
 
     },
     "Related to…" : {
+
+    },
+    "Relationships" : {
+
+    },
+    "Remind after" : {
+
+    },
+    "Remind after %lld min" : {
 
     },
     "Remind me" : {
@@ -6927,7 +7834,13 @@
     "Reminder" : {
 
     },
+    "Reminder date and time" : {
+
+    },
     "Reminder set" : {
+
+    },
+    "Reminder: %@" : {
 
     },
     "Remove" : {
@@ -6936,10 +7849,25 @@
     "Remove %@" : {
 
     },
+    "Remove action" : {
+
+    },
     "Remove alternate passphrase" : {
 
     },
+    "Remove blocker" : {
+
+    },
+    "Remove condition" : {
+
+    },
+    "Remove dependency" : {
+
+    },
     "Remove favorite" : {
+
+    },
+    "Remove group" : {
 
     },
     "Remove highlight" : {
@@ -6954,16 +7882,28 @@
     "Remove location" : {
 
     },
+    "Remove milestone" : {
+
+    },
     "Remove milestone %@" : {
 
     },
     "Remove parent" : {
 
     },
+    "Remove reference" : {
+
+    },
+    "Remove reminder" : {
+
+    },
     "Remove schedule" : {
 
     },
     "Remove step" : {
+
+    },
+    "Remove subtask %@" : {
 
     },
     "Remove verified legacy records…" : {
@@ -6993,7 +7933,13 @@
     "Reopen parent" : {
 
     },
+    "Reopen selected tasks" : {
+
+    },
     "Reopen task" : {
+
+    },
+    "Reopened" : {
 
     },
     "Reopened “%@”" : {
@@ -7020,7 +7966,13 @@
     "Replace today's count or minutes with a measured total. Zero clears today." : {
 
     },
+    "Replace unfinished task draft?" : {
+
+    },
     "Replace with…" : {
+
+    },
+    "Repository moved. Paste its new GitHub link." : {
 
     },
     "Requesting microphone access…" : {
@@ -7030,6 +7982,9 @@
 
     },
     "Reschedule" : {
+
+    },
+    "Reserved minutes" : {
 
     },
     "Reset" : {
@@ -7059,6 +8014,9 @@
     "Resize preview" : {
 
     },
+    "Resolved" : {
+
+    },
     "Restore" : {
 
     },
@@ -7077,6 +8035,9 @@
     "Restore label" : {
 
     },
+    "Restore local backup…" : {
+
+    },
     "Restore local copy" : {
 
     },
@@ -7092,7 +8053,13 @@
     "Restore writes a new revision of the title and text. All other fields stay as they are." : {
 
     },
+    "Restored" : {
+
+    },
     "Resume" : {
+
+    },
+    "Resume Draft" : {
 
     },
     "Retry" : {
@@ -7265,6 +8232,9 @@
     "Roadmap" : {
 
     },
+    "Root" : {
+
+    },
     "Rotate clockwise" : {
 
     },
@@ -7280,7 +8250,13 @@
     "Rows" : {
 
     },
+    "Rule" : {
+
+    },
     "Rules" : {
+
+    },
+    "Rules run from top to bottom. Later rules can override earlier actions. GitHub events require a watched link." : {
 
     },
     "Running" : {
@@ -7453,6 +8429,12 @@
     "Save encrypted copy…" : {
 
     },
+    "Save link" : {
+
+    },
+    "Save reminder" : {
+
+    },
     "Save text on this device for review in Quick Capture." : {
 
     },
@@ -7492,10 +8474,19 @@
     "Schedule" : {
 
     },
+    "Schedule selected tasks" : {
+
+    },
     "Schedule time block" : {
 
     },
     "Scheduled" : {
+
+    },
+    "Scheduled %@" : {
+
+    },
+    "Scheduled date" : {
 
     },
     "Scheduled tasks" : {
@@ -7632,6 +8623,9 @@
     "Search journal entries…" : {
 
     },
+    "Search labels…" : {
+
+    },
     "Search media or text in images" : {
 
     },
@@ -7644,6 +8638,12 @@
     "Search notes…" : {
 
     },
+    "Search or add activity…" : {
+
+    },
+    "Search or add feeling…" : {
+
+    },
     "Search or create a task…" : {
 
     },
@@ -7653,13 +8653,25 @@
     "Search place or address…" : {
 
     },
+    "Search projects…" : {
+
+    },
     "Search tasks" : {
 
     },
     "Search Trash" : {
 
     },
+    "Secret note" : {
+
+    },
     "Section" : {
+
+    },
+    "Section name" : {
+
+    },
+    "Section…" : {
 
     },
     "Security" : {
@@ -7668,7 +8680,16 @@
     "Select" : {
 
     },
+    "Select %@" : {
+
+    },
+    "Select a document" : {
+
+    },
     "Select a journal entry to see its details." : {
+
+    },
+    "Select a task to see its properties." : {
 
     },
     "Select activities for this entry" : {
@@ -7689,6 +8710,12 @@
     "Select or search a location" : {
 
     },
+    "Select parent and all descendants" : {
+
+    },
+    "Select start date" : {
+
+    },
     "Select subtree" : {
 
     },
@@ -7701,6 +8728,9 @@
     "Selected" : {
 
     },
+    "Selected days" : {
+
+    },
     "Selected version" : {
 
     },
@@ -7708,6 +8738,9 @@
 
     },
     "Selection" : {
+
+    },
+    "Send comment" : {
 
     },
     "Send to Back" : {
@@ -7734,16 +8767,28 @@
     "Sessions" : {
 
     },
-    "Set" : {
-
-    },
     "Set alternate passphrase" : {
 
     },
     "Set as parent" : {
 
     },
+    "Set date" : {
+
+    },
+    "Set duration" : {
+
+    },
+    "Set estimate" : {
+
+    },
     "Set Habit Amount" : {
+
+    },
+    "Set priority" : {
+
+    },
+    "Set reminder" : {
 
     },
     "Set target" : {
@@ -8130,6 +9175,9 @@
     "Show all" : {
 
     },
+    "Show ancestors" : {
+
+    },
     "Show as bookmark" : {
 
     },
@@ -8149,6 +9197,9 @@
 
     },
     "Show Contextual Sidebar" : {
+
+    },
+    "Show entries" : {
 
     },
     "Show full document" : {
@@ -8175,6 +9226,9 @@
     "Show more results" : {
 
     },
+    "Show photos taken this day" : {
+
+    },
     "Show recovery key…" : {
 
     },
@@ -8182,6 +9236,9 @@
 
     },
     "Show Sidebar" : {
+
+    },
+    "Show steps from Health" : {
 
     },
     "Show subtasks" : {
@@ -8197,6 +9254,9 @@
 
     },
     "Shrink selection" : {
+
+    },
+    "Sidebar sections" : {
 
     },
     "Sketch" : {
@@ -8217,7 +9277,16 @@
     "Snooze 10 min" : {
 
     },
+    "Snooze ended" : {
+
+    },
+    "Snoozed until %@" : {
+
+    },
     "Someday" : {
+
+    },
+    "Sort" : {
 
     },
     "Sort by" : {
@@ -8230,6 +9299,9 @@
 
     },
     "Source list" : {
+
+    },
+    "Source list: %@" : {
 
     },
     "Source URL" : {
@@ -8250,6 +9322,9 @@
     "Stage" : {
 
     },
+    "Stage changes" : {
+
+    },
     "Star" : {
 
     },
@@ -8266,6 +9341,9 @@
 
     },
     "Start recording" : {
+
+    },
+    "Start time" : {
 
     },
     "Start writing in %@." : {
@@ -8391,13 +9469,22 @@
     "Start writing…" : {
 
     },
+    "Start: %@" : {
+
+    },
     "Status" : {
+
+    },
+    "Status: %@" : {
 
     },
     "Step name" : {
 
     },
     "Stop" : {
+
+    },
+    "Stop focus" : {
 
     },
     "Stop recording" : {
@@ -8421,10 +9508,25 @@
     "Subscribe" : {
 
     },
+    "Subscribe / Unsubscribe" : {
+
+    },
+    "Subscribe to task reminders" : {
+
+    },
     "Subscribed" : {
 
     },
+    "Subtask display options" : {
+
+    },
+    "Subtask name" : {
+
+    },
     "Subtask of %@" : {
+
+    },
+    "Subtask title" : {
 
     },
     "Subtasks" : {
@@ -8446,10 +9548,19 @@
     "Suggestions" : {
 
     },
+    "Switch to compact agenda" : {
+
+    },
+    "Switch to hourly timeline" : {
+
+    },
     "Switch to recurring task" : {
 
     },
     "Sync & Data" : {
+
+    },
+    "Sync is temporarily unavailable. Haru will keep your changes on this device and try again." : {
 
     },
     "Sync key added. Retry sync." : {
@@ -8464,7 +9575,22 @@
     "Sync Now" : {
 
     },
+    "Sync paused" : {
+
+    },
+    "Sync paused because the Apple Account changed. Switch back to the account this library used to sync, then choose Sync Now." : {
+
+    },
     "Sync security" : {
+
+    },
+    "Sync unavailable" : {
+
+    },
+    "Synced" : {
+
+    },
+    "Syncing" : {
 
     },
     "Syncing…" : {
@@ -8482,16 +9608,34 @@
     "Tags" : {
 
     },
+    "Tap the map to choose a place" : {
+
+    },
+    "Tap to start recording (up to 30 min)" : {
+
+    },
     "Target" : {
 
     },
+    "Target date" : {
+
+    },
+    "Target: %@" : {
+
+    },
     "Task" : {
+
+    },
+    "Task actions" : {
 
     },
     "Task actions for %@" : {
 
     },
     "Task activity" : {
+
+    },
+    "Task changed. Reopen it to edit the link." : {
 
     },
     "Task closed or occurrence ended. The event is unchanged." : {
@@ -8504,6 +9648,9 @@
 
     },
     "Task identifiers are off in %@." : {
+
+    },
+    "Task is completed" : {
 
     },
     "Task naming" : {
@@ -8688,7 +9835,19 @@
     "The initial sync key uses iCloud Keychain. Keep encrypted backups and their recovery key separately." : {
 
     },
+    "The rest of your library remains available." : {
+
+    },
+    "The selected place syncs with this task. iOS checks the region on authorized devices until you close the task or remove the reminder. Haru does not record visits." : {
+
+    },
     "Theme" : {
+
+    },
+    "Then" : {
+
+    },
+    "These tasks are already related." : {
 
     },
     "This %@ is temporarily read-only." : {
@@ -8703,7 +9862,16 @@
     "This check-in is unavailable or has changed." : {
 
     },
+    "This dependency already exists." : {
+
+    },
+    "This dependency would create a cycle." : {
+
+    },
     "This document changed while you were typing. Select and copy any text you want to keep before this session ends. Reviewing drafts leaves the document unchanged." : {
+
+    },
+    "This document is temporarily read-only. Review recovery options to continue." : {
 
     },
     "This document uses an older format. Try automatic recovery or review its saved content." : {
@@ -8760,7 +9928,13 @@
         }
       }
     },
+    "This month" : {
+
+    },
     "This note is unavailable." : {
+
+    },
+    "This parent relationship would create a cycle." : {
 
     },
     "This removes the %@ from all items and saved views. The items themselves are kept." : {
@@ -8770,6 +9944,15 @@
 
     },
     "This restored copy stays on this device with sync off. Your original library is unchanged." : {
+
+    },
+    "This task is read-only." : {
+
+    },
+    "This task is temporarily read-only." : {
+
+    },
+    "This task will be moved to Trash." : {
 
     },
     "This text is searchable on this device wherever the attachment appears." : {
@@ -8788,10 +9971,16 @@
         }
       }
     },
+    "This year" : {
+
+    },
     "Through" : {
 
     },
     "Time" : {
+
+    },
+    "Time block" : {
 
     },
     "Time in stage" : {
@@ -8915,6 +10104,9 @@
           }
         }
       }
+    },
+    "Timer mode" : {
+
     },
     "Title" : {
 
@@ -9050,16 +10242,31 @@
         }
       }
     },
+    "Today, %@" : {
+
+    },
     "Todo" : {
 
     },
+    "Toggle Markdown source" : {
+
+    },
     "Toggle selected task" : {
+
+    },
+    "Toggle sidebar" : {
+
+    },
+    "Token invalid or expired. Reconnect GitHub." : {
 
     },
     "Tomorrow" : {
 
     },
     "Tomorrow at 9:00 AM" : {
+
+    },
+    "Tomorrow, %@" : {
 
     },
     "Too large to compare. View the selected version to read the full text." : {
@@ -9102,6 +10309,12 @@
 
     },
     "Transcript" : {
+
+    },
+    "Transferred content: description, %lld subtasks" : {
+
+    },
+    "Transferred content: description, 1 subtask" : {
 
     },
     "Trash" : {
@@ -9244,7 +10457,16 @@
     "Type a title above to create and embed a new task." : {
 
     },
+    "Unable to export attachment." : {
+
+    },
+    "Unable to open image." : {
+
+    },
     "Unable to update the Habits widget. Open Tasks to retry." : {
+
+    },
+    "Unable to validate task draft." : {
 
     },
     "Unavailable" : {
@@ -9301,6 +10523,12 @@
     "Unpin" : {
 
     },
+    "Unpinned" : {
+
+    },
+    "Unprioritized" : {
+
+    },
     "Unsaved changes" : {
 
     },
@@ -9317,6 +10545,12 @@
 
     },
     "Unsubscribe" : {
+
+    },
+    "Unsubscribe from task reminders" : {
+
+    },
+    "Unsubscribed" : {
 
     },
     "Untitled" : {
@@ -9456,7 +10690,16 @@
     "Use \"%@\"" : {
 
     },
+    "Use %@" : {
+
+    },
     "Use 1–10 letters or digits, starting with a letter." : {
+
+    },
+    "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain." : {
+
+    },
+    "Use a github.com issue or pull request link." : {
 
     },
     "Use a recovery key for this library." : {
@@ -9477,10 +10720,16 @@
     "Use event title, time and duration" : {
 
     },
+    "Use formats like 30m, 1h 30m, or 2h." : {
+
+    },
     "Use Full Width" : {
 
     },
     "Use incoming version" : {
+
+    },
+    "Use main task as parent" : {
 
     },
     "Use page title" : {
@@ -9498,10 +10747,22 @@
     "Use Selection for Find" : {
 
     },
+    "Use the selection bar to edit selected tasks." : {
+
+    },
     "Use this version" : {
 
     },
+    "Using rules from %@:" : {
+
+    },
     "V3 semantic storage active" : {
+
+    },
+    "Value" : {
+
+    },
+    "Verify and connect" : {
 
     },
     "Version" : {
@@ -9540,6 +10801,9 @@
     "Warning: %@" : {
 
     },
+    "Watch status changes" : {
+
+    },
     "Week" : {
 
     },
@@ -9553,13 +10817,25 @@
         }
       }
     },
+    "Weekdays" : {
+
+    },
+    "Weekly" : {
+
+    },
     "Weekly goal" : {
+
+    },
+    "Weekly review" : {
 
     },
     "What needs to be done?" : {
 
     },
     "What’s on your mind?" : {
+
+    },
+    "When" : {
 
     },
     "Whiteboard" : {
@@ -9580,10 +10856,16 @@
     "With attachments" : {
 
     },
+    "Within" : {
+
+    },
     "Workflow" : {
 
     },
     "Workflow scheme" : {
+
+    },
+    "Workflow stage" : {
 
     },
     "Workflow stages" : {
@@ -9598,6 +10880,9 @@
     "Year" : {
 
     },
+    "Yearly" : {
+
+    },
     "Yellow" : {
 
     },
@@ -9608,6 +10893,18 @@
 
     },
     "You have a habit reminder." : {
+
+    },
+    "You have an unfinished task draft (“%@”). Starting a new task here will discard it." : {
+
+    },
+    "You have an unfinished task draft. Starting a new task here will discard it." : {
+
+    },
+    "You have unsaved changes in this task. You can save it as a draft to finish later or discard it." : {
+
+    },
+    "Your changes to this new task will be permanently discarded." : {
 
     },
     "Your library is encrypted on this device." : {

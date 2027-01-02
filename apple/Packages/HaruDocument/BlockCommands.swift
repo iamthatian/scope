@@ -35,29 +35,32 @@ import Foundation
 
     // Case A: Caret at EOF right after a `\n` whose preceding line is inside a quote.
     // This happens when user typed inside a callout at EOF, pressed Enter once (creating
-    // a trailing empty line inside the callout), and now presses Enter a second time.
+    // a trailing empty paragraph inside the callout), and now presses Enter a second time.
     if selection.location == limit, limit > 0, text.character(at: limit - 1) == 10 {
       // Check if the trailing newline itself carries `quote` (meaning we're still inside
-      // the callout's trailing empty line).
+      // the callout's trailing empty paragraph).
       let prevCharQuote = storage.attribute(quoteKey, at: limit - 1, effectiveRange: nil) != nil
-      guard prevCharQuote else { return nil }
-      // Check whether the line immediately before this `\n` is ALSO empty (i.e. `\n\n` at EOF
-      // inside a callout) OR if the caret's typing context is a trailing empty line inside a callout.
+      guard prevCharQuote,
+        storage.attribute(RichRun.key("tableHeader"), at: limit - 1, effectiveRange: nil) == nil,
+        storage.attribute(RichRun.key("tableRow"), at: limit - 1, effectiveRange: nil) == nil
+      else { return nil }
+      let sep = NSAttributedString(string: "\n", attributes: bodyAttributes)
       let lineBeforeNL = text.lineRange(for: NSRange(location: limit - 1, length: 0))
       let lineBeforeIsEmpty = lineBeforeNL.length == 1 && text.character(at: lineBeforeNL.location) == 10
       if lineBeforeIsEmpty {
-        // Strip the empty trailing line's `\n` from inside the callout and leave a clean
-        // plain `\n` separator (unquoted) so the caret sits in a sibling plain paragraph!
-        let sep = NSAttributedString(string: "\n", attributes: bodyAttributes)
+        // Empty trailing line followed by EOF `\n`: collapse to a single plain separator `\n`
+        // if preceded by another line, or unwrap if this is the only line in the callout.
         if lineBeforeNL.location > 0 && text.character(at: lineBeforeNL.location - 1) == 10 {
-          // Preceding line already ends with `\n`; strip quote from that `\n` and delete
-          // the extra empty line inside the callout.
           let replaceRange = NSRange(location: lineBeforeNL.location - 1, length: 2)
           return EditorReplacement(replaceRange, sep, selection: NSRange(location: replaceRange.location + 1, length: 0))
         }
-        return EditorReplacement(lineBeforeNL, sep, selection: NSRange(location: lineBeforeNL.location + 1, length: 0))
+        return EditorReplacement(lineBeforeNL, NSAttributedString(string: "", attributes: bodyAttributes), selection: NSRange(location: lineBeforeNL.location, length: 0))
       }
-      return nil
+      // Preceding line is populated (e.g. "Hello\n" with caret on the empty trailing paragraph at EOF).
+      // Strip `quote` from the terminating `\n` so the callout ends cleanly on "Hello" and the caret
+      // sits on a sibling plain paragraph — matching mid-document double-Return behavior.
+      let replaceRange = NSRange(location: limit - 1, length: 1)
+      return EditorReplacement(replaceRange, sep, selection: NSRange(location: limit, length: 0))
     }
 
     guard selection.location < limit else { return nil }
@@ -152,6 +155,34 @@ import Foundation
       storage.attribute(RichRun.key("heading"), at: selection.location, effectiveRange: nil) != nil {
       return EditorReplacement(currentLine, NSAttributedString(string: "\n", attributes: bodyAttributes),
         selection: selection)
+    }
+
+    // H05: Backspace at offset 0 of a heading preceded by a non-heading paragraph joins
+    // into one uniform paragraph (stripping the heading block attribute while preserving
+    // inline marks such as bold/italic/link so the merged paragraph is never half-heading).
+    if isAtLineStart, !currentLineEmpty, selection.location > 0, selection.location < limit,
+      storage.attribute(RichRun.key("heading"), at: selection.location, effectiveRange: nil) != nil,
+      text.character(at: selection.location - 1) == 10
+    {
+      let prevNL = selection.location - 1
+      let prevLineStart = prevNL > 0
+        ? text.lineRange(for: NSRange(location: prevNL - 1, length: 0)).location
+        : 0
+      let prevHasHeading = prevLineStart < prevNL
+        && storage.attribute(RichRun.key("heading"), at: prevLineStart, effectiveRange: nil) != nil
+      if !prevHasHeading {
+        let joined = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: currentLine))
+        let fullJoined = NSRange(location: 0, length: joined.length)
+        joined.removeAttribute(RichRun.key("heading"), range: fullJoined)
+        if let font = bodyAttributes[.font] {
+          joined.addAttribute(.font, value: font, range: fullJoined)
+        }
+        if let style = bodyAttributes[.paragraphStyle] {
+          joined.addAttribute(.paragraphStyle, value: style, range: fullJoined)
+        }
+        let replaceRange = NSRange(location: prevNL, length: 1 + currentLine.length)
+        return EditorReplacement(replaceRange, joined, selection: NSRange(location: prevNL, length: 0))
+      }
     }
 
     if isAtLineStart && currentLineEmpty && selection.location > 0 {

@@ -194,6 +194,21 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
     directory = nil
   }
 
+  /// Close any presentation owned by a detached host without dropping the
+  /// library binding, so a recycled host can present again.
+  func detach() {
+    lightbox = nil
+    cropping = nil
+    preview = nil
+    #if JOURNAL
+      secret = nil
+    #endif
+    viewer.close()
+    cropEditor.close()
+    quickLook.close()
+    clean()
+  }
+
   func presentPreview(
     key: String, name: String, library: Library<Record>, rowID: UUID, recordID: String? = nil,
     supplied: Data? = nil, origin: CGRect? = nil
@@ -612,13 +627,18 @@ final class AttachmentTools<Record: Entity>: NSView {
     presenter.install(in: self, library: library, rowID: row.id)
     setup()
     observation = library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-      guard let self else { return }
-      if let live = self.library.item(self.row.id) { self.row = live }
+      guard let self, let live = self.library.item(self.row.id), live != self.row else { return }
+      self.row = live
       self.refreshPreviewMenu()
     }
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    super.viewWillMove(toWindow: newWindow)
+    if newWindow == nil { presenter.detach() }
+  }
 
   private func setup() {
     stack.orientation = .vertical
@@ -799,13 +819,18 @@ final class AttachmentTools<Record: Entity>: UIView, UIDocumentPickerDelegate {
     presenter.install(in: self, library: library, rowID: row.id)
     setup()
     observation = library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-      guard let self else { return }
-      if let live = self.library.item(self.row.id) { self.row = live }
+      guard let self, let live = self.library.item(self.row.id), live != self.row else { return }
+      self.row = live
       self.refreshPreviewMenu()
     }
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func willMove(toSuperview newSuperview: UIView?) {
+    super.willMove(toSuperview: newSuperview)
+    if newSuperview == nil { presenter.detach() }
+  }
 
   private var presentingController: UIViewController? {
     var responder: UIResponder? = self
@@ -969,14 +994,22 @@ final class AttachmentShelf<Record: Entity>: NSView {
     presenter.install(in: self, library: library, rowID: row.id)
     setup()
     observation = library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-      guard let self else { return }
-      if let live = self.library.item(self.row.id) { self.row = live }
-      self.rebuild()
+      guard let self, let live = self.library.item(self.row.id) else { return }
+      let changed =
+        live.orderedAttachments != self.row.orderedAttachments
+        || live.embeddedAttachmentIDs != self.row.embeddedAttachmentIDs
+      self.row = live
+      if changed { self.rebuild() }
     }
     rebuild()
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    super.viewWillMove(toWindow: newWindow)
+    if newWindow == nil { presenter.detach() }
+  }
 
   private var unembedded: [AttachmentRecord] {
     let embedded = row.embeddedAttachmentIDs
@@ -1189,14 +1222,22 @@ final class AttachmentShelf<Record: Entity>: UIView {
     presenter.install(in: self, library: library, rowID: row.id)
     setup()
     observation = library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-      guard let self else { return }
-      if let live = self.library.item(self.row.id) { self.row = live }
-      self.rebuild()
+      guard let self, let live = self.library.item(self.row.id) else { return }
+      let changed =
+        live.orderedAttachments != self.row.orderedAttachments
+        || live.embeddedAttachmentIDs != self.row.embeddedAttachmentIDs
+      self.row = live
+      if changed { self.rebuild() }
     }
     rebuild()
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func willMove(toSuperview newSuperview: UIView?) {
+    super.willMove(toSuperview: newSuperview)
+    if newSuperview == nil { presenter.detach() }
+  }
 
   private var unembedded: [AttachmentRecord] {
     let embedded = row.embeddedAttachmentIDs
@@ -1390,6 +1431,8 @@ final class ImageStrip<Record: Entity>: PlatformView {
   private var row: Record
   private var observation: AnyCancellable?
   private var loadTasks: [Task<Void, Never>] = []
+  private var active = false
+  private var renderedPairs: [(key: String, title: String)] = []
 
   #if os(macOS)
     private let scrollView = NSScrollView()
@@ -1405,17 +1448,52 @@ final class ImageStrip<Record: Entity>: PlatformView {
     super.init(frame: .zero)
     setup()
     observation = library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
-      guard let self else { return }
-      if let live = self.library.item(self.row.id) { self.row = live }
-      self.reload()
+      guard let self, let live = self.library.item(self.row.id) else { return }
+      self.row = live
+      let next = self.imagePairs()
+      guard self.differs(next, self.renderedPairs) else { return }
+      self.renderedPairs = next
+      if self.active { self.reload() }
     }
-    reload()
   }
 
   required init?(coder: NSCoder) { nil }
 
   deinit {
     for task in loadTasks { task.cancel() }
+  }
+
+  #if os(macOS)
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window == nil {
+        if active {
+          active = false
+          cancelLoads()
+        }
+      } else if !active {
+        active = true
+        reload()
+      }
+    }
+  #else
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window == nil {
+        if active {
+          active = false
+          cancelLoads()
+        }
+      } else if !active {
+        active = true
+        reload()
+      }
+    }
+  #endif
+
+  private func cancelLoads() {
+    for task in loadTasks { task.cancel() }
+    loadTasks.removeAll()
   }
 
   private func setup() {
@@ -1467,35 +1545,50 @@ final class ImageStrip<Record: Entity>: PlatformView {
     #endif
   }
 
-  private func reload() {
-    for task in loadTasks { task.cancel() }
-    loadTasks.removeAll()
-    for view in stack.arrangedSubviews {
-      stack.removeArrangedSubview(view)
-      view.removeFromSuperview()
-    }
-    var pairs: [(String, String)] = row.orderedAttachments
+  private func imagePairs() -> [(key: String, title: String)] {
+    var pairs: [(key: String, title: String)] = row.orderedAttachments
       .filter { $0.kind == .image }
-      .map { ($0.key, $0.name) }
+      .map { (key: $0.key, title: $0.name) }
     if row.body.contains("haru-file:") {
       for span in Writing.spans(row.body) {
         guard let key = span.fileKey, let name = span.fileName(in: row.body),
           UTType(filenameExtension: (name as NSString).pathExtension)?.conforms(to: .image) == true
         else { continue }
-        pairs.append((key, name))
+        pairs.append((key: key, title: name))
       }
     }
+    return pairs
+  }
+
+  private func differs(
+    _ lhs: [(key: String, title: String)], _ rhs: [(key: String, title: String)]
+  ) -> Bool {
+    lhs.count != rhs.count
+      || zip(lhs, rhs).contains { $0.key != $1.key || $0.title != $1.title }
+  }
+
+  private func reload() {
+    cancelLoads()
+    for view in stack.arrangedSubviews {
+      stack.removeArrangedSubview(view)
+      view.removeFromSuperview()
+    }
+    let pairs = imagePairs()
+    renderedPairs = pairs
     isHidden = pairs.isEmpty
     let rowID = row.id
+    let library = self.library
     for (key, title) in pairs {
       let slot = PlatformView()
       slot.translatesAutoresizingMaskIntoConstraints = false
       stack.addArrangedSubview(slot)
-      let task = Task { [weak self, weak slot] in
-        guard let self, let bytes = try? await self.library.previewBytes(key, for: rowID), !Task.isCancelled else { return }
-        let result = await Task.detached(priority: .utility) {
+      let task = Task { [weak slot] in
+        guard let bytes = try? await library.previewBytes(key, for: rowID), !Task.isCancelled else { return }
+        let decode = Task.detached(priority: .utility) {
           (ImagePreview.thumbnail(bytes), ImagePreview.originalTime(bytes))
-        }.value
+        }
+        let result = await withTaskCancellationHandler(
+          operation: { await decode.value }, onCancel: { decode.cancel() })
         guard !Task.isCancelled, let slot, let cg = result.0 else { return }
         let button = PreviewSizeButton(image: cg, title: title, captured: result.1, width: 100)
         button.translatesAutoresizingMaskIntoConstraints = false

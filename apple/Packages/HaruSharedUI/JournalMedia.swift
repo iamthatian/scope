@@ -160,7 +160,8 @@
       private let item: JournalMediaItem
       private let onOpenPreview: () -> Void
       private let makeMenu: () -> NSMenu
-      private let imageView = NSImageView()
+      private let canvas = MediaPreviewImage.Canvas(frame: .zero)
+      private let fallbackImage = NSImageView()
       private let captionBox = MediaFlippedView()
       private let captionLabel = NSTextField(labelWithString: "")
       private var loadTask: Task<Void, Never>?
@@ -184,9 +185,11 @@
         layer?.masksToBounds = true
         layer?.backgroundColor = HaruColors.primaryTone(opacity: 0.06).cgColor
 
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.imageAlignment = .alignCenter
-        addSubview(imageView)
+        canvas.install()
+        addSubview(canvas)
+        fallbackImage.imageScaling = .scaleProportionallyUpOrDown
+        fallbackImage.isHidden = true
+        addSubview(fallbackImage)
 
         captionBox.fill = HaruColors.blackOverlay(opacity: 0.45)
         addSubview(captionBox)
@@ -201,14 +204,20 @@
         setAccessibilityRole(.button)
         setAccessibilityLabel(caption)
 
+        let key = item.key
+        let rowID = item.entry.id
+        let kind = item.kind
         loadTask = Task { @MainActor [weak self] in
-          guard let self else { return }
-          if let cg = await cache.thumbnail(item.key, row: item.entry.id, library: library) {
-            self.imageView.image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-          } else if item.kind == .video {
-            self.imageView.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)?
+          let cg = await cache.thumbnail(key, row: rowID, library: library)
+          guard let self, !Task.isCancelled else { return }
+          if let cg {
+            self.canvas.display(MediaPreviewImage(image: cg, fill: true))
+            self.fallbackImage.isHidden = true
+          } else if kind == .video {
+            self.fallbackImage.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)?
               .withSymbolConfiguration(.init(pointSize: 28, weight: .regular))
-            self.imageView.contentTintColor = HaruColors.textSecondary
+            self.fallbackImage.contentTintColor = HaruColors.textSecondary
+            self.fallbackImage.isHidden = false
           }
         }
       }
@@ -217,9 +226,15 @@
 
       deinit { loadTask?.cancel() }
 
+      override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { loadTask?.cancel() }
+        super.viewWillMove(toWindow: newWindow)
+      }
+
       override func layout() {
         super.layout()
-        imageView.frame = bounds
+        canvas.frame = bounds
+        fallbackImage.frame = bounds
         let barH: CGFloat = 24
         captionBox.frame = CGRect(x: 0, y: max(0, bounds.height - barH), width: bounds.width, height: barH)
         captionLabel.frame = CGRect(x: 8, y: 4, width: max(0, bounds.width - 16), height: 16)
@@ -729,6 +744,165 @@
       }
     }
   #else
+    @MainActor
+    private final class MediaTileButton: UIButton {
+      private let placeholderView = UIImageView(image: UIImage(systemName: "photo"))
+      private let thumbnailView = UIImageView()
+      private let makeMenu: () -> UIMenu
+      private var loadTask: Task<Void, Never>?
+      private var loadToken = 0
+      private var key = ""
+      private var rowID = UUID()
+      private var kind: AttachmentKind = .file
+      private var library: Diary?
+      private var cache: GalleryThumbnails?
+
+      init(caption: String, onPreview: @escaping () -> Void, makeMenu: @escaping () -> UIMenu) {
+        self.makeMenu = makeMenu
+        super.init(frame: .zero)
+        backgroundColor = HaruColors.primaryTone(opacity: 0.06)
+        layer.cornerRadius = 10
+        clipsToBounds = true
+        addAction(UIAction { _ in onPreview() }, for: .touchUpInside)
+        addInteraction(UIContextMenuInteraction(delegate: self))
+        accessibilityLabel = caption
+
+        placeholderView.contentMode = .center
+        placeholderView.tintColor = HaruColors.textTertiary
+        placeholderView.isUserInteractionEnabled = false
+        placeholderView.isAccessibilityElement = false
+        placeholderView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholderView)
+
+        thumbnailView.contentMode = .scaleAspectFill
+        thumbnailView.clipsToBounds = true
+        thumbnailView.isHidden = true
+        thumbnailView.isUserInteractionEnabled = false
+        thumbnailView.isAccessibilityElement = false
+        thumbnailView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(thumbnailView)
+
+        let captionBg = UIView()
+        captionBg.backgroundColor = HaruColors.blackOverlay(opacity: 0.45)
+        captionBg.isUserInteractionEnabled = false
+        captionBg.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(captionBg)
+
+        let captionLabel = UILabel()
+        captionLabel.text = caption
+        captionLabel.font = .preferredFont(forTextStyle: .caption2)
+        captionLabel.textColor = HaruColors.onDarkSurface
+        captionLabel.lineBreakMode = .byTruncatingTail
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionBg.addSubview(captionLabel)
+
+        NSLayoutConstraint.activate([
+          placeholderView.topAnchor.constraint(equalTo: topAnchor),
+          placeholderView.leadingAnchor.constraint(equalTo: leadingAnchor),
+          placeholderView.trailingAnchor.constraint(equalTo: trailingAnchor),
+          placeholderView.bottomAnchor.constraint(equalTo: bottomAnchor),
+          thumbnailView.topAnchor.constraint(equalTo: topAnchor),
+          thumbnailView.leadingAnchor.constraint(equalTo: leadingAnchor),
+          thumbnailView.trailingAnchor.constraint(equalTo: trailingAnchor),
+          thumbnailView.bottomAnchor.constraint(equalTo: bottomAnchor),
+          captionBg.leadingAnchor.constraint(equalTo: leadingAnchor),
+          captionBg.trailingAnchor.constraint(equalTo: trailingAnchor),
+          captionBg.bottomAnchor.constraint(equalTo: bottomAnchor),
+          captionBg.heightAnchor.constraint(equalToConstant: 24),
+          captionBg.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
+          captionLabel.leadingAnchor.constraint(equalTo: captionBg.leadingAnchor, constant: 8),
+          captionLabel.trailingAnchor.constraint(equalTo: captionBg.trailingAnchor, constant: -8),
+          captionLabel.centerYAnchor.constraint(equalTo: captionBg.centerYAnchor),
+        ])
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      deinit { loadTask?.cancel() }
+
+      func prepare(item: JournalMediaItem, library: Diary, cache: GalleryThumbnails) {
+        key = item.key
+        rowID = item.entry.id
+        kind = item.kind
+        self.library = library
+        self.cache = cache
+        if window != nil { loadIfNeeded() }
+      }
+
+      override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { cancelLoad() } else { loadIfNeeded() }
+      }
+
+      func cancelLoad() {
+        loadToken &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+      }
+
+      func resume() {
+        loadIfNeeded()
+      }
+
+      private func loadIfNeeded() {
+        guard thumbnailView.image == nil, loadTask == nil, !key.isEmpty,
+          let library, let cache
+        else { return }
+        loadToken &+= 1
+        let expected = loadToken
+        let key = self.key
+        let rowID = self.rowID
+        let kind = self.kind
+        loadTask = Task { @MainActor [weak self] in
+          let cg = await cache.thumbnail(key, row: rowID, library: library)
+          guard let self, self.loadToken == expected, !Task.isCancelled else { return }
+          self.loadTask = nil
+          if let cg {
+            self.thumbnailView.image = UIImage(cgImage: cg)
+            self.thumbnailView.isHidden = false
+            self.placeholderView.isHidden = true
+          } else if kind == .video {
+            self.placeholderView.image = UIImage(systemName: "film")
+            self.placeholderView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(
+              pointSize: 28, weight: .regular)
+            self.placeholderView.tintColor = HaruColors.textSecondary
+            self.placeholderView.isHidden = false
+          }
+        }
+      }
+
+      override func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+      ) -> UIContextMenuConfiguration? {
+        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+          self?.makeMenu() ?? UIMenu()
+        }
+      }
+    }
+
+    @MainActor
+    private final class MediaFileCard: UIView, UIContextMenuInteractionDelegate {
+      private let makeMenu: () -> UIMenu
+
+      init(makeMenu: @escaping () -> UIMenu) {
+        self.makeMenu = makeMenu
+        super.init(frame: .zero)
+        addInteraction(UIContextMenuInteraction(delegate: self))
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+      ) -> UIContextMenuConfiguration? {
+        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+          self?.makeMenu() ?? UIMenu()
+        }
+      }
+    }
+
     @MainActor final class JournalMedia: UIViewController, UITextFieldDelegate, QLPreviewControllerDataSource {
       private let w: Diary
       private let open: (Entry) -> Void
@@ -738,6 +912,8 @@
       private var recognized = [String: String]()
       private let thumbnails = GalleryThumbnails()
       private let viewer = ImagePresentation()
+      private var needsRebuild = false
+      private var isVisible = false
       private var quickLookURL: URL?
       private var quickLookDir: URL?
       private var cancellables = Set<AnyCancellable>()
@@ -771,10 +947,53 @@
         setupUI()
         w.objectWillChange
           .receive(on: DispatchQueue.main)
-          .sink { [weak self] _ in self?.rebuild() }
+          .sink { [weak self] _ in
+            guard let self else { return }
+            if !self.isVisible || self.viewIfLoaded?.window == nil {
+              self.needsRebuild = true
+            } else {
+              self.rebuild()
+            }
+          }
           .store(in: &cancellables)
         loadRecognizedText()
         rebuild()
+      }
+
+      override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isVisible = true
+        loadRecognizedText()
+        if needsRebuild {
+          needsRebuild = false
+          rebuild()
+        } else {
+          resumeThumbnailLoads()
+        }
+      }
+
+      override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isVisible = false
+        cancelThumbnailLoads()
+      }
+
+      private func cancelThumbnailLoads() {
+        for row in contentStack.arrangedSubviews {
+          if let tile = row as? MediaTileButton { tile.cancelLoad() }
+          for sub in row.subviews {
+            (sub as? MediaTileButton)?.cancelLoad()
+          }
+        }
+      }
+
+      private func resumeThumbnailLoads() {
+        for row in contentStack.arrangedSubviews {
+          if let tile = row as? MediaTileButton { tile.resume() }
+          for sub in row.subviews {
+            (sub as? MediaTileButton)?.resume()
+          }
+        }
       }
 
       private func setupUI() {
@@ -940,6 +1159,7 @@
           return
         }
 
+        cancelThumbnailLoads()
         contentStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let visualItems = items.filter { $0.kind == .image || $0.kind == .video }
         let otherItems = items.filter { $0.kind != .image && $0.kind != .video }
@@ -980,69 +1200,22 @@
       }
 
       private func makeTile(_ item: JournalMediaItem) -> UIView {
-        let container = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
-          self?.previewItem(item)
-        })
-        container.backgroundColor = HaruColors.primaryTone(opacity: 0.06)
-        container.layer.cornerRadius = 10
-        container.clipsToBounds = true
+        let captionText = showFilenames ? item.name : item.entry.name
+        let container = MediaTileButton(
+          caption: captionText,
+          onPreview: { [weak self] in self?.previewItem(item) },
+          makeMenu: { [weak self] in self?.buildUIMenu(for: item, allowDelete: true) ?? UIMenu() }
+        )
         container.translatesAutoresizingMaskIntoConstraints = false
         container.heightAnchor.constraint(equalTo: container.widthAnchor).isActive = true
-
-        let imgView = UIImageView()
-        imgView.contentMode = .scaleAspectFill
-        imgView.clipsToBounds = true
-        imgView.isUserInteractionEnabled = false
-        imgView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(imgView)
-
-        let captionBg = UIView()
-        captionBg.backgroundColor = HaruColors.blackOverlay(opacity: 0.45)
-        captionBg.isUserInteractionEnabled = false
-        captionBg.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(captionBg)
-
-        let caption = UILabel()
-        caption.text = showFilenames ? item.name : item.entry.name
-        caption.font = .preferredFont(forTextStyle: .caption2)
-        caption.textColor = HaruColors.onDarkSurface
-        caption.lineBreakMode = .byTruncatingTail
-        caption.translatesAutoresizingMaskIntoConstraints = false
-        captionBg.addSubview(caption)
-
-        NSLayoutConstraint.activate([
-          imgView.topAnchor.constraint(equalTo: container.topAnchor),
-          imgView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-          imgView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-          imgView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-
-          captionBg.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-          captionBg.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-          captionBg.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-          captionBg.heightAnchor.constraint(equalToConstant: 24),
-
-          caption.leadingAnchor.constraint(equalTo: captionBg.leadingAnchor, constant: 8),
-          caption.trailingAnchor.constraint(equalTo: captionBg.trailingAnchor, constant: -8),
-          caption.centerYAnchor.constraint(equalTo: captionBg.centerYAnchor),
-        ])
-
-        Task { @MainActor [weak self, weak imgView] in
-          guard let self, let imgView else { return }
-          if let cg = await self.thumbnails.thumbnail(item.key, row: item.entry.id, library: self.w) {
-            imgView.image = UIImage(cgImage: cg)
-          } else if item.kind == .video {
-            imgView.contentMode = .center
-            imgView.image = UIImage(systemName: "film")
-            imgView.tintColor = HaruColors.textSecondary
-          }
-        }
-
-        container.accessibilityLabel = showFilenames ? item.name : item.entry.name
+        container.prepare(item: item, library: w, cache: thumbnails)
         return container
       }
 
       private func makeFileRow(_ item: JournalMediaItem) -> UIView {
-        let card = UIView()
+        let card = MediaFileCard { [weak self] in
+          self?.buildUIMenu(for: item, allowDelete: false) ?? UIMenu()
+        }
         card.backgroundColor = HaruColors.surfaceSidebar
         card.layer.cornerRadius = 10
         card.layer.borderWidth = 1
@@ -1087,6 +1260,7 @@
         })
         previewBtn.setImage(UIImage(systemName: item.kind == .sealed ? "lock.open" : "eye"), for: .normal)
         previewBtn.tintColor = HaruColors.textSecondary
+        previewBtn.accessibilityLabel = String(localized: "Quick Look")
         previewBtn.setContentHuggingPriority(.required, for: .horizontal)
 
         let openBtn = UIButton(type: .system, primaryAction: UIAction { [weak self] _ in
@@ -1094,6 +1268,7 @@
         })
         openBtn.setImage(UIImage(systemName: "arrow.up.right.square"), for: .normal)
         openBtn.tintColor = HaruColors.textSecondary
+        openBtn.accessibilityLabel = String(localized: "Open Entry")
         openBtn.setContentHuggingPriority(.required, for: .horizontal)
 
         row.addArrangedSubview(icon)
@@ -1101,6 +1276,32 @@
         row.addArrangedSubview(previewBtn)
         row.addArrangedSubview(openBtn)
         return card
+      }
+
+      private func buildUIMenu(for item: JournalMediaItem, allowDelete: Bool) -> UIMenu {
+        var actions: [UIMenuElement] = [
+          UIAction(
+            title: String(localized: "Quick Look"),
+            image: UIImage(systemName: "eye")
+          ) { [weak self] _ in self?.previewItem(item) },
+          UIAction(
+            title: String(localized: "Open Entry"),
+            image: UIImage(systemName: "arrow.up.right.square")
+          ) { [weak self] _ in self?.open(item.entry) },
+          UIAction(
+            title: String(localized: "Save a Copy…"),
+            image: UIImage(systemName: "square.and.arrow.down")
+          ) { [weak self] _ in self?.saveCopy(item) },
+        ]
+        if allowDelete, let recordID = item.recordID {
+          actions.append(
+            UIAction(
+              title: String(localized: "Delete Attachment"),
+              image: UIImage(systemName: "trash"),
+              attributes: .destructive
+            ) { [weak self] _ in self?.w.deleteAttachment(recordID, from: item.entry.id) })
+        }
+        return UIMenu(children: actions)
       }
 
       private func previewItem(_ item: JournalMediaItem) {

@@ -40,7 +40,7 @@ import AppKit
         bounds.contains(convert(event.locationInWindow, from: nil)) { perform?() }
     }
     override func accessibilityPerformShowMenu() -> Bool {
-      guard let owner, owner.item?.menu != nil else { return false }
+      guard let owner, owner.liveItem?.menu != nil else { return false }
       owner.showMenu(at: frame)
       return true
     }
@@ -56,9 +56,14 @@ import AppKit
     }
   }
 
-  var interactionID: AnyHashable? { item?.id }
+  var interactionID: AnyHashable? { liveItem?.id }
+  private weak var node: SidebarNode?
+  // Rendering reads the last configured snapshot. Actions read the live node so
+  // refreshed closures take effect without rebuilding the mounted row.
   private var item: SidebarItem?
+  private var liveItem: SidebarItem? { node?.item ?? item }
   private var inset: CGFloat = 0
+  private var renderedDirection = NSUserInterfaceLayoutDirection.leftToRight
   private struct GlyphKey: Equatable {
     let name: String
     let size: CGFloat
@@ -85,20 +90,30 @@ import AppKit
   private var targeted = false
   private var clipped = false
   private var hint: String?
-  private var tipID = UUID()
+  // Rows share one tooltip request so moving between sidebar items updates the
+  // visible bubble in place instead of dismissing and re-fading a new trigger.
+  private let tipID: AnyHashable = "sidebar.row"
   private var row: CGRect {
     guard let item else { return .zero }
     let top: CGFloat = item.style == .compose ? 4 : 0
     let height = item.style == .compose ? item.height - 8 : item.height
     return CGRect(x: inset, y: top, width: max(0, bounds.width - 2 * inset), height: height)
   }
-  private var rtl: Bool { userInterfaceLayoutDirection == .rightToLeft }
+  private var rtl: Bool { renderedDirection == .rightToLeft }
   private func mirror(_ r: CGRect) -> CGRect {
     rtl ? CGRect(x: bounds.width - r.maxX, y: r.minY, width: r.width, height: r.height) : r
   }
   private var heading: Bool { item?.style == .caption || item?.style == .journalHeading }
 
   func configure(_ next: SidebarItem, inset: CGFloat) {
+    node = nil
+    apply(next, inset: inset)
+  }
+  func configure(_ node: SidebarNode, inset: CGFloat) {
+    self.node = node
+    apply(node.item, inset: inset)
+  }
+  private func apply(_ next: SidebarItem, inset: CGFloat) {
     let old = item
     let reused = old?.id != next.id
     if reused {
@@ -112,7 +127,9 @@ import AppKit
       || (old?.editIcon == nil) != (next.editIcon == nil) || (old?.menu == nil) != (next.menu == nil)
       || (old?.drop == nil) != (next.drop == nil) || (old?.drag == nil) != (next.drag == nil)
       || (old?.editor == nil) != (next.editor == nil) || (old?.toggle == nil) != (next.toggle == nil)
-      || (old?.add == nil) != (next.add == nil) || self.inset != inset
+      || (old?.add == nil) != (next.add == nil) || old?.add?.label != next.add?.label
+      || self.inset != inset || renderedDirection != userInterfaceLayoutDirection
+    renderedDirection = userInterfaceLayoutDirection
     self.inset = inset
     item = next
     guard changed else { return }
@@ -141,7 +158,7 @@ import AppKit
     let editing = next.editor != nil
     let project = next.style == .project
     updateGlyph(for: next)
-    primary = button(primary, heading || editing ? nil : next.title) { [weak self] in self?.item?.activate() }
+    primary = button(primary, heading || editing ? nil : next.title) { [weak self] in self?.liveItem?.activate() }
     // The primary hit region sits behind every accessory, including when it
     // is recreated after inline editing and the icon control is still mounted.
     if let primary, subviews.first !== primary {
@@ -151,11 +168,11 @@ import AppKit
     primary?.setAccessibilityValue(next.count > 0 ? String(next.count) : "")
     primary?.direct = next.drag != nil
     icon = button(icon, next.editIcon != nil ? String(localized: "Edit icon and color for \(next.title)") : nil,
-      next.icon, size: 14, weight: .medium, color: resolvedColor(next.iconTint ?? next.tint)) { [weak self] in self?.item?.editIcon?() }
+      next.icon, size: 14, weight: .medium, color: resolvedColor(next.iconTint ?? next.tint)) { [weak self] in self?.liveItem?.editIcon?() }
     let expandTitle = next.expanded ? String(localized: "Collapse \(next.title)") : String(localized: "Expand \(next.title)")
     disclosure = button(disclosure, next.toggle != nil && !editing ? expandTitle : nil,
       next.expanded ? "arrowtriangle.down.fill" : (rtl ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill"),
-      size: 7, color: decorativeControlColor) { [weak self] in self?.item?.toggle?() }
+      size: 7, color: decorativeControlColor) { [weak self] in self?.liveItem?.toggle?() }
     if let disclosure, !reused, old?.expanded != next.expanded, window?.isVisible == true,
       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       // Rotate the new glyph from its previous direction without moving its hit area.
@@ -184,7 +201,7 @@ import AppKit
         if let editor = self.editor {
           guard (editor.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
           self.finish(commit: true)
-        } else if let add = self.item?.add { add.perform() }
+        } else if let add = self.liveItem?.add { add.perform() }
         else if let trailing = self.trailing { self.showMenu(at: trailing.frame) }
       }
     trailing?.reveal = project && !editing
@@ -275,6 +292,16 @@ import AppKit
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    let direction = userInterfaceLayoutDirection
+    if direction != renderedDirection {
+      renderedDirection = direction
+      if let disclosure, let item, item.toggle != nil, item.editor == nil {
+        disclosure.image = symbol(
+          item.expanded ? "arrowtriangle.down.fill"
+            : (rtl ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill"), 7)
+      }
+      needsLayout = true
+    }
     refreshAppearanceColors()
   }
 
@@ -411,7 +438,10 @@ import AppKit
 
   func movePointer(to point: CGPoint) {
     let p = convert(point, from: nil)
-    guard let item, row.contains(p), window?.interaction.permits(.hover, self) == true else { clearHover(); return }
+    guard let item = liveItem, row.contains(p), window?.interaction.permits(.hover, self) == true else {
+      clearHover()
+      return
+    }
     if !hovering { hovering = true; needsDisplay = true; revealActions() }
     guard let control = [trailing, disclosure, icon, primary].compactMap({ $0 }).first(where: { $0.frame.contains(p) }),
       let title = control.accessibilityLabel(), !title.isEmpty else { hideTip(); return }
@@ -423,8 +453,13 @@ import AppKit
     #if TASKS || NOTES || JOURNAL
     var tip = HaruTooltipContent(title: text)
     if control === primary {
-      guard clipped else { return }
-      tip = HaruTooltipContent(title: item.title)
+      if let preview = item.tooltip?() {
+        tip = preview
+      } else if clipped {
+        tip = HaruTooltipContent(title: item.title)
+      } else {
+        return
+      }
     }
     tip.preferredPlacement = rtl ? .leading : .trailing
     _ = haruRequestTooltip(id: tipID, content: tip, in: row)
@@ -443,7 +478,7 @@ import AppKit
   }
 
   private func mountEditor() {
-    guard editor == nil, let input = item?.editor else { return }
+    guard editor == nil, let input = liveItem?.editor else { return }
     let field = NSTextField(string: input.initial)
     field.isBordered = false
     field.drawsBackground = false
@@ -466,8 +501,10 @@ import AppKit
     editor?.removeFromSuperview()
     editor = nil
   }
-  private func finish(commit: Bool) {
-    guard let editor, let input = item?.editor else { return }
+  private func finish(commit: Bool, input explicit: SidebarItem.Editor? = nil) {
+    guard let editor else { return }
+    let input = explicit ?? liveItem?.editor ?? item?.editor
+    guard let input else { return }
     let value = editor.currentEditor()?.string ?? editor.stringValue
     discardEditor()
     input.finish(commit ? value : nil)
@@ -487,7 +524,7 @@ import AppKit
   }
 
   private func showMenu(at anchor: CGRect) {
-    guard let menu = item?.menu, window?.interaction.permits(.activate, self) == true else { return }
+    guard let menu = liveItem?.menu, window?.interaction.permits(.activate, self) == true else { return }
     if panel != nil { closeMenu(); return }
     hideTip()
     #if TASKS || NOTES || JOURNAL
@@ -527,8 +564,9 @@ import AppKit
   }
 
   private func acceptsDrop(_ sender: NSDraggingInfo) -> Bool {
-    guard window?.interaction.permits(.receiveDrop, self) == true, item?.drop != nil else { return false }
-    if let canDrop = item?.canDrop {
+    guard window?.interaction.permits(.receiveDrop, self) == true,
+      let item = liveItem, item.drop != nil else { return false }
+    if let canDrop = item.canDrop {
       let values = pasteboardValues(sender)
       return !values.isEmpty && canDrop(values)
     }
@@ -558,7 +596,7 @@ import AppKit
     defer { target(false) }
     guard acceptsDrop(sender) else { return false }
     let values = pasteboardValues(sender)
-    return !values.isEmpty && item?.drop?(values) == true
+    return !values.isEmpty && liveItem?.drop?(values) == true
   }
 
   override func viewDidMoveToWindow() {
@@ -567,8 +605,8 @@ import AppKit
     #if TASKS
     if window != nil {
       MacDragController.shared.register(.init(view: self,
-        isEnabled: { [weak self] in self?.item?.drag != nil && self?.editor == nil },
-        payload: { [weak self] in self?.item?.drag.map { "list:" + $0.id } ?? "" },
+        isEnabled: { [weak self] in self?.liveItem?.drag != nil && self?.editor == nil },
+        payload: { [weak self] in self?.liveItem?.drag.map { "list:" + $0.id } ?? "" },
         nativePreview: { [weak self] in
           guard let self else { return nil }
           return NativeDragPreview.snapshot(
@@ -584,7 +622,7 @@ import AppKit
         },
         sourceView: { [weak self] in self },
         onBegin: { [weak self] in
-          guard let self, let id = self.item?.drag?.id else { return }
+          guard let self, let id = self.liveItem?.drag?.id else { return }
           let scope = self.window.map {
             DropPresentationID(windowID: $0.windowNumber, surface: "sidebar")
           }
@@ -603,7 +641,7 @@ import AppKit
     closeMenu()
     clearHover()
     target(false)
-    finish(commit: true)
+    finish(commit: true, input: item?.editor)
   }
   override func viewWillMove(toWindow next: NSWindow?) {
     if let window, window !== next {

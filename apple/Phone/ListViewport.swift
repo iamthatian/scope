@@ -261,6 +261,7 @@ import UIKit
         guard let collection, collection.window != nil else { return nil }
         return collection.contentOffset.y + collection.adjustedContentInset.top
       }
+      headingVisibility?(collection.visibleCells.contains { $0 is PhoneHeadingCell })
       guard restore, let offset = w.takeListOffset() else { return }
       let target = w.visitNumber
       DispatchQueue.main.async { [weak collection, weak w] in

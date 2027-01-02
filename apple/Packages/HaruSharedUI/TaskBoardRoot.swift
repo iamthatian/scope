@@ -31,6 +31,8 @@ struct BoardStyle: Equatable {
   private var selected: String?
   private var empty: BoardEmpty?
   private let error = NSTextField(labelWithString: "")
+  /// Only failures that prevent the board itself from rendering its projection.
+  private var boardError: String?
   private var active = false
   var projection = BoardProjection()
   private var loaded: Input?
@@ -42,7 +44,6 @@ struct BoardStyle: Equatable {
     let properties: Set<TaskPropertyKey>
     let hidden: Set<String>
     let capture, searching, filtering: Bool
-    let error: String?
     let style: BoardStyle
 
     @MainActor init(_ w: TaskList, _ style: BoardStyle) {
@@ -53,7 +54,6 @@ struct BoardStyle: Equatable {
       capture = w.canCapture
       searching = w.searchLoading
       filtering = w.hasActiveFilter
-      error = w.error
     }
   }
   private var lastSize = CGSize.zero
@@ -122,8 +122,9 @@ struct BoardStyle: Equatable {
     do {
       projection = try w.boardProjection()
       loaded = Input(w)
+      boardError = nil
     } catch {
-      DispatchQueue.main.async { [weak self] in self?.w.error = error.localizedDescription }
+      boardError = error.localizedDescription
     }
     refresh()
   }
@@ -140,8 +141,8 @@ struct BoardStyle: Equatable {
     rendered = Presentation(w, style)
     lastSize = bounds.size
     needsDisplay = true
-    error.isHidden = w.error == nil
-    error.stringValue = w.error ?? ""
+    error.isHidden = boardError == nil
+    error.stringValue = boardError ?? ""
     error.frame = CGRect(x: 2, y: 2, width: bounds.width - 4, height: 15)
     let top: CGFloat = error.isHidden ? 2 : 31
     let rect = CGRect(x: 2, y: top, width: bounds.width - 4, height: max(0, bounds.height - top - 2))
@@ -271,7 +272,22 @@ struct BoardStyle: Equatable {
 
   private func finishBoardDrop(_ values: [String], _ destination: TaskDropDestination,
     column c: Column) -> Bool {
+    let previousError = w.error
     let ok = commitBoardDrop(values, to: destination, column: c)
+    if !ok, let failure = w.error, !failure.isEmpty, failure != previousError {
+      let taskCount = w.droppedTasks(from: values).count
+      if taskCount > 0 {
+        // Board drops fail as an operation, not as a board-rendering error. Replace the
+        // generic library error route with a move-scoped presentation.
+        w.feedback.clearOperation(id: "library.error")
+        w.feedback.post(
+          .taskMoveFailed(
+            operationID: "task.move",
+            count: taskCount,
+            detail: failure
+          ))
+      }
+    }
     refresh()
     // Local AppKit drops remain visually settled until AppKit's conclude
     // callback; external drops clear immediately.

@@ -23,7 +23,7 @@ mkdir -p "$app"
 cp tests/ux/PhoneWorkspaceSmoke.plist "$app/Info.plist"
 export SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 xcrun swiftc -parse-as-library -module-cache-path build/modules -sdk "$SDKROOT" \
-  -D TASKS apple/Packages/HaruSharedUI/{PhoneTaskCells,PhoneMatrixLayout,TaskViewport,TaskCalendarGrid,ScheduleTracking,PopoverField,NativePanel,NativePopoverAnchor,SuggestionSurface}.swift \
+  -D TASKS apple/Packages/HaruSharedUI/{PhoneTaskCells,PhoneMatrixLayout,TaskTitleField,TaskViewport,TaskCalendarGrid,ScheduleTracking,PopoverField,NativePanel,NativePopoverAnchor,SuggestionSurface}.swift \
   -target arm64-apple-ios17.0-simulator apple/Phone/PhoneNavigation.swift apple/Phone/PhoneWorkspace.swift \
   tests/ux/PanelSmoke.swift tests/ux/PhoneWorkspaceSmoke.swift -o "$app/WorkspaceSmoke"
 xcrun simctl install "$device" "$app"

@@ -119,7 +119,9 @@ import Foundation
       [weak self] in
       self?.openRecoveryKeySheet()
     }
-    private let backupSwitch = NSSwitch()
+    private let backupSwitch = HaruSwitch(
+      title: String(localized: "Automatic local backups"), isOn: false
+    ) { _ in }
     private let backupNoteLabel = SettingsUI.label(
       "", font: HaruTypography.supporting, color: HaruColors.textSecondary)
     private lazy var libraryRecoveryButton = SettingsUI.button("") { [weak self] in
@@ -161,8 +163,9 @@ import Foundation
         ))
 
       // Backups
-      backupSwitch.target = self
-      backupSwitch.action = #selector(backupSwitchChanged)
+      backupSwitch.onChange = { [weak library] enabled in
+        library?.backups.enable(enabled)
+      }
       let manageBackupsRow = SettingsUI.navigationRow(
         String(localized: "Manage backups"), systemImage: "clock.arrow.circlepath"
       ) { [weak self] in
@@ -172,8 +175,7 @@ import Foundation
         SettingsSection(
           title: String(localized: "Backups"),
           content: [
-            SettingsRow(
-              title: String(localized: "Automatic local backups"), control: backupSwitch),
+            backupSwitch,
             backupNoteLabel,
             manageBackupsRow,
           ]
@@ -235,7 +237,7 @@ import Foundation
       encryptionButton.title =
         hasKey && library.ready ? String(localized: "Enabled") : String(localized: "Check status")
 
-      backupSwitch.state = library.backups.enabled ? .on : .off
+      backupSwitch.isOn = library.backups.enabled
       backupSwitch.isEnabled = !library.backups.busy
       if let message = library.backups.message {
         backupNoteLabel.stringValue = message
@@ -269,10 +271,6 @@ import Foundation
       case .restoredCopy:
         return String(localized: "Viewing restored local backup")
       }
-    }
-
-    @objc private func backupSwitchChanged() {
-      library.backups.enable(backupSwitch.state == .on)
     }
 
     private func openAccountSheet() {

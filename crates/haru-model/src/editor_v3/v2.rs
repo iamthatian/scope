@@ -50,20 +50,26 @@ pub fn plan_list_prefixes(lines: &[String], command: &str) -> Result<Vec<ListPre
     {
         return Err("Indent and outdent require list items".into());
     }
+    let all_same_style = !matches!(
+        command,
+        PrefixCommand::Bullet { force: true }
+            | PrefixCommand::Checklist { force: true }
+            | PrefixCommand::Ordered { force: true }
+            | PrefixCommand::Indent
+            | PrefixCommand::Outdent
+    ) && parsed.iter().all(|line| {
+        line.is_list
+            && match (command, line.style) {
+                (PrefixCommand::Bullet { .. }, ParsedListStyle::Bullet) => true,
+                (PrefixCommand::Checklist { .. }, ParsedListStyle::Checklist(_)) => true,
+                (PrefixCommand::Ordered { .. }, ParsedListStyle::Ordered(_)) => true,
+                _ => false,
+            }
+    });
     let mut patches = Vec::with_capacity(parsed.len());
-    for (index, line) in parsed.iter().enumerate() {
-        let same_style = match (command, line.style) {
-            (PrefixCommand::Bullet { .. }, ParsedListStyle::Bullet) => line.is_list,
-            (PrefixCommand::Checklist { .. }, ParsedListStyle::Checklist(_)) => line.is_list,
-            (PrefixCommand::Ordered { .. }, ParsedListStyle::Ordered(_)) => line.is_list,
-            _ => false,
-        };
-        let remove_marker = matches!(
-            command,
-            PrefixCommand::Bullet { force: false }
-                | PrefixCommand::Checklist { force: false }
-                | PrefixCommand::Ordered { force: false }
-        ) && same_style;
+    let mut next_ordered_by_indent: BTreeMap<String, u32> = BTreeMap::new();
+    for line in &parsed {
+        let remove_marker = all_same_style;
         let indent = match command {
             PrefixCommand::Indent => format!("{}  ", line.indent),
             PrefixCommand::Outdent => outdented(&line.indent),
@@ -82,10 +88,14 @@ pub fn plan_list_prefixes(lines: &[String], command: &str) -> Result<Vec<ListPre
                     }
                 }
                 PrefixCommand::Ordered { .. } => {
-                    let number = match line.style {
-                        ParsedListStyle::Ordered(n) if line.is_list => n,
-                        _ => index as u32 + 1,
-                    };
+                    let entry = next_ordered_by_indent.entry(indent.clone()).or_insert_with(|| {
+                        match line.style {
+                            ParsedListStyle::Ordered(n) if line.is_list => n,
+                            _ => 1,
+                        }
+                    });
+                    let number = *entry;
+                    *entry = number.saturating_add(1);
                     format!("{number}. ")
                 }
                 PrefixCommand::Indent | PrefixCommand::Outdent => line.marker.clone(),
@@ -1702,13 +1712,14 @@ mod prefix_tests {
 
     #[test]
     fn prefixes_toggle_force_and_preserve_checkbox_state() {
+        // Mixed selection makes one range-wide decision: applies checklist to all rows while preserving checked state.
         let lines = vec!["  ☑ done\n".to_owned(), "plain".to_owned()];
         let patches = plan_list_prefixes(&lines, "checklist").unwrap();
         assert_eq!(
             patches[0],
             ListPrefixPatch {
                 remove: 4,
-                text: "  ".into()
+                text: "  ☑ ".into()
             }
         );
         assert_eq!(
@@ -1719,6 +1730,12 @@ mod prefix_tests {
             }
         );
 
+        // Uniform selection lifts all matching markers together.
+        let uniform = vec!["  ☑ done\n".to_owned(), "☐ todo".to_owned()];
+        let lifted = plan_list_prefixes(&uniform, "checklist").unwrap();
+        assert_eq!(lifted[0].text, "  ");
+        assert_eq!(lifted[1].text, "");
+
         let patches = plan_list_prefixes(&lines, "setChecklist").unwrap();
         assert_eq!(patches[0].text, "  ☑ ");
         assert_eq!(patches[1].text, "☐ ");
@@ -1726,6 +1743,22 @@ mod prefix_tests {
         let ordered = plan_list_prefixes(&["item".into(), "item2".into()], "ordered").unwrap();
         assert_eq!(ordered[0].text, "1. ");
         assert_eq!(ordered[1].text, "2. ");
+
+        // Nested ordered conversion tracks independent sibling counts per indent depth.
+        let nested = plan_list_prefixes(
+            &[
+                "• Apples".into(),
+                "  • Fuji".into(),
+                "  • Gala".into(),
+                "• Oranges".into(),
+            ],
+            "ordered",
+        )
+        .unwrap();
+        assert_eq!(nested[0].text, "1. ");
+        assert_eq!(nested[1].text, "  1. ");
+        assert_eq!(nested[2].text, "  2. ");
+        assert_eq!(nested[3].text, "2. ");
     }
 
     #[test]

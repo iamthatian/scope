@@ -141,8 +141,9 @@
 
       addSubview(outer)
       NSLayoutConstraint.activate([
-        outer.topAnchor.constraint(equalTo: topAnchor, constant: ToastStyle.verticalPadding),
-        outer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -ToastStyle.verticalPadding),
+        outer.centerYAnchor.constraint(equalTo: centerYAnchor),
+        outer.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: ToastStyle.verticalPadding),
+        outer.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -ToastStyle.verticalPadding),
         outer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: ToastStyle.horizontalPadding),
         outer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -ToastStyle.horizontalPadding),
         heightAnchor.constraint(greaterThanOrEqualToConstant: ToastStyle.minHeight),
@@ -315,8 +316,9 @@
 
       addSubview(outer)
       NSLayoutConstraint.activate([
-        outer.topAnchor.constraint(equalTo: topAnchor, constant: ToastStyle.verticalPadding),
-        outer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -ToastStyle.verticalPadding),
+        outer.centerYAnchor.constraint(equalTo: centerYAnchor),
+        outer.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: ToastStyle.verticalPadding),
+        outer.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -ToastStyle.verticalPadding),
         outer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: ToastStyle.horizontalPadding),
         outer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -ToastStyle.horizontalPadding),
         heightAnchor.constraint(greaterThanOrEqualToConstant: ToastStyle.minHeight),

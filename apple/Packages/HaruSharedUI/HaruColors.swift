@@ -508,6 +508,31 @@ enum HaruColors {
   static var graphSurface: Native {
     adaptive(light: (1, 1, 1, 1), dark: (0.165, 0.165, 0.165, 1))
   }
+
+  // MARK: - Menus
+
+  /// Shared surface for Haru-rendered menu panels and contextual action lists.
+  static var menuSurface: Native { surfacePopover }
+  /// Pointer hover highlight on a menu action row.
+  static var menuHover: Native { surfaceHover }
+  /// Pressed or active menu row surface.
+  static var menuPressed: Native { surfacePressed }
+  /// Selected menu row, segment, or dropdown trigger surface.
+  static var menuSelection: Native { surfaceSelected }
+  /// One-pixel menu panel and control outline.
+  static var menuBorder: Native { borderSubtle }
+  /// Higher-contrast menu outline on hover, focus, or Increased Contrast.
+  static var menuBorderStrong: Native { borderStrong }
+  /// Menu section divider.
+  static var menuSeparator: Native { divider }
+  /// Primary menu row label.
+  static var menuText: Native { textPrimary }
+  /// Supporting menu text, chevrons, and inline glyphs.
+  static var menuSecondaryText: Native { textSecondary }
+  /// Disabled menu labels and resting placeholder glyphs.
+  static var menuDisabledText: Native { textTertiary }
+  /// Semantic selection accent for menu checkmarks and active controls.
+  static var menuAccent: Native { accent }
 }
 
 // MARK: - Expanded User Organization Palette

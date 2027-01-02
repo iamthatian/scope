@@ -1,20 +1,10 @@
 import SwiftUI
 import UIKit
 
-// The isolated suggestion fixture supplies symbol-only rows. No task model is linked.
-struct TaskPriorityGlyph: Equatable {
-  let symbol: String
-  let color: Color
-  func image(size: CGFloat) -> UIImage {
-    UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: size))!
-  }
-}
-
 // Exercise the production controllers and collection layouts without opening a library.
 final class AppModel: ObservableObject {
   func item(_ id: UUID) -> UUID? { id }
   var selectedHabit: String? = "Walk"
-  weak var presentationController: UIViewController?
 }
 
 struct HabitPhonePage: View {
@@ -33,6 +23,7 @@ struct PhoneDetail: View {
 
 @main
 struct PhoneWorkspaceSmoke: App {
+  @SwiftUI.State private var windowSource = PhoneWindowSource()
   @StateObject private var model = AppModel()
   @SwiftUI.State private var path = [UUID]()
   @SwiftUI.State private var tab = 0
@@ -48,12 +39,13 @@ struct PhoneWorkspaceSmoke: App {
           }
         },
         PhoneTab(1, "Calendar", "calendar") { Text("Calendar") },
-      ], hideBar: compact && !path.isEmpty) { [weak model = model] in model?.presentationController = $0 }
+      ], hideBar: compact && !path.isEmpty)
+        .environment(\.phoneWindowSource, windowSource)
         .environment(\.horizontalSizeClass, compact ? .compact : .regular)
         .task {
           let id = UUID()
           try? await Task.sleep(for: .seconds(1))
-          guard let window = model.presentationController?.viewIfLoaded?.window, let tabs = find(UITabBarController.self),
+          guard let window = windowSource.window, let tabs = find(UITabBarController.self),
             tabs.view.window === window, window.windowScene != nil else { return finish("FAIL scene ownership") }
           if ProcessInfo.processInfo.arguments.contains("--popover-only") {
             guard let tabs = find(UITabBarController.self), await checkGraphPopover(in: tabs) else {
@@ -196,7 +188,7 @@ struct PhoneWorkspaceSmoke: App {
   }
 
   private func find<T: UIViewController>(_ type: T.Type, matching: (T) -> Bool = { _ in true }) -> T? {
-    var queue = [model.presentationController?.viewIfLoaded?.window?.rootViewController].compactMap { $0 }
+    var queue = [windowSource.window?.rootViewController].compactMap { $0 }
     while let current = queue.popLast() {
       if let item = current as? T, matching(item) { return item }
       queue.append(contentsOf: current.children)

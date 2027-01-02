@@ -1,5 +1,6 @@
 #if TASKS
   import Combine
+  import Foundation
 #if os(macOS)
 import AppKit
 #else
@@ -60,13 +61,42 @@ import UIKit
   /// previews, rename fields and accessibility frames.
   struct TaskLeadingLayout: Equatable {
     let showsPriority: Bool
+    var compact: Bool = false
+
+    var rowHighlightInset: CGFloat {
+      compact ? 8 : TaskRowMetrics.rowHighlightInset
+    }
+
+    var leadingInset: CGFloat {
+      compact ? 6 : TaskRowMetrics.leadingInset
+    }
+
+    var rowLeading: CGFloat {
+      rowHighlightInset + leadingInset
+    }
+
+    var selectionLane: CGFloat {
+      compact ? 20 : TaskRowMetrics.selectionLane
+    }
+
+    var trailingInset: CGFloat {
+      compact ? 16 : 24
+    }
 
     var priorityWidth: CGFloat {
       showsPriority ? TaskRowMetrics.priorityLane : 0
     }
 
+    func outlineX(depth: Int) -> CGFloat {
+      rowLeading + selectionLane + CGFloat(TaskRowMetrics.clampedDepth(depth)) * TaskRowMetrics.indentation
+    }
+
+    func hierarchyGuideX(parentDepth: Int) -> CGFloat {
+      outlineX(depth: parentDepth) + TaskRowMetrics.indentation / 2
+    }
+
     func priorityX(depth: Int) -> CGFloat {
-      TaskRowMetrics.outlineX(depth: depth)
+      outlineX(depth: depth)
     }
 
     func priorityCenterX(depth: Int) -> CGFloat {
@@ -87,20 +117,19 @@ import UIKit
 
     /// Leading edge of the task's visual bounds (immediately before the first
     /// permanent priority/status control, excluding the transient selection
-    /// checkbox gutter at x=27..41). Shared by drag snapshot, insertion
-    /// placeholder and settlement destination (row hover/selection highlights
-    /// encompass the checkbox gutter via `TaskRowMetrics.rowHighlightInset`).
+    /// checkbox gutter). Shared by drag snapshot, insertion placeholder and
+    /// settlement destination (row hover/selection highlights encompass the
+    /// checkbox gutter via `rowHighlightInset`).
     func visualStartX(depth: Int) -> CGFloat {
       priorityX(depth: depth) - 4
     }
 
     func visualRect(depth: Int, width: CGFloat, y: CGFloat, height: CGFloat) -> CGRect {
       let startX = visualStartX(depth: depth)
-      let trailingInset = TaskRowMetrics.rowHighlightInset
       return CGRect(
         x: startX,
         y: y,
-        width: max(0, width - startX - trailingInset),
+        width: max(0, width - startX - rowHighlightInset),
         height: height
       )
     }
@@ -152,12 +181,14 @@ import UIKit
     let guide: CGRect
 
     init(depth: Int, parent: CGRect, last: CGRect, placeholder: Bool,
-      width: CGFloat, rtl: Bool, scale: CGFloat, backingOriginX: CGFloat = 0) {
-      var rect = TaskLeadingLayout(showsPriority: false).visualRect(depth: depth,
+      width: CGFloat, rtl: Bool, scale: CGFloat, backingOriginX: CGFloat = 0,
+      compact: Bool = false) {
+      let layout = TaskLeadingLayout(showsPriority: false, compact: compact)
+      var rect = layout.visualRect(depth: depth,
         width: width, y: parent.minY + 1, height: max(0, last.maxY - parent.minY - 2))
       if rtl { rect.origin.x = width - rect.maxX }
       wash = rect
-      let logical = TaskRowMetrics.hierarchyGuideX(parentDepth: depth)
+      let logical = layout.hierarchyGuideX(parentDepth: depth)
       let x = rtl ? width - logical : logical
       let start = parent.maxY + 2
       let limit = rect.maxY - 8
@@ -375,6 +406,11 @@ import UIKit
       )
     }
   }
+
+  // MARK: - Faithful Drag Previews
+  // Task rows, board cards, matrix rows and calendar items snapshot their live
+  // native presentation (see `NativeDragPreview.snapshot(of:)`), so the former
+  // SwiftUI preview mirrors are no longer needed here.
 
   // MARK: - Atomic TaskList Move Entry Point
 

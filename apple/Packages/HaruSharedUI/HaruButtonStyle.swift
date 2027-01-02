@@ -22,14 +22,20 @@ enum HaruButtonVariant: Hashable, Sendable {
 
 #if os(macOS)
   /// Native AppKit button unifying Haru's visual states, keyboard focus, and accessibility.
-  final class HaruButton: NSButton {
+  class HaruButton: NSButton {
     var variant: HaruButtonVariant { didSet { refreshAppearance() } }
     var scale: HaruControlScale { didSet { refreshAppearance() } }
     var isPending: Bool = false { didSet { refreshPending() } }
     var accent: NSColor = HaruColors.accent { didSet { refreshAppearance() } }
     var primaryFill: NSColor = HaruColors.primaryAction { didSet { refreshAppearance() } }
+    var expand: Bool { didSet { refreshExpansion() } }
+    override var title: String {
+      didSet { if oldValue != title { refreshAppearance() } }
+    }
 
     private var onAction: (() -> Void)?
+    private let systemImageName: String?
+    private var symbolIsOn: Bool?
     private var tracking: NSTrackingArea?
     private var isHovered = false
     private var spinner: NSProgressIndicator?
@@ -40,16 +46,18 @@ enum HaruButtonVariant: Hashable, Sendable {
       variant: HaruButtonVariant = .secondary,
       scale: HaruControlScale = .regular,
       accent: NSColor = HaruColors.accent,
+      expand: Bool = false,
       action: @escaping () -> Void
     ) {
       self.variant = variant
       self.scale = scale
       self.accent = accent
+      self.expand = expand
+      self.systemImageName = systemImage
       self.onAction = action
       super.init(frame: .zero)
       self.title = title
-      if let systemImage {
-        self.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: title.isEmpty ? nil : title)
+      if systemImage != nil {
         self.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
       }
       isBordered = false
@@ -57,7 +65,24 @@ enum HaruButtonVariant: Hashable, Sendable {
       target = self
       self.action = #selector(handlePress)
       translatesAutoresizingMaskIntoConstraints = false
+      refreshExpansion()
       refreshAppearance()
+    }
+
+    private func refreshExpansion() {
+      setContentHuggingPriority(expand ? NSLayoutConstraint.Priority(1) : .defaultLow, for: .horizontal)
+    }
+
+    private func updateSymbolImage() {
+      guard let systemImageName else { return }
+      let isOn: Bool
+      if case .toggle(let on) = variant { isOn = on } else { isOn = false }
+      guard symbolIsOn != isOn else { return }
+      symbolIsOn = isOn
+      let configuration = NSImage.SymbolConfiguration(
+        pointSize: HaruMetrics.iconSize, weight: isOn ? .semibold : .medium)
+      image = NSImage(systemSymbolName: systemImageName, accessibilityDescription: title.isEmpty ? nil : title)?
+        .withSymbolConfiguration(configuration)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -71,14 +96,15 @@ enum HaruButtonVariant: Hashable, Sendable {
       let base = super.intrinsicContentSize
       let minH = isIconOnly ? max(HaruMetrics.minHitTarget, scale.minHeight) : scale.minHeight
       if isIconOnly {
-        return NSSize(width: minH, height: minH)
+        return NSSize(width: max(minH, base.width), height: max(base.height, minH))
       }
       let padH: CGFloat = switch scale {
       case .compact: HaruMetrics.inputHorizontalPadding
       case .regular: 12
       case .large: 16
       }
-      return NSSize(width: base.width + padH * 2, height: max(base.height, minH))
+      let iconExtra: CGFloat = (systemImageName != nil && !title.isEmpty) ? 6 : 0
+      return NSSize(width: base.width + padH * 2 + iconExtra, height: max(base.height, minH))
     }
 
     private var isIconOnly: Bool {
@@ -128,6 +154,7 @@ enum HaruButtonVariant: Hashable, Sendable {
           let indicator = NSProgressIndicator()
           indicator.style = .spinning
           indicator.controlSize = .small
+          indicator.setAccessibilityElement(false)
           indicator.translatesAutoresizingMaskIntoConstraints = false
           addSubview(indicator)
           NSLayoutConstraint.activate([
@@ -158,20 +185,30 @@ enum HaruButtonVariant: Hashable, Sendable {
         layer.borderColor = border.cgColor
       }
       layer.cornerRadius = HaruMetrics.cornerRadius
+      layer.cornerCurve = .continuous
       layer.borderWidth = HaruMetrics.borderWidth
       alphaValue = (isEnabled || isPending) ? 1.0 : 0.45
+      updateSymbolImage()
 
       contentTintColor = isPending ? .clear : fg
       let style = NSMutableParagraphStyle()
       style.alignment = .center
+      let displayTitle = (systemImageName != nil && !title.isEmpty) ? " " + title : title
       attributedTitle = NSAttributedString(
-        string: title,
+        string: displayTitle,
         attributes: [
           .font: scale.mediumFont,
           .foregroundColor: isPending ? NSColor.clear : fg,
           .paragraphStyle: style,
         ]
       )
+      if case .toggle(let isOn) = variant {
+        setAccessibilityValue(isOn ? String(localized: "On") : String(localized: "Off"))
+        setAccessibilitySelected(isOn)
+      } else {
+        setAccessibilityValue(nil)
+        setAccessibilitySelected(false)
+      }
       invalidateIntrinsicContentSize()
     }
 
@@ -241,21 +278,24 @@ enum HaruButtonVariant: Hashable, Sendable {
   /// Native macOS sidebar destination button.
   final class HaruSidebarButton: NSButton {
     var isSelectedRow: Bool { didSet { refreshAppearance() } }
+    private let labelTitle: String
     private var onAction: (() -> Void)?
     private var tracking: NSTrackingArea?
     private var isHovered = false
 
     init(title: String, icon: String, selected: Bool, action: @escaping () -> Void) {
+      self.labelTitle = title
       self.isSelectedRow = selected
       self.onAction = action
       super.init(frame: .zero)
       self.title = title
-      self.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+      self.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: HaruMetrics.iconSize, weight: .regular))
       self.imagePosition = .imageLeading
       self.alignment = .left
       self.isBordered = false
       self.wantsLayer = true
-      self.toolTip = title
+      self.setAccessibilityLabel(title)
       self.target = self
       self.action = #selector(handlePress)
       self.translatesAutoresizingMaskIntoConstraints = false
@@ -290,17 +330,18 @@ enum HaruButtonVariant: Hashable, Sendable {
       effectiveAppearance.performAsCurrentDrawingAppearance {
         layer.backgroundColor = bg.cgColor
       }
-      layer.cornerRadius = HaruMetrics.cornerRadius
+      layer.cornerRadius = HaruMetrics.surfaceRadius
       let fg = isSelectedRow ? HaruColors.textPrimary : HaruColors.textSecondary
       contentTintColor = fg
       attributedTitle = NSAttributedString(
-        string: title,
+        string: labelTitle,
         attributes: [
           .font: isSelectedRow ? HaruTypography.controlMedium : HaruTypography.input,
           .foregroundColor: HaruColors.textPrimary,
         ]
       )
       setAccessibilitySelected(isSelectedRow)
+      setAccessibilityLabel(labelTitle)
     }
   }
 #else
@@ -311,8 +352,11 @@ enum HaruButtonVariant: Hashable, Sendable {
     var isPending: Bool = false { didSet { refreshPending() } }
     var accent: UIColor = HaruColors.accent { didSet { refreshAppearance() } }
     var primaryFill: UIColor = HaruColors.primaryAction { didSet { refreshAppearance() } }
+    var expand: Bool { didSet { refreshExpansion() } }
 
     private var onAction: (() -> Void)?
+    private let systemImageName: String?
+    private var symbolIsOn: Bool?
     private var spinner: UIActivityIndicatorView?
 
     init(
@@ -321,23 +365,43 @@ enum HaruButtonVariant: Hashable, Sendable {
       variant: HaruButtonVariant = .secondary,
       scale: HaruControlScale = .regular,
       accent: UIColor = HaruColors.accent,
+      expand: Bool = false,
       action: @escaping () -> Void
     ) {
       self.variant = variant
       self.scale = scale
       self.accent = accent
+      self.expand = expand
+      self.systemImageName = systemImage
       self.onAction = action
       super.init(frame: .zero)
       setTitle(title, for: .normal)
-      if let systemImage {
-        let config = UIImage.SymbolConfiguration(pointSize: HaruMetrics.iconSize, weight: .medium)
-        setImage(UIImage(systemName: systemImage, withConfiguration: config), for: .normal)
-      }
       translatesAutoresizingMaskIntoConstraints = false
       addAction(UIAction { [weak self] _ in
         guard let self, !self.isPending else { return }
         self.onAction?()
       }, for: .touchUpInside)
+      refreshExpansion()
+      refreshAppearance()
+    }
+
+    private func refreshExpansion() {
+      setContentHuggingPriority(expand ? .init(1) : .defaultLow, for: .horizontal)
+    }
+
+    private func updateSymbolImage() {
+      guard let systemImageName else { return }
+      let isOn: Bool
+      if case .toggle(let on) = variant { isOn = on } else { isOn = false }
+      guard symbolIsOn != isOn else { return }
+      symbolIsOn = isOn
+      let configuration = UIImage.SymbolConfiguration(
+        pointSize: HaruMetrics.iconSize, weight: isOn ? .semibold : .medium)
+      setImage(UIImage(systemName: systemImageName, withConfiguration: configuration), for: .normal)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+      super.traitCollectionDidChange(previousTraitCollection)
       refreshAppearance()
     }
 
@@ -355,7 +419,7 @@ enum HaruButtonVariant: Hashable, Sendable {
       let base = super.intrinsicContentSize
       let minH = isIconOnly ? max(HaruMetrics.minHitTarget, scale.minHeight) : scale.minHeight
       if isIconOnly {
-        return CGSize(width: minH, height: minH)
+        return CGSize(width: max(minH, base.width), height: max(base.height, minH))
       }
       let padH: CGFloat = switch scale {
       case .compact: HaruMetrics.inputHorizontalPadding
@@ -369,6 +433,7 @@ enum HaruButtonVariant: Hashable, Sendable {
       if isPending {
         if spinner == nil {
           let indicator = UIActivityIndicatorView(style: .medium)
+          indicator.isAccessibilityElement = false
           indicator.translatesAutoresizingMaskIntoConstraints = false
           addSubview(indicator)
           NSLayoutConstraint.activate([
@@ -399,11 +464,18 @@ enum HaruButtonVariant: Hashable, Sendable {
       layer.borderColor = border.cgColor
       layer.borderWidth = HaruMetrics.borderWidth
       alpha = (isEnabled || isPending) ? 1.0 : 0.45
+      updateSymbolImage()
 
       titleLabel?.font = scale.mediumFont
       setTitleColor(isPending ? .clear : fg, for: .normal)
       tintColor = isPending ? .clear : fg
       spinner?.color = fg
+      if case .toggle(let isOn) = variant {
+        accessibilityValue = isOn ? String(localized: "On") : String(localized: "Off")
+        if isOn { accessibilityTraits.insert(.selected) } else { accessibilityTraits.remove(.selected) }
+      } else {
+        accessibilityValue = nil
+      }
       invalidateIntrinsicContentSize()
     }
 

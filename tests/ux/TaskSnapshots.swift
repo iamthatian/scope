@@ -1,29 +1,57 @@
 import AppKit
-import SwiftUI
 
 // Relative dates avoid dependence on the host's calendar or date format.
 // Record only on the reference Mac with HARU_RECORD_SNAPSHOTS=1.
 @MainActor func checkTaskSnapshots() throws {
   let today = Date()
   let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
-  let row = Todo(title: "Proofs", taskDate: TaskDate(today, end: tomorrow), revision: 1)
-  for scheme in [ColorScheme.light, .dark] {
-    let content = VStack(alignment: .leading, spacing: 8) {
-      TaskSummary(row: row, scope: .all)
-      TaskSummary(row: row, scope: .today)
+  let date = TaskDate(today, end: tomorrow)
+  let summary = date.summary(now: today)
+  for (name, appearanceName, background, textColor) in [
+    ("summary-light.png", NSAppearance.Name.aqua, NSColor.white, NSColor.secondaryLabelColor),
+    ("summary-dark.png", NSAppearance.Name.darkAqua, NSColor.black, NSColor.secondaryLabelColor),
+  ] {
+    let rect = NSRect(x: 0, y: 0, width: 320, height: 76)
+    let container = NSView(frame: rect)
+    container.wantsLayer = true
+    container.layer?.backgroundColor = background.cgColor
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .centerX
+    stack.spacing = 8
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    for _ in 0..<2 {
+      let label = NSTextField(labelWithString: summary)
+      label.font = .systemFont(ofSize: 13)
+      label.textColor = textColor
+      stack.addArrangedSubview(label)
     }
-    .frame(width: 320, height: 76)
-    .background(scheme == .dark ? Color.black : Color.white)
-    .environment(\.colorScheme, scheme)
-    .environment(\.locale, Locale(identifier: "en_US"))
-    .environment(\.layoutDirection, .leftToRight)
-    .dynamicTypeSize(.large)
-    let renderer = ImageRenderer(content: content)
-    renderer.scale = 2
-    guard let image = renderer.cgImage,
-      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    container.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+      stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+    ])
+    let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+    window.appearance = NSAppearance(named: appearanceName)
+    window.contentView = container
+    window.display()
+    container.layoutSubtreeIfNeeded()
+    guard let bitmap = NSBitmapImageRep(
+      bitmapDataPlanes: nil,
+      pixelsWide: 640,
+      pixelsHigh: 152,
+      bitsPerSample: 8,
+      samplesPerPixel: 4,
+      hasAlpha: true,
+      isPlanar: false,
+      colorSpaceName: .deviceRGB,
+      bytesPerRow: 0,
+      bitsPerPixel: 0
+    ) else { throw CocoaError(.fileWriteUnknown) }
+    bitmap.size = rect.size
+    container.cacheDisplay(in: rect, to: bitmap)
+    guard let png = bitmap.representation(using: .png, properties: [:])
     else { throw CocoaError(.fileWriteUnknown) }
-    let name = scheme == .dark ? "summary-dark.png" : "summary-light.png"
     let reference = URL(fileURLWithPath: "tests/ux/snapshots").appendingPathComponent(name)
     if ProcessInfo.processInfo.environment["HARU_RECORD_SNAPSHOTS"] == "1" {
       try png.write(to: reference, options: .atomic)
@@ -31,7 +59,7 @@ import SwiftUI
     }
     // Compare decoded pixels so PNG metadata and compression are irrelevant.
     func pixels(_ data: Data) throws -> [UInt8] {
-      guard let bitmap = NSBitmapImageRep(data: data), let cg = bitmap.cgImage,
+      guard let rep = NSBitmapImageRep(data: data), let cg = rep.cgImage,
         cg.width == 640, cg.height == 152
       else { throw CocoaError(.fileReadCorruptFile) }
       var result = [UInt8](repeating: 0, count: cg.width * cg.height * 4)

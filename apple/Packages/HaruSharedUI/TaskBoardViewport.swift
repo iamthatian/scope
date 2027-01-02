@@ -483,13 +483,13 @@ private final class BoardDocument: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
       guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
-      if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
+      dragAutoscroll(for: sender.draggingLocation)
       return updateDestination(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
       guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
-      if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
+      dragAutoscroll(for: sender.draggingLocation)
       return updateDestination(sender)
     }
 
@@ -582,6 +582,8 @@ private final class BoardDocument: NSView {
     private var face: BoardFace.Face?
     private var laneLabel: NSTextField?
     private var panel: BoardPanel?
+    private var actionPanel: BoardPanel?
+    private var actionGeneration = 0
     private var editKey: TaskLinePriority?
     private(set) var height: CGFloat = 0
 
@@ -626,6 +628,7 @@ private final class BoardDocument: NSView {
 
     func configure(_ model: BoardRows, row: Todo, width: CGFloat, environment env: BoardStyle,
       expanded: Bool, expand: @escaping () -> Void) {
+      closeActionPanel()
       let lane = model.labels[row.id]
       if let lane {
         let field = laneLabel ?? NSTextField(labelWithString: "")
@@ -648,14 +651,7 @@ private final class BoardDocument: NSView {
       let source = BoardFields(w: model.w, row: row, properties: model.properties, columnStage: model.stage)
       let chips = row.trashed ? [] : source.chips(showEmpty: expanded)
       let card = BoardFace(row: row, slot: row, paneID: ObjectIdentifier(model.w), showMenu: { [weak self] point in
-        guard let self else { return }
-        guard let face = self.face, !Privacy.shared.locked else { return }
-        self.closePanel()
-        let menu = TaskMenuItem.menu(model.actions(row)) { [weak self] key in
-          self?.present(BoardCommands(w: model.w, row: row).editor(key),
-            rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: key)
-        }
-        menu.popUp(positioning: nil, at: point, in: face)
+        self?.presentContextMenu(model, row: row, at: point)
       }, chips: chips, created: model.properties.contains(.created) ? row.created : nil,
         expandable: false, expanded: false, editing: editKey,
         toggle: { model.w.toggle(row) }, open: { model.open(row) }, expand: expand, edit: { [weak self] key, rect in
@@ -700,6 +696,7 @@ private final class BoardDocument: NSView {
     }
 
     func closePanel() {
+      closeActionPanel()
       // An idle card has no editor state to clear. Repainting every card
       // here also charges layout switches between two other surfaces.
       guard panel != nil || editKey != nil else { return }
@@ -707,6 +704,37 @@ private final class BoardDocument: NSView {
       panel = nil
       editKey = nil
       face?.setEditor(nil)
+    }
+
+    private func closeActionPanel() {
+      guard actionPanel != nil else { return }
+      actionGeneration &+= 1
+      let panel = actionPanel
+      actionPanel = nil
+      panel?.close()
+      editKey = nil
+      face?.setEditor(nil)
+    }
+
+    private func presentContextMenu(_ model: BoardRows, row: Todo, at point: CGPoint) {
+      guard let face, face.window != nil, !Privacy.shared.locked else { return }
+      closePanel()
+      actionGeneration &+= 1
+      let generation = actionGeneration
+      actionPanel = BoardPanel.presentContextMenu(model.actions(row), at: point, in: face,
+        edit: { [weak self] key in
+          let editor = BoardCommands(w: model.w, row: row).editor(key)
+          self?.actionPanel = editor
+          self?.editKey = key
+          self?.face?.setEditor(key)
+          return editor
+        },
+        onClose: { [weak self] in
+          guard let self, self.actionGeneration == generation else { return }
+          self.actionPanel = nil
+          self.editKey = nil
+          self.face?.setEditor(nil)
+        })
     }
 
     private func present(_ host: BoardPanel, rect: CGRect, key: TaskLinePriority?) {
@@ -859,6 +887,14 @@ private final class BoardDocument: NSView {
       place()
     }
 
+    override func viewWillMove(toWindow next: NSWindow?) {
+      if window != nil, window !== next {
+        panel?.close()
+        panel = nil
+      }
+      super.viewWillMove(toWindow: next)
+    }
+
     // Keep column backgrounds transparent so elevated solid cards read as movable objects.
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
@@ -912,9 +948,12 @@ private final class BoardDocument: NSView {
 
     @objc private func showOptions() {
       if let panel { panel.close(); return }
+      guard options.window != nil else { return }
       let host = BoardPanel(actions: [BoardAction("Hide column", "eye.slash") { [weak self] in self?.model?.hide() }], width: 190)
       panel = host
-      host.closed = { [weak self] in self?.panel = nil }
+      host.closed = { [weak self, weak host] in
+        if self?.panel === host { self?.panel = nil }
+      }
       host.show(from: options, rect: options.bounds)
     }
 

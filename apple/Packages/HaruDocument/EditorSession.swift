@@ -29,6 +29,18 @@ final class EditorSession {
         fileprivate(set) var sourceBlocks: SemanticBlocks?
         var canRenderMarkdown: Bool { sourceBlocks == nil && sourceTyped == nil }
 
+        func acknowledgeSavedRecord<Record: Entity>(_ updated: Record, replacing prior: Record) {
+            guard sourceID == prior.id.uuidString,
+                  sourceRevision == Int64(prior.revision),
+                  sourceBody?.utf8.elementsEqual(prior.body.utf8) == true,
+                  sourceBlocks == prior.richBlocks,
+                  sourceTyped == prior.richDocumentV3
+            else { return }
+            sourceRevision = Int64(updated.revision)
+            sourceTyped = updated.richDocumentV3
+            recordProjection(body: updated.body, blocks: updated.richBlocks)
+        }
+
         /// SQLite may lower the optimistic revision while preserving the
         /// accepted text. A different draft or a later command must not be
         /// acknowledged by this failure.

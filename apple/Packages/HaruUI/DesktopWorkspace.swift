@@ -1,29 +1,65 @@
 import AppKit
 
+private final class SidebarContainer: NSView {
+  let content: NSView
+
+  init(_ content: NSView) {
+    self.content = content
+    super.init(frame: .zero)
+    addSubview(content)
+    content.autoresizingMask = [.width, .height]
+    content.frame = bounds
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func layout() {
+    super.layout()
+    if content.frame != bounds { content.frame = bounds }
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    HaruColors.surfaceSidebar.setFill()
+    dirtyRect.fill()
+  }
+}
+
 /// Keep the document controller alive when navigation is hidden or resized.
+/// Collapse and expand compute the endpoint split layout and animate only a
+/// compositor layer. A live divider drag remains the only geometry-changing
+/// resize, so the editor, selection and inspector are not remeasured per frame.
 final class DesktopSplitController: NSSplitViewController {
   private let navigation = NSViewController()
   private let document = NSViewController()
+  private let sidebar: NSView
+  private let sidebarContainer: SidebarContainer
   private let onResize: (CGFloat) -> Void
   private var lastVisibility: Bool?
   private var preferredWidth: NSLayoutConstraint!
+  private var sidebarLimits: ClosedRange<CGFloat>
+  private var snapshotLayer: CALayer?
+  private var revision = 0
+  private static let slideKey = "desktopSidebarSlide"
 
   init(sidebar: NSView, content: NSView, width: CGFloat, limits: ClosedRange<CGFloat>,
     visible: Bool, onResize: @escaping (CGFloat) -> Void
   ) {
+    self.sidebar = sidebar
+    sidebarContainer = SidebarContainer(sidebar)
+    sidebarLimits = limits
     self.onResize = onResize
     super.init(nibName: nil, bundle: nil)
-    navigation.view = sidebar
+    sidebar.wantsLayer = true
+    navigation.view = sidebarContainer
     document.view = content
     splitView.isVertical = true
     splitView.dividerStyle = .thin
+    splitView.wantsLayer = true
     let item = NSSplitViewItem(viewController: navigation)
     item.minimumThickness = limits.lowerBound
     item.maximumThickness = limits.upperBound
     item.holdingPriority = .defaultLow
     addSplitViewItem(item)
     addSplitViewItem(NSSplitViewItem(viewController: document))
-    preferredWidth = navigation.view.widthAnchor.constraint(equalToConstant: width)
+    preferredWidth = sidebarContainer.widthAnchor.constraint(equalToConstant: width)
     preferredWidth.priority = .init(500)
     preferredWidth.isActive = true
     update(visible: visible)
@@ -32,33 +68,108 @@ final class DesktopSplitController: NSSplitViewController {
   required init?(coder: NSCoder) { fatalError("Programmatic workspace") }
 
   func constrain(width: CGFloat, limits: ClosedRange<CGFloat>) {
+    sidebarLimits = limits
+    splitViewItems[0].minimumThickness = limits.lowerBound
     splitViewItems[0].maximumThickness = limits.upperBound
     splitViewItems[1].minimumThickness = limits.lowerBound
     if NSApp.currentEvent?.type != .leftMouseDragged { preferredWidth.constant = width }
   }
 
+  private func endpoint(for visible: Bool) -> (width: CGFloat, offset: CGFloat) {
+    guard visible else { return (0, 0) }
+    let requested = min(max(preferredWidth.constant, sidebarLimits.lowerBound), sidebarLimits.upperBound)
+    let available = splitView.bounds.width > splitView.dividerThickness
+      ? splitView.bounds.width - splitView.dividerThickness
+      : requested
+    let width = min(requested, available)
+    let rtl = sidebarContainer.userInterfaceLayoutDirection == .rightToLeft
+    return (width, rtl ? width : -width)
+  }
+
+  private func cancelSlide() {
+    revision += 1
+    sidebar.layer?.removeAnimation(forKey: Self.slideKey)
+    snapshotLayer?.removeFromSuperlayer()
+    snapshotLayer = nil
+  }
+
+  private func makeSnapshotLayer() -> CALayer? {
+    let bounds = sidebarContainer.bounds
+    guard bounds.width > 0, bounds.height > 0,
+      let rep = sidebarContainer.bitmapImageRepForCachingDisplay(in: bounds),
+      let parent = splitView.layer else { return nil }
+    sidebarContainer.cacheDisplay(in: bounds, to: rep)
+    guard let image = rep.cgImage else { return nil }
+    let layer = CALayer()
+    layer.contents = image
+    layer.contentsScale = view.window?.backingScaleFactor ?? 2
+    layer.frame = sidebarContainer.convert(bounds, to: splitView)
+    layer.zPosition = 1000
+    parent.addSublayer(layer)
+    snapshotLayer = layer
+    return layer
+  }
+
   func update(visible: Bool, reduceMotion: Bool = false) {
     guard lastVisibility != visible else { return }
-    let animate = lastVisibility != nil && view.window?.isVisible == true && !reduceMotion
-      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let initial = lastVisibility == nil
     lastVisibility = visible
+    let animate = !initial && view.window?.isVisible == true && !reduceMotion
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let item = splitViewItems[0]
-    if animate {
-      NSAnimationContext.runAnimationGroup { context in
-        context.duration = 0.2
-        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        item.animator().isCollapsed = !visible
-      }
-    } else {
+    guard animate else {
+      cancelSlide()
       item.isCollapsed = !visible
+      return
     }
+    let collapsing = snapshotLayer
+    let animating = collapsing != nil || sidebar.layer?.animation(forKey: Self.slideKey) != nil
+    let active = collapsing ?? sidebar.layer
+    let start = animating ? (active?.presentation()?.transform.m41 ?? active?.transform.m41 ?? 0) : 0
+    cancelSlide()
+    let end = endpoint(for: visible)
+    if visible {
+      item.isCollapsed = false
+      guard let layer = sidebar.layer else { return }
+      let from = animating ? start : end.offset
+      let animation = CALayer.sidebarTranslation(from: from, to: 0)
+      animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+      layer.add(animation, forKey: Self.slideKey)
+    } else {
+      let snapshot = makeSnapshotLayer()
+      item.isCollapsed = true
+      guard let snapshot else { return }
+      let from = animating ? start : 0
+      let animation = CALayer.sidebarTranslation(from: from, to: end.offset)
+      animation.beginTime = snapshot.convertTime(CACurrentMediaTime(), from: nil)
+      animation.fillMode = .forwards
+      animation.isRemovedOnCompletion = false
+      let current = revision
+      CATransaction.begin()
+      CATransaction.setCompletionBlock { [weak self, weak snapshot] in
+        MainActor.assumeIsolated {
+          guard let self, let snapshot, self.revision == current else { return }
+          snapshot.removeFromSuperlayer()
+          if self.snapshotLayer === snapshot { self.snapshotLayer = nil }
+        }
+      }
+      snapshot.add(animation, forKey: Self.slideKey)
+      CATransaction.commit()
+    }
+  }
+
+  override func viewWillDisappear() {
+    super.viewWillDisappear()
+    cancelSlide()
   }
 
   override func splitViewDidResizeSubviews(_ notification: Notification) {
     super.splitViewDidResizeSubviews(notification)
-    guard preferredWidth != nil, splitViewItems.count == 2, !splitViewItems[0].isCollapsed,
+    guard preferredWidth != nil, splitViewItems.count == 2,
       NSApp.currentEvent?.type == .leftMouseDragged else { return }
-    let value = navigation.view.frame.width
+    cancelSlide()
+    guard !splitViewItems[0].isCollapsed else { return }
+    let value = sidebarContainer.frame.width
     guard preferredWidth.constant != value else { return }
     preferredWidth.constant = value
     onResize(value)
@@ -82,22 +193,91 @@ class DesktopSurface: NSView {
   }
 }
 
-final class DesktopButton: HaruTooltipNSButton {
+final class DesktopButton: HaruTooltipNSButton, HoverTarget {
   var run: () -> Void
   var active = false { didSet { needsDisplay = true } }
   private var popup: NSPopover?
+  private var menuPanel: HaruMenuPanel?
+  private var peer: HaruPresentationCoordinator.Peer?
+  private var peerObserver: UUID?
+  private weak var peerCoordinator: HaruPresentationCoordinator?
+  private let peerID = "desktopButton.\(UUID().uuidString)"
+
   func present(_ build: (@escaping () -> Void) -> NSViewController) {
-    if let popup, popup.isShown { popup.close(); return }
+    if menuPanel?.isVisible == true || popup?.isShown == true { dismissPresented(); return }
+    dismissPresented()
+    haruDismissTooltips()
+    let coordinator = window?.presentations
+    let token = coordinator?.open(peerID: peerID)
+    peer = token
+    peerCoordinator = coordinator
+    if let coordinator, let token {
+      peerObserver = coordinator.observe { [weak self] active in
+        guard let self, active != token else { return }
+        self.dismissPresented()
+      }
+    }
+    let controller = build { [weak self] in self?.dismissPresented() }
+    _ = controller.view
+    if controller is DesktopActionMenu {
+      let panel = HaruMenuPanel(controller: controller)
+      menuPanel = panel
+      panel.didClose = { [weak self, weak panel] in
+        guard let self, let panel, self.menuPanel === panel else { return }
+        self.menuPanel = nil
+        self.releasePeer()
+      }
+      panel.show(from: self, size: controller.preferredContentSize)
+      return
+    }
     let popover = NSPopover()
-    let controller = build { [weak popover] in popover?.close() }
     popover.behavior = .transient
     popover.animates = false
     popover.contentViewController = controller
-    _ = controller.view
     popover.contentSize = controller.preferredContentSize
-    self.popup = popover
+    popup = popover
     popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
   }
+
+  private func releasePeer() {
+    if let observer = peerObserver {
+      peerCoordinator?.removeObserver(observer)
+      peerObserver = nil
+    }
+    if let token = peer {
+      peerCoordinator?.close(token)
+      peer = nil
+    }
+    peerCoordinator = nil
+  }
+
+  private func dismissPresented() {
+    releasePeer()
+    if let panel = menuPanel {
+      menuPanel = nil
+      panel.didClose = nil
+      panel.close()
+    }
+    if let popup, popup.isShown {
+      popup.close()
+      self.popup = nil
+    }
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if let window, window !== newWindow {
+      dismissPresented()
+      WindowPointerRouter.detach(self, from: window)
+      clearHover()
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let window { WindowPointerRouter.attach(self, to: window) }
+  }
+
   func presentActions(_ configure: (DesktopActionMenu) -> Void) {
     present { close in
       let menu = DesktopActionMenu(close: close)
@@ -105,45 +285,77 @@ final class DesktopButton: HaruTooltipNSButton {
       return menu
     }
   }
+
   private var inside = false
   override var intrinsicContentSize: NSSize {
     imagePosition == .imageOnly ? NSSize(width: 26, height: 26)
       : NSSize(width: max(26, super.intrinsicContentSize.width + 14), height: 26)
   }
-  init(_ symbol: String, label: String, tint: NSColor = HaruColors.textSecondary, action: @escaping () -> Void) {
+
+  init(
+    _ symbol: String,
+    label: String,
+    tint: NSColor = HaruColors.textSecondary,
+    tooltip: HaruTooltipContent? = nil,
+    action: @escaping () -> Void
+  ) {
     run = action
     super.init(frame: .zero)
     target = self
     self.action = #selector(activate)
     font = .systemFont(ofSize: 13, weight: .medium)
-    configure(symbol, label: label, tint: tint)
+    configure(symbol, label: label, tint: tint, tooltip: tooltip)
   }
   required init?(coder: NSCoder) { nil }
-  func configure(_ symbol: String, label: String, tint: NSColor = HaruColors.textSecondary) {
+
+  func configure(
+    _ symbol: String,
+    label: String,
+    tint: NSColor = HaruColors.textSecondary,
+    tooltip: HaruTooltipContent? = nil
+  ) {
     contentTintColor = tint
     setAccessibilityLabel(label)
     title = symbol.isEmpty ? label : ""
     imagePosition = symbol.isEmpty ? .noImage : .imageOnly
     image = symbol.isEmpty ? nil : NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
-    haruTip = symbol.isEmpty ? nil : .init(title: label)
+    haruTip = tooltip
   }
+
   @objc private func activate() {
     guard window?.interaction.permits(.activate, self) == true else { return }
     haruDismissTooltips()
     run()
   }
+
+  func movePointer(to point: CGPoint) {
+    let local = convert(point, from: nil)
+    let hit = isEnabled && visibleRect.contains(local) && window?.interaction.permits(.hover, self) == true
+    if inside != hit {
+      inside = hit
+      needsDisplay = true
+    }
+  }
+
+  func clearHover() {
+    if inside {
+      inside = false
+      needsDisplay = true
+    }
+  }
+
   override func mouseEntered(with event: NSEvent) {
-    guard window?.interaction.permits(.hover, self) == true else { return }
-    inside = true
-    needsDisplay = true
+    guard isEnabled, window?.interaction.permits(.hover, self) == true else { return }
+    if !inside { inside = true; needsDisplay = true }
     super.mouseEntered(with: event)
   }
+
   override func mouseExited(with event: NSEvent) {
-    inside = false
-    needsDisplay = true
+    clearHover()
     super.mouseExited(with: event)
   }
+
   override func draw(_ dirtyRect: NSRect) {
     if active {
       (contentTintColor ?? HaruColors.accent).withAlphaComponent(0.12).setFill()
@@ -157,15 +369,15 @@ final class DesktopButton: HaruTooltipNSButton {
   }
 }
 
-/// Shared popover commands use the same menu geometry and colors as the other
-/// desktop menus. Rows own their actions for the lifetime of the popover.
+/// Shared desktop action lists consume the menu tokens and present in
+/// HaruMenuPanel through DesktopButton. Rows own their actions while shown.
 final class DesktopActionMenu: NSViewController {
   private typealias M = HaruMetrics.Menu
   private final class Item: NSButton {
     var run: (() -> Void)?
     var highlight: ((Item) -> Void)?
     var focused = false { didSet { needsDisplay = true } }
-    var chosen = false
+    var chosen = false { didSet { setAccessibilitySelected(chosen); needsDisplay = true } }
     var tracking: NSTrackingArea?
     override func updateTrackingAreas() {
       super.updateTrackingAreas()
@@ -185,20 +397,29 @@ final class DesktopActionMenu: NSViewController {
       }
       let color = isEnabled ? contentTintColor ?? HaruColors.textPrimary : HaruColors.textTertiary
       var x = M.rowInset
-      func draw(_ symbol: NSImage?, _ at: CGFloat) {
-        guard let symbol = symbol?.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)
-          .applying(.init(paletteColors: [color]))) else { return }
+      func draw(_ symbol: NSImage?, _ at: CGFloat, tint: NSColor) {
+        guard let symbol = symbol?.withSymbolConfiguration(
+          .init(pointSize: M.accessorySize, weight: .medium)
+            .applying(.init(paletteColors: [tint]))) else { return }
         let size = symbol.size
         symbol.draw(at: .init(x: at - size.width / 2, y: bounds.midY - size.height / 2), from: .zero,
-          operation: .sourceOver, fraction: 1)
+          operation: .sourceOver, fraction: isEnabled ? 1 : 0.35)
       }
-      if image != nil { draw(image, x + M.iconSize / 2); x += M.iconColumn }
-      if chosen { draw(NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil), bounds.maxX - 18) }
+      if image != nil { draw(image, x + M.iconSize / 2, tint: color); x += M.iconColumn }
+      if chosen {
+        draw(NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil),
+          bounds.maxX - M.rowInset - M.accessorySize / 2, tint: HaruColors.nativeAccent)
+      }
       let font = NSFont.systemFont(ofSize: M.textSize)
       let paragraph = NSMutableParagraphStyle()
       paragraph.lineBreakMode = .byTruncatingTail
-      (title as NSString).draw(in: CGRect(x: x, y: bounds.midY - 8, width: bounds.width - x - (chosen ? 35 : 10), height: 17),
-        withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
+      let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+      let height = ceil((title as NSString).size(withAttributes: attrs).height)
+      let trailing = chosen ? M.rowInset + M.iconSize + M.iconTextSpacing : M.rowInset
+      (title as NSString).draw(
+        in: CGRect(x: x, y: round((bounds.height - height) / 2),
+          width: max(0, bounds.width - x - trailing), height: height),
+        withAttributes: attrs)
     }
   }
 
@@ -234,9 +455,9 @@ final class DesktopActionMenu: NSViewController {
 
   func separator() {
     let line = DesktopSurface(HaruColors.divider)
-    line.frame = CGRect(x: 12, y: y + 4, width: M.width - 24, height: 1)
+    line.frame = CGRect(x: M.rowInset, y: y + 4, width: M.width - 2 * M.rowInset, height: 1)
     content.addSubview(line)
-    y += 9
+    y += M.iconTextSpacing + 2
   }
   override func loadView() {
     let scroll = NSScrollView()

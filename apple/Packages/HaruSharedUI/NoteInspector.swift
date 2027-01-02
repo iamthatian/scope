@@ -84,6 +84,9 @@
       private var aliasesTextView: NSTextView?
       private var summarySaveButton: NSButton?
       private var outlineView: OutlineNavigatorView?
+      private weak var summaryTitleLabel: NSTextField?
+      private weak var summaryMetaLabel: NSTextField?
+      private var appearanceUpdates: [() -> Void] = []
 
       private final class FlippedStackContainer: NSView {
         override var isFlipped: Bool { true }
@@ -117,7 +120,23 @@
         wantsLayer = true
         layer?.backgroundColor = HaruColors.surfaceSidebar.cgColor
         headerDivider.layer?.backgroundColor = HaruColors.divider.cgColor
-        rebuildTabContent()
+        for update in appearanceUpdates { update() }
+      }
+
+      private func trackBackground(_ view: NSView, _ color: @escaping () -> NSColor) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = color().cgColor
+        appearanceUpdates.append { [weak view] in
+          view?.layer?.backgroundColor = color().cgColor
+        }
+      }
+
+      private func trackBorder(_ view: NSView, _ color: @escaping () -> NSColor) {
+        view.wantsLayer = true
+        view.layer?.borderColor = color().cgColor
+        appearanceUpdates.append { [weak view] in
+          view?.layer?.borderColor = color().cgColor
+        }
       }
 
       private var hasChanges: Bool {
@@ -148,6 +167,7 @@
           closeButton.isBordered = false
           closeButton.image = NSImage(
             systemSymbolName: "xmark", accessibilityDescription: "Close")
+          closeButton.setAccessibilityLabel(String(localized: "Close"))
           closeButton.target = self
           closeButton.action = #selector(closePressed)
           closeButton.translatesAutoresizingMaskIntoConstraints = false
@@ -236,20 +256,27 @@
           .receive(on: RunLoop.main)
           .sink { [weak self] _ in
             guard let self, let latest = self.w.item(self.row.id) else { return }
+            let previous = self.row
             self.row = latest
             if latest.revision != self.lastRevision {
               self.lastRevision = latest.revision
               self.loadRelated()
-              self.rebuildTabContent()
+              switch self.tab {
+              case .outline:
+                self.updateOutline()
+              case .graph:
+                self.rebuildTabContent()
+              case .details:
+                if latest.name != previous.name || latest.aliases != previous.aliases
+                  || latest.properties != previous.properties
+                {
+                  self.rebuildTabContent()
+                } else {
+                  self.refreshDetailsText()
+                }
+              }
             } else if self.tab == .outline {
-              self.outlineView?.update(
-                noteID: latest.id.uuidString,
-                revision: Int64(latest.revision),
-                bodyText: latest.body,
-                richBlocks: latest.richBlocks,
-                document: self.w.editorDocument(for: latest.id),
-                typed: latest.richDocumentV3
-              )
+              self.updateOutline()
             }
           }
           .store(in: &cancellables)
@@ -291,13 +318,40 @@
         headerSaveButton.isHidden = !dirty
       }
 
+      private func updateOutline() {
+        outlineView?.update(
+          noteID: row.id.uuidString,
+          revision: Int64(row.revision),
+          bodyText: row.body,
+          richBlocks: row.richBlocks,
+          document: w.editorDocument(for: row.id),
+          typed: row.richDocumentV3
+        )
+      }
+
+      private func summaryMetaText() -> String {
+        var text = row.modified.formatted(date: .abbreviated, time: .shortened)
+        if let stats = Writing.statistics(row.body) {
+          text += " · \(stats.words) words"
+        }
+        return text
+      }
+
+      private func refreshDetailsText() {
+        summaryTitleLabel?.stringValue = row.name
+        summaryMetaLabel?.stringValue = summaryMetaText()
+      }
+
       private func rebuildTabContent() {
+        appearanceUpdates.removeAll()
         for view in contentStack.arrangedSubviews {
           contentStack.removeArrangedSubview(view)
           view.removeFromSuperview()
         }
         aliasesTextView = nil
         summarySaveButton = nil
+        summaryTitleLabel = nil
+        summaryMetaLabel = nil
 
         switch tab {
         case .details:
@@ -318,11 +372,10 @@
       private func buildDetailsTab() {
         // Summary card
         let summaryCard = NSView()
-        summaryCard.wantsLayer = true
-        summaryCard.layer?.backgroundColor = HaruColors.surfaceBase.cgColor
+        trackBackground(summaryCard) { HaruColors.surfaceBase }
         summaryCard.layer?.cornerRadius = 10
         summaryCard.layer?.borderWidth = 1
-        summaryCard.layer?.borderColor = HaruColors.primaryTone(opacity: 0.07).cgColor
+        trackBorder(summaryCard) { HaruColors.primaryTone(opacity: 0.07) }
         summaryCard.translatesAutoresizingMaskIntoConstraints = false
 
         let summaryStack = NSStackView()
@@ -342,6 +395,7 @@
         titleLabel.textColor = HaruColors.textPrimary
         titleLabel.maximumNumberOfLines = 2
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryTitleLabel = titleLabel
 
         let saveBtn = NSButton(title: "Save", target: self, action: #selector(savePressed))
         saveBtn.bezelStyle = .rounded
@@ -365,13 +419,10 @@
             .applying(.init(paletteColors: [HaruColors.textSecondary]))
           clockIcon.image = img.withSymbolConfiguration(config)
         }
-        var metaText = row.modified.formatted(date: .abbreviated, time: .shortened)
-        if let stats = Writing.statistics(row.body) {
-          metaText += " · \(stats.words) words"
-        }
-        let metaLabel = NSTextField(labelWithString: metaText)
+        let metaLabel = NSTextField(labelWithString: summaryMetaText())
         metaLabel.font = .systemFont(ofSize: 11)
         metaLabel.textColor = HaruColors.textSecondary
+        summaryMetaLabel = metaLabel
 
         metaRow.addArrangedSubview(clockIcon)
         metaRow.addArrangedSubview(metaLabel)
@@ -401,10 +452,10 @@
         aliasScroll.hasVerticalScroller = true
         aliasScroll.drawsBackground = true
         aliasScroll.backgroundColor = HaruColors.surfaceBase
-        aliasScroll.wantsLayer = true
+        trackBackground(aliasScroll) { HaruColors.surfaceBase }
         aliasScroll.layer?.cornerRadius = 8
         aliasScroll.layer?.borderWidth = 0.75
-        aliasScroll.layer?.borderColor = HaruColors.borderSubtle.cgColor
+        trackBorder(aliasScroll) { HaruColors.borderSubtle }
         aliasScroll.translatesAutoresizingMaskIntoConstraints = false
 
         let textView = NSTextView()
@@ -472,11 +523,10 @@
         let propID = prop.id
 
         let card = NSView()
-        card.wantsLayer = true
-        card.layer?.backgroundColor = HaruColors.surfaceBase.cgColor
+        trackBackground(card) { HaruColors.surfaceBase }
         card.layer?.cornerRadius = 8
         card.layer?.borderWidth = 0.75
-        card.layer?.borderColor = HaruColors.borderSubtle.cgColor
+        trackBorder(card) { HaruColors.borderSubtle }
         card.translatesAutoresizingMaskIntoConstraints = false
 
         let vStack = NSStackView()
@@ -840,6 +890,8 @@
       private var aliasesPlaceholder: UILabel?
       private var summarySaveButton: UIButton?
       private var outlineView: OutlineNavigatorView?
+      private weak var summaryTitleLabel: UILabel?
+      private weak var summaryMetaLabel: UILabel?
 
       init(
         w: Notebook,
@@ -936,20 +988,27 @@
           .receive(on: RunLoop.main)
           .sink { [weak self] _ in
             guard let self, let latest = self.w.item(self.row.id) else { return }
+            let previous = self.row
             self.row = latest
             if latest.revision != self.lastRevision {
               self.lastRevision = latest.revision
               self.loadRelated()
-              self.rebuildTabContent()
+              switch self.selectedTab {
+              case .outline:
+                self.updateOutline()
+              case .graph:
+                self.rebuildTabContent()
+              case .details:
+                if latest.name != previous.name || latest.aliases != previous.aliases
+                  || latest.properties != previous.properties
+                {
+                  self.rebuildTabContent()
+                } else {
+                  self.refreshDetailsText()
+                }
+              }
             } else if self.selectedTab == .outline {
-              self.outlineView?.update(
-                noteID: latest.id.uuidString,
-                revision: Int64(latest.revision),
-                bodyText: latest.body,
-                richBlocks: latest.richBlocks,
-                document: self.w.editorDocument(for: latest.id),
-                typed: latest.richDocumentV3
-              )
+              self.updateOutline()
             }
           }
           .store(in: &cancellables)
@@ -994,6 +1053,30 @@
           : nil
       }
 
+      private func updateOutline() {
+        outlineView?.update(
+          noteID: row.id.uuidString,
+          revision: Int64(row.revision),
+          bodyText: row.body,
+          richBlocks: row.richBlocks,
+          document: w.editorDocument(for: row.id),
+          typed: row.richDocumentV3
+        )
+      }
+
+      private func summaryMetaText() -> String {
+        var text = row.modified.formatted(date: .abbreviated, time: .shortened)
+        if let stats = Writing.statistics(row.body) {
+          text += " · \(stats.words) words"
+        }
+        return text
+      }
+
+      private func refreshDetailsText() {
+        summaryTitleLabel?.text = row.name
+        summaryMetaLabel?.text = summaryMetaText()
+      }
+
       private func rebuildTabContent() {
         for view in contentStack.arrangedSubviews {
           contentStack.removeArrangedSubview(view)
@@ -1002,6 +1085,8 @@
         aliasesTextView = nil
         aliasesPlaceholder = nil
         summarySaveButton = nil
+        summaryTitleLabel = nil
+        summaryMetaLabel = nil
 
         switch selectedTab {
         case .details:
@@ -1043,6 +1128,7 @@
         titleLabel.textColor = HaruColors.textPrimary
         titleLabel.numberOfLines = 2
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryTitleLabel = titleLabel
 
         var saveConfig = UIButton.Configuration.filled()
         saveConfig.title = "Save"
@@ -1059,10 +1145,6 @@
         titleRow.addArrangedSubview(titleLabel)
         titleRow.addArrangedSubview(saveBtn)
 
-        var metaText = row.modified.formatted(date: .abbreviated, time: .shortened)
-        if let stats = Writing.statistics(row.body) {
-          metaText += " · \(stats.words) words"
-        }
         let metaRow = UIStackView()
         metaRow.axis = .horizontal
         metaRow.alignment = .center
@@ -1076,9 +1158,10 @@
         clockIcon.setContentHuggingPriority(.required, for: .horizontal)
 
         let metaLabel = UILabel()
-        metaLabel.text = metaText
+        metaLabel.text = summaryMetaText()
         metaLabel.font = .preferredFont(forTextStyle: .caption1)
         metaLabel.textColor = HaruColors.textSecondary
+        summaryMetaLabel = metaLabel
 
         metaRow.addArrangedSubview(clockIcon)
         metaRow.addArrangedSubview(metaLabel)

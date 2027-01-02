@@ -1702,6 +1702,19 @@ import UIKit
     precondition(calloutDoc.string == "test\nNextBlock" && backPatch!.selection.location == 4,
       "Backspace must return caret to end of callout without fusing NextBlock: got '\(calloutDoc.string)' sel=\(backPatch!.selection)")
 
+    // Callout double-Return exit at EOF must match mid-document behavior (2nd Return exits, not 3rd).
+    let eofCallout = NSMutableAttributedString(string: "Hello\n")
+    eofCallout.addAttribute(RichRun.key("quote"), value: "NOTE", range: NSRange(location: 0, length: 6))
+    let eofExit = BlockCommands.calloutReturn(
+      in: eofCallout, logicalLength: eofCallout.length,
+      selection: NSRange(location: 6, length: 0), bodyAttributes: bodyAttrs)
+    precondition(eofExit != nil, "Second Return at EOF inside callout must exit cleanly")
+    eofCallout.replaceCharacters(in: eofExit!.range, with: eofExit!.content)
+    precondition(eofCallout.string == "Hello\n")
+    precondition(eofCallout.attribute(RichRun.key("quote"), at: 0, effectiveRange: nil) != nil)
+    precondition(eofCallout.attribute(RichRun.key("quote"), at: 5, effectiveRange: nil) == nil,
+      "EOF callout exit must strip quote from separator newline")
+
     // 4. Unified BlockSearchIndex across flat prose, collapsed HaruTableBlock cells, equations, diagrams, and embeds
     let tableBlock = HaruTableBlock(
       alignments: [.left, .right],
@@ -1739,8 +1752,16 @@ import UIKit
     precondition(BlockSchema.spec(for: .heading).capabilities.collapsible)
     precondition(BlockSchema.spec(for: .list).capabilities.moveUnit == .subtree)
     precondition(BlockSchema.spec(for: .quote).editingRole == .editableContainer
-      && BlockSchema.spec(for: .quote).exitsOnDoubleReturn
+      && BlockSchema.spec(for: .quote).returnPolicy == .splitContainerOrLiftEmpty
       && BlockSchema.spec(for: .quote).capabilities.moveUnit == .subtree)
+    precondition(BlockSchema.spec(for: .code).returnPolicy == .source(exitAfterTrailingBreaks: 2))
+    precondition(BlockSchema.spec(for: .equation).returnPolicy == .source(exitAfterTrailingBreaks: 2))
+    precondition(BlockSchema.spec(for: .diagram).returnPolicy == .source(exitAfterTrailingBreaks: 2))
+    // Non-table 0xFFFC payloads must not be misclassified as tables by BlockDropResolver.
+    let eqBlock = BlockDropResolver.structuralBlock(at: 15, in: searchStorage, logicalLength: searchStorage.length)
+    precondition(eqBlock?.kind == .equation, "Expected equation payload classification, got \(String(describing: eqBlock?.kind))")
+    let tblBlock = BlockDropResolver.structuralBlock(at: 13, in: searchStorage, logicalLength: searchStorage.length)
+    precondition(tblBlock?.kind == .table, "Expected table payload classification, got \(String(describing: tblBlock?.kind))")
     precondition(BlockSchema.spec(for: .table).editingRole == .interactiveObject
       && BlockSchema.spec(for: .table).isContainer
       && BlockSchema.spec(for: .table).capabilities.moveUnit == .node)
@@ -1753,6 +1774,26 @@ import UIKit
     editor.moveEmbeddedRange(NSRange(location: 0, length: 6), to: 18)
     precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "Second\nThird\nFirst",
       "Expected 'Second\\nThird\\nFirst', got '\(HaruBlockSentinel.logicalString(of: editor.textStorage!))'")
+
+    // N01 & N02: Typing over selected object replaces it (undoable); arrow navigation does not mutate content.
+    do {
+      editor.loadRich("Tail", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      let img = HaruEmbedAttachment(embedID: "n01-img", kindRaw: "image")
+      precondition(editor.insertEmbeds([img]))
+      editor.setSelectedRange(NSRange(location: 0, length: 1))
+      let beforeNav = HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      let revBeforeNav = editor.documentRevision
+      editor.doCommand(by: #selector(NSResponder.moveLeft(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == beforeNav,
+        "N02: Left arrow on selected object must not insert newline or mutate content")
+      precondition(editor.documentRevision == revBeforeNav, "N02: Arrow navigation must not bump revision")
+      editor.setSelectedRange(NSRange(location: 0, length: 1))
+      editor.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let afterType = HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      precondition(afterType == "X\nTail", "N01: Typing over selected object must replace it, got \(afterType.debugDescription)")
+      precondition(editor.selectedRange() == NSRange(location: 1, length: 0))
+    }
 
     // 6. Contextual hover handle: nonempty paragraphs, wrapped paragraphs, headings,
     // list subtrees, code blocks; suppressed on empty/whitespace-only paragraphs;

@@ -22,7 +22,7 @@ pub use outline::{
 };
 pub use schema::{
     has_meaningful_content, is_handle_eligible, normalize, spec, validate, EditingRole, MoveUnit,
-    NodeSpec, PresentationCapabilities,
+    NodeSpec, PresentationCapabilities, ReturnPolicy,
 };
 pub use search::{replace_all, search, SearchField, SearchMatch, SearchOptions};
 pub use selection::{

@@ -559,7 +559,7 @@ struct Lists {
       precondition(h2Font.pointSize == 18, "H2 size \(h2Font.pointSize)")
       precondition(bodyFont.pointSize == 14.5, "Body size \(bodyFont.pointSize)")
       precondition(codeFont.pointSize == 12, "Code block size \(codeFont.pointSize)")
-      precondition(inlineCodeFont.pointSize == 12.5, "Inline code size \(inlineCodeFont.pointSize)")
+      precondition(inlineCodeFont.pointSize == 14.5, "Inline code size \(inlineCodeFont.pointSize)")
 
       // First-class native HaruTableAttachment was installed for the pasted HTML table
       var pastedTableAttachment: HaruTableAttachment?
@@ -679,12 +679,54 @@ struct Lists {
       precondition(codeFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Code block must be monospace!")
       precondition(inlineCodeFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Inline code must be monospace!")
 
-      // Block vertical rhythm: first block has 0 space before, body has 12 pt space after,
-      // and adjacent heading avoids additive gap doubling (H1 after=10, H2 before=24 -> H2 effective before=14).
+      // Block vertical rhythm: first block has 0 space before, body has 16 pt space after,
+      // and adjacent heading avoids additive gap doubling (H1 after=16, H2 before=24 -> H2 effective before=8).
       precondition(paraStyle("Planning").paragraphSpacingBefore == 0, "First block should have 0 spaceBefore")
-      precondition(paraStyle("Planning").paragraphSpacing == 10, "H1 spaceAfter")
-      precondition(paraStyle("Details").paragraphSpacingBefore == 14, "H2 spaceBefore should subtract H1 spaceAfter (24-10=14), got \(paraStyle("Details").paragraphSpacingBefore)")
-      precondition(paraStyle("Following paragraph").paragraphSpacing == 12, "Body spaceAfter should be 12")
+      precondition(paraStyle("Planning").paragraphSpacing == 16, "H1 spaceAfter")
+      precondition(paraStyle("Details").paragraphSpacingBefore == 8, "H2 spaceBefore should subtract H1 spaceAfter (24-16=8), got \(paraStyle("Details").paragraphSpacingBefore)")
+      precondition(paraStyle("Following paragraph").paragraphSpacing == 16, "Body spaceAfter should be 16")
+
+      // Inline code is not a slash command; selecting text and typing ` toggles inline code.
+      precondition(EditorCommandRegistry.byID["code"] == nil, "Inline code must not be registered as a slash command")
+      do {
+        let wrapEditor = NativeTextSystem.makeEditor()
+        wrapEditor.frame = NSRect(x: 0, y: 0, width: 520, height: 320)
+        wrapEditor.isEditable = true
+        wrapEditor.richEditing = true
+        wrapEditor.syncTypography(base: HaruDocumentTypography.bodyFont())
+        wrapEditor.loadRich("hello world\n• one\n• two\n1. first\n2. second\nquote line\ncode line", runs: [
+          RichRun(kind: "quote", start: 42, length: 10, value: "1"),
+          RichRun(kind: "fence", start: 53, length: 9, value: "swift"),
+        ], embeds: [])
+        let ws = wrapEditor.textStorage!
+        let wns = ws.string as NSString
+        // List inter-item spacing (unordered & ordered)
+        let ulOne = ws.attribute(.paragraphStyle, at: wns.range(of: "• one").location, effectiveRange: nil) as! NSParagraphStyle
+        let olFirst = ws.attribute(.paragraphStyle, at: wns.range(of: "1. first").location, effectiveRange: nil) as! NSParagraphStyle
+        precondition(ulOne.paragraphSpacing == 7, "Unordered list item spacing \(ulOne.paragraphSpacing)")
+        precondition(olFirst.paragraphSpacing == 7, "Ordered list item spacing \(olFirst.paragraphSpacing)")
+        // Quote symmetric top & bottom padding
+        let quoteStyle = ws.attribute(.paragraphStyle, at: wns.range(of: "quote line").location, effectiveRange: nil) as! NSParagraphStyle
+        let metrics = HaruBlockLayoutMetrics.standard
+        precondition(quoteStyle.paragraphSpacingBefore == metrics.quotePadding, "Quote top padding \(quoteStyle.paragraphSpacingBefore)")
+        precondition(quoteStyle.paragraphSpacing == metrics.externalSpacing + metrics.quotePadding, "Quote bottom spacing \(quoteStyle.paragraphSpacing)")
+        // Code block font is smaller (12pt), caret height matches smaller font, and card height stays >= 44pt
+        let codeLoc = wns.range(of: "code line").location
+        let bodyCaret = wrapEditor.caretSelectionRect(for: NSRange(location: 0, length: 0))!
+        let codeCaret = wrapEditor.caretSelectionRect(for: NSRange(location: codeLoc, length: 0))!
+        precondition(codeCaret.height < bodyCaret.height, "Code caret \(codeCaret.height) should be smaller than body caret \(bodyCaret.height)")
+        let cardRect = wrapEditor.codeBlockCardRect(for: wns.range(of: "code line"), storage: ws, ensureLayout: true)!
+        precondition(cardRect.height >= metrics.emptySourceMinHeight - 0.5, "Code card height \(cardRect.height) should remain >= \(metrics.emptySourceMinHeight)")
+        // Selecting prose and typing ` toggles inline code on and off
+        let wordRange = wns.range(of: "world")
+        wrapEditor.setSelectedRange(wordRange)
+        wrapEditor.insertText("`", replacementRange: wordRange)
+        precondition(ws.attribute(RichRun.key("code"), at: wordRange.location, effectiveRange: nil) as? String == "1", "Typing ` over selection should apply inline code")
+        let wrappedFont = ws.attribute(.font, at: wordRange.location, effectiveRange: nil) as! NSFont
+        precondition(wrappedFont.pointSize == 14.5 && wrappedFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Inline code font should match regular 14.5pt size")
+        wrapEditor.insertText("`", replacementRange: wrapEditor.selectedRange())
+        precondition(ws.attribute(RichRun.key("code"), at: wordRange.location, effectiveRange: nil) == nil, "Typing ` again over inline code selection should toggle it off")
+      }
 
       // Semantic HTML clipboard round-trip preserves headings, code blocks, and tables
       let roundTripHTML = String(data: Formatting.html(st), encoding: .utf8)!
@@ -1993,7 +2035,7 @@ struct Lists {
       precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
       editor.syncTypography(base: base1x)
 
-      // 3. Double-Return exit from code block at EOF (with and without indentation).
+      // 3. Triple-Return exit from code block at EOF (with auto-indent and deliberate whitespace).
       var jumpEvents: [ListTextView.CaretJumpEvent] = []
       editor.caretJumpObserver = { jumpEvents.append($0) }
 
@@ -2002,17 +2044,21 @@ struct Lists {
       ], embeds: [])
       editor.refreshFormatting()
       editor.setSelectedRange(NSRange(location: 31, length: 0))
-      // 1st Return: creates indented empty final line inside code block.
+      // 1st Return: stays inside, creates auto-indented empty line.
       editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
       precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "fn main() {\n    println!(\"hi\");\n    ")
       precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "rust")
-      // 2nd Return on indented empty final line: strips indent and exits cleanly to prose.
+      // 2nd Return: stays inside (2 trailing blank lines).
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "fn main() {\n    println!(\"hi\");\n\n    ")
+      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "rust")
+      // 3rd Return: strips the two trailing blank lines and exits cleanly to prose.
       editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
       precondition(
         HaruBlockSentinel.logicalString(of: editor.textStorage!) == "fn main() {\n    println!(\"hi\");\n",
-        "Expected clean code block exit, got \(HaruBlockSentinel.logicalString(of: editor.textStorage!).debugDescription)"
+        "Expected clean triple-Return code block exit, got \(HaruBlockSentinel.logicalString(of: editor.textStorage!).debugDescription)"
       )
-      precondition(editor.typingAttributes[RichRun.key("fence")] == nil, "Fence leaked after double-Return exit")
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil, "Fence leaked after triple-Return exit")
       editor.insertText("After", replacementRange: NSRange(location: NSNotFound, length: 0))
       let afterIdx = (HaruBlockSentinel.logicalString(of: editor.textStorage!) as NSString).range(of: "After").location
       precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: afterIdx, effectiveRange: nil) == nil)
@@ -2020,6 +2066,20 @@ struct Lists {
         !jumpEvents.contains { $0.kind == .logicalSelection || $0.kind == .layout },
         "Unexpected caret jumps during code escape: \(jumpEvents)"
       )
+
+      // 3b. Deliberate user-typed whitespace is NOT discarded as blank on Return.
+      editor.loadRich("let v = 1", runs: [
+        RichRun(kind: "fence", start: 0, length: 9, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 9, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      editor.insertText("  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      // Only 1 trailing blank line exists after the deliberate "  " line, so still inside code.
+      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift",
+        "Deliberate user whitespace must not trigger premature exit")
 
       // 4. Meaningful blank lines in the MIDDLE of a code block are preserved on Return.
       editor.loadRich("line1\n\nline3", runs: [
@@ -2032,22 +2092,22 @@ struct Lists {
       precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 6, effectiveRange: nil) as? String == "swift")
       precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 7, effectiveRange: nil) as? String == "swift")
 
-      // 5. Shift-Return (insertLineBreak) explicitly retains a newline inside the block even on empty final line.
-      editor.loadRich("let x = 1\n", runs: [
-        RichRun(kind: "fence", start: 0, length: 10, value: "swift")
-      ], embeds: [])
-      editor.refreshFormatting()
-      editor.setSelectedRange(NSRange(location: 10, length: 0))
-      editor.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
-      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let x = 1\n\n")
-      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
-
-      // 6. Double-Return on empty final line of mid-document code block creates a plain body line before following prose.
-      editor.loadRich("let a = 1\n\nFollowing", runs: [
+      // 5. Shift-Return (insertLineBreak) explicitly retains a newline inside the block even after 2 trailing breaks.
+      editor.loadRich("let x = 1\n\n", runs: [
         RichRun(kind: "fence", start: 0, length: 11, value: "swift")
       ], embeds: [])
       editor.refreshFormatting()
-      editor.setSelectedRange(NSRange(location: 10, length: 0))
+      editor.setSelectedRange(NSRange(location: 11, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let x = 1\n\n\n")
+      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+
+      // 6. Triple-Return on empty final lines of mid-document code block creates a plain body line before following prose.
+      editor.loadRich("let a = 1\n\n\nFollowing", runs: [
+        RichRun(kind: "fence", start: 0, length: 12, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 11, length: 0))
       editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
       precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let a = 1\n\nFollowing")
       precondition(editor.selectedRange() == NSRange(location: 10, length: 0))
@@ -2056,13 +2116,17 @@ struct Lists {
       precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let a = 1\nProse\nFollowing")
       precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 10, effectiveRange: nil) == nil)
 
-      // 7. Double-Return on empty final line of Mermaid/LaTeX source exits and renders preview.
+      // 7. Triple-Return on Mermaid/LaTeX source exits and renders preview (1st & 2nd stay inside).
       for (lang, src) in [("mermaid-source", "graph LR\nA --> B"), ("latex-source", #"E = mc^2"#)] {
-        editor.loadRich(src + "\n", runs: [
-          RichRun(kind: "fence", start: 0, length: src.utf16.count + 1, value: lang)
+        editor.loadRich(src, runs: [
+          RichRun(kind: "fence", start: 0, length: src.utf16.count, value: lang)
         ], embeds: [])
         editor.refreshFormatting()
-        editor.setSelectedRange(NSRange(location: src.utf16.count + 1, length: 0))
+        editor.setSelectedRange(NSRange(location: src.utf16.count, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(WritingObject.read(editor.textStorage!, at: 0) == nil, "1st Return must stay in \(lang)")
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(WritingObject.read(editor.textStorage!, at: 0) == nil, "2nd Return must stay in \(lang)")
         editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         let restored = WritingObject.read(editor.textStorage!, at: 0)
         precondition(restored?.0.source == src, "Expected preview with trimmed source for \(lang), got \(String(describing: restored?.0.source))")
@@ -2796,6 +2860,31 @@ struct Lists {
         precondition(logical(editor) == "Alphaabc\nBeta" && editor.selectedRange() == NSRange(location: 8, length: 0))
         editor.undoManager?.redo()
         precondition(logical(editor) == "Alphaabc\nxBeta" && editor.selectedRange() == NSRange(location: 10, length: 0))
+      }
+
+      // 8. Typing the first character inside an empty code/LaTeX/Mermaid block at EOF
+      // must keep identical paragraph spacing and document height (0.00 pt shift).
+      for language in ["", "latex-source", "mermaid-source"] {
+        let editor = NativeTextSystem.makeEditor()
+        editor.richEditing = true
+        editor.isEditable = true
+        editor.baseFont = NSFont.systemFont(ofSize: 14.5)
+        editor.textContainer?.size = CGSize(width: 480, height: CGFloat.greatestFiniteMagnitude)
+        editor.loadRich("Intro\n\n", runs: [RichRun(kind: "fence", start: 6, length: 1, value: language)], embeds: [])
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        let storage = editor.textStorage!
+        let layout = editor.textLayoutManager!
+        let beforeSpacing = (storage.attribute(.paragraphStyle, at: 6, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing
+        let beforeHeight = WritingView.fullHeightMeasurement(
+          layout: layout, textLength: storage.length, inset: editor.textContainerInset).height
+        editor.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        let afterSpacing = (storage.attribute(.paragraphStyle, at: 6, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing
+        let afterHeight = WritingView.fullHeightMeasurement(
+          layout: layout, textLength: storage.length, inset: editor.textContainerInset).height
+        precondition(beforeSpacing == afterSpacing,
+          "Code block (\(language)) paragraphSpacing shifted from \(String(describing: beforeSpacing)) to \(String(describing: afterSpacing))")
+        precondition(abs(beforeHeight - afterHeight) < 0.01,
+          "Code block (\(language)) document height shifted from \(beforeHeight) to \(afterHeight)")
       }
 
       print("PASS P2 editor interactions: block escape undo/redo, source preview transitions, callout identity, adjacent code block identity, resize geometry, IME composition, and coalescing")

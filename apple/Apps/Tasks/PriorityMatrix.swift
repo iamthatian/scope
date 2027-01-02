@@ -118,6 +118,14 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
   private var projectedTarget: Int? { pendingMatrix?.target ?? hover }
   private var lastSuppressedIDs: Set<UUID> = []
 
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if window != nil, window !== next {
+      panel?.close()
+      panel = nil
+    }
+    super.viewWillMove(toWindow: next)
+  }
+
   /// Keeps the native drag source view mounted at alpha 0 while closing its
   /// vacated layout space smoothly so surrounding rows spring upward.
   private func refreshDragVisibility() {
@@ -216,6 +224,8 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
   func update(_ next: BoardStyle) {
     let geometryChanged = style != next || size != bounds.size || catalog != w.catalogRevision
     guard revision != w.rowsRevision || geometryChanged else { return }
+    panel?.close()
+    panel = nil
     let firstLoad = style == nil
     revision = w.rowsRevision
     catalog = w.catalogRevision
@@ -571,6 +581,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
   }
 
   private func showMenu(_ task: Todo, _ index: Int, _ anchor: NSView) {
+    guard anchor.window != nil else { return }
     panel?.close()
     let moves = headings.indices.filter { $0 != index }.map { i in
       BoardAction(headings[i], "arrow.right") { [weak self] in self?.move([task], to: i) }
@@ -584,8 +595,12 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     if w.canRequestFocus(for: task.id) {
       actions.insert(BoardAction("Start focus", "play.fill") { [weak w] in w?.requestFocus(for: task.id) }, at: 0)
     }
-    panel = BoardPanel(actions: actions, width: 230)
-    panel?.show(from: anchor, rect: anchor.bounds)
+    let menu = BoardPanel(actions: actions, width: 230)
+    panel = menu
+    menu.closed = { [weak self, weak menu] in
+      if self?.panel === menu { self?.panel = nil }
+    }
+    menu.show(from: anchor, rect: anchor.bounds)
   }
   private func dragRows(_ task: Todo) -> [Todo] {
     guard w.selecting, w.selection.contains(task.id) else { return [task] }
@@ -717,7 +732,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     override func accessibilityPerformPress() -> Bool { action(); return true }
     override func accessibilityPerformShowMenu() -> Bool { menuAction(); return true }
     func cancelPress() {
-      window?.interaction.releasePress(self)
+      window?.existingInteraction?.releasePress(self)
       pressed = false
     }
     override func mouseDown(with event: NSEvent) {

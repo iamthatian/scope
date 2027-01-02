@@ -11,6 +11,11 @@ enum ToastStyle {
   static let verticalPadding: CGFloat = 8
   static let windowInset: CGFloat = 16
   static let itemGap: CGFloat = 8
+  static let noticeCornerRadius: CGFloat = 10
+  static let noticeHorizontalPadding: CGFloat = 12
+  static let noticeVerticalPadding: CGFloat = 10
+  static let statusHorizontalPadding: CGFloat = 8
+  static let statusVerticalPadding: CGFloat = 4
 
   // MARK: - Motion
   static func enterAnimation(reduceMotion: Bool) -> CABasicAnimation {

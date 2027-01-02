@@ -1,4 +1,4 @@
-import SwiftUI
+import AppKit
 @testable import HaruBench
 
 @main @MainActor struct LiveInteraction {
@@ -206,7 +206,14 @@ import SwiftUI
           let pop = NSPopover()
           pop.animates = false
           pop.behavior = .transient
-          pop.contentViewController = NSHostingController(rootView: Text("Test").padding())
+          let vc = NSViewController()
+          let label = NSTextField(labelWithString: "Test")
+          label.frame = CGRect(x: 12, y: 12, width: 80, height: 20)
+          let box = NSView(frame: CGRect(x: 0, y: 0, width: 104, height: 44))
+          box.addSubview(label)
+          vc.view = box
+          vc.preferredContentSize = box.frame.size
+          pop.contentViewController = vc
           pop.show(relativeTo: anchor, of: desktop, preferredEdge: .maxY)
           await pause(100)
           check(pop.isShown && help.phase == .idle, "popover cancels help")
@@ -225,13 +232,15 @@ import SwiftUI
       await pause()
       if let outer = NSApp.windows.first(where: { $0.isVisible && !initial.contains($0) && $0.contentView != nil }),
         let content = outer.contentView {
-        let anchorHost = NSHostingView(rootView: NativePopoverAnchor(shown: .constant(true)) {
-          AnyView(Text("Nested").padding().haruTooltipHost())
-        })
-        anchorHost.frame = anchor
-        content.addSubview(anchorHost)
+        let anchorView = NativePopoverAnchor(frame: anchor)
+        content.addSubview(anchorView)
+        let nestedLabel = NSTextField(labelWithString: "Nested")
+        nestedLabel.frame = CGRect(x: 12, y: 12, width: 80, height: 20)
+        let nestedBox = NSView(frame: CGRect(x: 0, y: 0, width: 104, height: 44))
+        nestedBox.addSubview(nestedLabel)
+        anchorView.show(view: nestedBox)
         await pause()
-        if let nested = views(anchorHost).compactMap({ $0 as? NativePopoverAnchor.Anchor }).first?.popup,
+        if let nested = anchorView.popup,
           let child = nested.contentViewController?.view.window {
           check(nested.isShown && outer.isVisible, "nested above Display")
           key(NSApp.keyWindow ?? child)
@@ -239,7 +248,7 @@ import SwiftUI
           check(!nested.isShown && outer.isVisible, "Escape only closes nested popover")
           nested.close()
         } else { check(false, "child popover") }
-        anchorHost.removeFromSuperview()
+        anchorView.removeFromSuperview()
         if outer.isVisible { key(outer) }
         await pause()
         check(!outer.isVisible, "Escape closes Display")
@@ -346,9 +355,7 @@ import SwiftUI
     w.selected = row.id
     await pause()
     let presenter = AttachmentPresenter<Todo>()
-    let host = NSHostingView(rootView: Color.clear.attachmentPresenter(presenter, library: w, rowID: row.id))
-    host.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
-    desktop.addSubview(host)
+    presenter.install(in: desktop, library: w, rowID: row.id)
     let data = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)!.tiffRepresentation!
     let image = ImageViewerRequest(recordID: "fixture", rowID: row.id, key: "photo", name: "Photo.tiff", data: data)
     presenter.lightbox = image

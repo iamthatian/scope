@@ -751,7 +751,7 @@ private extension InputOption {
         if self.domain == .tasks { return self.embedRequest != nil }
         return true
       case "table", "fence", "hr", "callout", "body", "h1", "h2", "h3", "h4", "h5", "h6",
-        "ul", "ol", "todo", "blockquote", "bold", "italic", "underline", "strike", "highlight", "code":
+        "ul", "ol", "todo", "blockquote", "bold", "italic", "underline", "strike", "highlight":
         return true
       default: return self.extraCommands.contains { $0.id == id }
       }

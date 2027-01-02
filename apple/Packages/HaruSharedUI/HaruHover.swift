@@ -272,7 +272,7 @@ class HaruPointerWindow: NSWindow {
   static func dragEnded() {
     guard let window = dragWindow else { return }
     dragWindow = nil
-    window.interaction.drag(false)
+    window.existingInteraction?.drag(false)
     DispatchQueue.main.async { [weak window] in
       if let window, NSEvent.pressedMouseButtons == 0 { reconcile(in: window) }
     }

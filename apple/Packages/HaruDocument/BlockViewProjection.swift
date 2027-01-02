@@ -138,13 +138,14 @@ import Foundation
       return false
     }
 
-    // Build clean sentinel attributes (never carry .attachment or stale payload).
+    // Build clean sentinel attributes (never carry .attachment, auto-indent, or stale payload).
     var attrs = typingAttributes
     attrs.removeValue(forKey: .attachment)
     attrs.removeValue(forKey: RichRun.key("payload"))
     attrs.removeValue(forKey: RichRun.key("tableHeader"))
     attrs.removeValue(forKey: RichRun.key("tableRow"))
     attrs.removeValue(forKey: RichRun.key("rule"))
+    attrs.removeValue(forKey: EditorKeyboard.autoIndentAttribute)
     attrs[attributeKey] = true
 
     if shouldHave && !currentlyHas {

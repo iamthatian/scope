@@ -10,18 +10,22 @@ final class TaskSidebarTasks: DesktopSurface, NSSearchFieldDelegate {
   private var viewportRevision = 0
   private var previous: Input?
   private var coordinator: TaskTableSurface.Coordinator?
+  private var lastSurfaceKey: SurfaceKey?
   private var scroll: NSScrollView?
   private var subscriptions = Set<AnyCancellable>()
   private let source = NSPopUpButton(frame: .zero, pullsDown: false)
+  private let header = NSView()
   private let search = NSSearchField()
-  private let empty = NSTextField(labelWithString: "No tasks")
+  private let empty = NSTextField(labelWithString: String(localized: "No tasks"))
   private var choices: [(String, String)] = []
-  private lazy var options = DesktopButton("line.3.horizontal.decrease.circle", label: "Filter and sort tasks") { [weak self] in self?.filter() }
-  private lazy var add = DesktopButton("plus", label: "Add task") { [weak self] in
+  private lazy var options = DesktopButton("line.3.horizontal.decrease.circle",
+    label: String(localized: "Filter and sort tasks")) { [weak self] in self?.filter() }
+  private lazy var add = DesktopButton("plus", label: String(localized: "Add task")) { [weak self] in
     guard let self else { return }
     self.w.openComposer(self.query.currentCreationContext())
   }
-  private var popup: NSPopover?
+  private var filterPanel: HaruMenuPanel?
+  private var filterController: SidebarFilterController?
   init(w: TaskList, session: SidebarSession) {
     self.w = w
     self.session = session
@@ -31,11 +35,12 @@ final class TaskSidebarTasks: DesktopSurface, NSSearchFieldDelegate {
     source.action = #selector(selectSource)
     source.isBordered = false
     source.font = HaruTypography.controlMedium
-    search.placeholderString = "Search tasks"
+    search.placeholderString = String(localized: "Search tasks")
     search.stringValue = session.search
     search.delegate = self
     empty.textColor = HaruColors.textSecondary
-    [source, search, empty, options, add].forEach { addSubview($0) }
+    [source, options, add].forEach { header.addSubview($0) }
+    [header, search, empty].forEach { addSubview($0) }
     registerForDraggedTypes([.string, .URL])
     session.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.refresh() }.store(in: &subscriptions)
     query.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.needsLayout = true }.store(in: &subscriptions)
@@ -49,20 +54,34 @@ final class TaskSidebarTasks: DesktopSurface, NSSearchFieldDelegate {
   }
   func controlTextDidChange(_ obj: Notification) { session.search = search.stringValue }
 
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      filterPanel?.close()
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
   private func filter() {
-    let panel = TaskFormController()
-    let session = self.session
-    panel.form.button("Open tasks") { session.criteria.rule = nil }
-    panel.form.button("Unscheduled") { session.filterUnset("date") }
-    panel.form.button("Unprioritized") { session.filterUnset("priority") }
-    panel.form.append(TaskCriteria(criteria: session.criteria, catalog: w.catalog) { session.criteria.rule = $0.rule })
-    panel.form.append(TaskOrderControls(session))
-    let popup = NSPopover()
-    self.popup = popup
-    popup.contentViewController = panel
-    popup.behavior = .transient
-    popup.contentSize = CGSize(width: 340, height: 460)
-    popup.show(relativeTo: options.bounds, of: options, preferredEdge: .minX)
+    if let filterPanel {
+      filterPanel.close()
+      return
+    }
+    guard options.window != nil else { return }
+    let controller = SidebarFilterController(session: session, catalog: w.catalog, width: HaruMetrics.Menu.width)
+    controller.onResize = { [weak self, weak controller] size in
+      guard let self, let controller, let panel = self.filterPanel,
+        panel.contentViewController === controller, panel.parent != nil else { return }
+      panel.position(size: size, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+    let panel = HaruMenuPanel(controller: controller)
+    filterController = controller
+    filterPanel = panel
+    panel.didClose = { [weak self, weak panel] in
+      guard let self, self.filterPanel === panel else { return }
+      self.filterPanel = nil
+      self.filterController = nil
+    }
+    panel.show(from: options, size: controller.measuredSize)
   }
 
   func refresh() {
@@ -89,36 +108,110 @@ final class TaskSidebarTasks: DesktopSurface, NSSearchFieldDelegate {
     needsLayout = true
   }
 
+  private struct SurfaceKey {
+    let library, catalog: UUID
+    let rows: UInt64
+    let visit: Int
+    let source, search: String
+    let criteria: SearchFilter
+    let width: CGFloat
+    let ordered: Bool
+    let viewportRevision: Int
+    let foldedSections: Set<String>
+    let foldedTasks: Set<UUID>
+    let selecting: Bool
+    let selection: Set<UUID>
+    let position: CGPoint
+    let scale: CGFloat
+    let dark, rtl, reduceMotion: Bool
+    let sections: [TaskSection]
+  }
+
+  private static func sameSurface(_ lhs: SurfaceKey, _ rhs: SurfaceKey) -> Bool {
+    lhs.library == rhs.library && lhs.catalog == rhs.catalog && lhs.rows == rhs.rows
+      && lhs.visit == rhs.visit && lhs.source == rhs.source && lhs.search == rhs.search
+      && lhs.criteria == rhs.criteria && lhs.width == rhs.width && lhs.ordered == rhs.ordered
+      && lhs.viewportRevision == rhs.viewportRevision && lhs.foldedSections == rhs.foldedSections
+      && lhs.foldedTasks == rhs.foldedTasks && lhs.selecting == rhs.selecting
+      && lhs.selection == rhs.selection && lhs.position == rhs.position && lhs.scale == rhs.scale
+      && lhs.dark == rhs.dark && lhs.rtl == rhs.rtl && lhs.reduceMotion == rhs.reduceMotion
+      && Self.sameSections(lhs.sections, rhs.sections)
+  }
+
+  private static func sameSections(_ lhs: [TaskSection], _ rhs: [TaskSection]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for (a, b) in zip(lhs, rhs) {
+      if a.sharesTaskSnapshot(with: b) { continue }
+      guard a.day == b.day, a.label == b.label, a.stage == b.stage, a.listID == b.listID,
+        a.milestoneID == b.milestoneID, a.habits.count == b.habits.count,
+        zip(a.habits, b.habits).allSatisfy({ $0.id == $1.id && $0.amount == $1.amount && $0.total == $1.total }),
+        a.rows.count == b.rows.count,
+        zip(a.rows, b.rows).allSatisfy({ $0.id == $1.id && $0.revision == $1.revision })
+      else { return false }
+    }
+    return true
+  }
+
   override func layout() {
     super.layout()
     let width = max(0, bounds.width - 32)
-    source.frame = CGRect(x: 12, y: 10, width: max(0, width - 60), height: 26)
-    options.frame = CGRect(x: bounds.width - 72, y: 10, width: 26, height: 26)
-    add.frame = CGRect(x: bounds.width - 42, y: 10, width: 26, height: 26)
+    header.frame = CGRect(x: 16, y: 12, width: width, height: HaruMetrics.AccessorySidebar.headerHeight)
+    source.frame = CGRect(x: 0, y: 1, width: max(0, width - 60), height: 26)
+    options.frame = CGRect(x: width - 52, y: 1, width: 26, height: 26)
+    add.frame = CGRect(x: width - 26, y: 1, width: 26, height: 26)
     search.frame = CGRect(x: 16, y: 44, width: width, height: 24)
     empty.frame = CGRect(x: 16, y: 85, width: width, height: 22)
-    let isEmpty = query.sections.allSatisfy { $0.rows.isEmpty }
+    #if TASKS && os(macOS) && HARU_BENCH
+      AccessorySidebarProbe.record("tasks", header)
+    #endif
+    let sections = query.sections
+    let isEmpty = sections.allSatisfy { $0.rows.isEmpty }
     empty.isHidden = !isEmpty
     let ordered = !isEmpty && query.filter.sort == nil && session.criteria.rule == nil
       && !session.source.hasPrefix("saved.") && session.search.isEmpty
-    let surface = TaskTableSurface(w: query, sections: query.sections,
-      folded: query.foldedSections, foldedTasks: query.effectiveFolded, habitsCollapsed: true,
-      properties: [.estimate], compactSubtasks: true, flatView: query.isFlatSubtaskView,
-      inlineSubtaskParentID: nil, listWidth: width, contentInset: 0,
-      selecting: query.selecting, selection: query.selection, remainder: [],
-      sidebar: .init(owner: w, position: session.tasksPosition, viewportRevision: viewportRevision, ordered: ordered))
-    if coordinator == nil {
-      let coordinator = TaskTableSurface.Coordinator(surface)
-      self.coordinator = coordinator
-      let scroll = surface.makeScroll(coordinator)
-      self.scroll = scroll
-      addSubview(scroll)
+    let scale = window?.backingScaleFactor ?? 2
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    let rtl = userInterfaceLayoutDirection == .rightToLeft
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let listWidth = max(0, bounds.width)
+    let scrollFrame = CGRect(x: 0, y: 80, width: listWidth, height: max(0, bounds.height - 80))
+    if let scroll {
+      if scroll.frame != scrollFrame { scroll.frame = scrollFrame }
+      if scroll.isHidden != isEmpty { scroll.isHidden = isEmpty }
     }
-    scroll?.isHidden = isEmpty
-    scroll?.frame = CGRect(x: 16, y: 80, width: width, height: max(0, bounds.height - 80))
-    coordinator?.update(surface, style: BoardStyle(displayScale: window?.backingScaleFactor ?? 2,
-      dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
-      rtl: userInterfaceLayoutDirection == .rightToLeft, accessibilityReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
+    guard !isEmpty else {
+      lastSurfaceKey = nil
+      return
+    }
+    let key = SurfaceKey(
+      library: w.libraryRevision, catalog: w.catalogRevision, rows: query.rowsRevision,
+      visit: query.visitNumber, source: session.source, search: session.search,
+      criteria: session.criteria, width: listWidth, ordered: ordered,
+      viewportRevision: viewportRevision, foldedSections: query.foldedSections,
+      foldedTasks: query.effectiveFolded, selecting: query.selecting, selection: query.selection,
+      position: session.tasksPosition.offset, scale: scale, dark: dark, rtl: rtl,
+      reduceMotion: reduceMotion, sections: sections)
+    let unchanged = coordinator != nil && lastSurfaceKey.map { Self.sameSurface($0, key) } == true
+    if !unchanged {
+      lastSurfaceKey = key
+      let surface = TaskTableSurface(w: query, sections: sections,
+        folded: query.foldedSections, foldedTasks: query.effectiveFolded, habitsCollapsed: true,
+        properties: [.estimate], compactSubtasks: true, flatView: query.isFlatSubtaskView,
+        inlineSubtaskParentID: nil, listWidth: listWidth, contentInset: 0,
+        selecting: query.selecting, selection: query.selection, remainder: [],
+        sidebar: .init(owner: w, position: session.tasksPosition, viewportRevision: viewportRevision, ordered: ordered))
+      if coordinator == nil {
+        let coordinator = TaskTableSurface.Coordinator(surface)
+        self.coordinator = coordinator
+        let scroll = surface.makeScroll(coordinator)
+        self.scroll = scroll
+        addSubview(scroll)
+        scroll.frame = scrollFrame
+        scroll.isHidden = isEmpty
+      }
+      coordinator?.update(surface, style: BoardStyle(displayScale: scale, dark: dark,
+        rtl: rtl, accessibilityReduceMotion: reduceMotion))
+    }
   }
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -196,5 +289,120 @@ final class TaskSidebarTasks: DesktopSurface, NSSearchFieldDelegate {
     else if query.scope == .today { spec.schedule = .set(.now) }
     else if session.criteria.rule == nil { return nil }
     return spec
+  }
+}
+
+/// Content for the contextual filter/sort menu. The panel measures this
+/// controller's view and resizes in place as the nested rule builder changes
+/// shape, so selecting a nested property never dismisses the owning menu.
+@MainActor private final class SidebarFilterController: NSViewController {
+  private let session: SidebarSession
+  private let catalog: Catalog
+  private let width: CGFloat
+  private let conditionsLabel = NSTextField(labelWithString: String(localized: "Conditions"))
+  private let topDivider = BoardSeparator()
+  private let bottomDivider = BoardSeparator()
+  private var quickRows: [BoardMenuItem] = []
+  private var ruleControls: TaskRuleControls?
+  private var orderControls: TaskOrderControls?
+  private var contentSize = CGSize.zero
+  var onResize: ((CGSize) -> Void)?
+
+  init(session: SidebarSession, catalog: Catalog, width: CGFloat) {
+    self.session = session
+    self.catalog = catalog
+    self.width = width
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic sidebar filter") }
+
+  var measuredSize: CGSize { contentSize }
+  private var contentWidth: CGFloat {
+    max(0, width - 2 * HaruMetrics.Menu.padding)
+  }
+
+  override func loadView() {
+    let root = BoardPanelSurface()
+    root.wantsLayer = true
+    view = root
+    quickRows = [
+      quickAction(String(localized: "Open tasks"), symbol: "line.3.horizontal.decrease") { [weak self] in
+        guard let self else { return }
+        self.session.criteria.rule = nil
+        self.ruleControls?.setRule(nil)
+      },
+      quickAction(String(localized: "Unscheduled"), symbol: "calendar") { [weak self] in
+        guard let self else { return }
+        self.session.filterUnset("date")
+        self.ruleControls?.setRule(self.session.criteria.rule)
+      },
+      quickAction(String(localized: "Unprioritized"), symbol: "flag") { [weak self] in
+        guard let self else { return }
+        self.session.filterUnset("priority")
+        self.ruleControls?.setRule(self.session.criteria.rule)
+      },
+    ]
+    for row in quickRows { root.addSubview(row) }
+    conditionsLabel.font = HaruTypography.menuSection
+    conditionsLabel.textColor = HaruColors.menuSecondaryText
+    root.addSubview(conditionsLabel)
+    let controls = TaskRuleControls(catalog: catalog, width: contentWidth)
+    controls.onChange = { [weak session] rule in session?.criteria.rule = rule }
+    controls.onHeightChange = { [weak self] in self?.layoutContent(notify: true) }
+    root.addSubview(controls)
+    ruleControls = controls
+    let order = TaskOrderControls(session, width: contentWidth)
+    root.addSubview(order)
+    orderControls = order
+    root.addSubview(topDivider)
+    root.addSubview(bottomDivider)
+    controls.setRule(session.criteria.rule)
+    layoutContent(notify: false)
+  }
+
+  private func quickAction(_ title: String, symbol: String, run: @escaping () -> Void) -> BoardMenuItem {
+    let item = BoardMenuItem(title, symbol: symbol, click: run)
+    item.onHover = { [weak item] in item?.keyboardHighlighted = true }
+    item.onHoverEnd = { [weak item] in item?.keyboardHighlighted = false }
+    return item
+  }
+
+  private func layoutContent(notify: Bool) {
+    let padding = HaruMetrics.Menu.padding
+    let cw = contentWidth
+    let rowHeight = HaruMetrics.Menu.rowHeight
+    let headerFont = HaruTypography.menuSection
+    let headerHeight = ceil(headerFont.ascender - headerFont.descender + headerFont.leading)
+    let rowGap = HaruMetrics.Menu.padding / 2
+    let separatorHeight = HaruMetrics.borderWidth
+    var y = padding
+    for row in quickRows {
+      row.frame = CGRect(x: padding, y: y, width: cw, height: rowHeight)
+      y += rowHeight
+    }
+    let sectionGap = HaruMetrics.Menu.sectionSpacing
+    y += sectionGap
+    topDivider.frame = CGRect(x: padding, y: y, width: cw, height: separatorHeight)
+    y += separatorHeight + sectionGap
+    conditionsLabel.frame = CGRect(x: padding, y: y, width: cw, height: headerHeight)
+    y += headerHeight + rowGap
+    if let ruleControls {
+      let height = ruleControls.preferredHeight
+      ruleControls.frame = CGRect(x: padding, y: y, width: cw, height: height)
+      y += height
+    }
+    y += sectionGap
+    bottomDivider.frame = CGRect(x: padding, y: y, width: cw, height: separatorHeight)
+    y += separatorHeight + sectionGap
+    if let orderControls {
+      let height = orderControls.preferredHeight
+      orderControls.frame = CGRect(x: padding, y: y, width: cw, height: height)
+      y += height
+    }
+    y += padding
+    contentSize = CGSize(width: width, height: ceil(y))
+    if view.window == nil { view.setFrameSize(contentSize) }
+    view.layoutSubtreeIfNeeded()
+    if notify { onResize?(contentSize) }
   }
 }

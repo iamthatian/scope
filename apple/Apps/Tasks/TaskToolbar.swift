@@ -30,6 +30,9 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   private var buttons = [String: BoardButton]()
   private var headerButtons = [String: HeaderPillButton]()
   private var separators = [NSImageView]()
+  private var filterBadge: FilterCountBadge?
+  private var lastLeadingWindowX: CGFloat?
+  private var lastPaneOrigin: CGFloat?
   private var panel: BoardPanel?
   private var popup: NSPopover?
   private var clock: Timer?
@@ -52,10 +55,18 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     self.owner = owner
     super.init(frame: .zero)
     wantsLayer = true
+    clipsToBounds = false
+    layer?.masksToBounds = false
   }
   required init?(coder: NSCoder) { fatalError() }
   override func viewWillMove(toWindow next: NSWindow?) {
-    if next == nil { clock?.invalidate(); clock = nil; dismissConfiguration(.windowClosed) }
+    if next == nil {
+      clock?.invalidate()
+      clock = nil
+      lastLeadingWindowX = nil
+      lastPaneOrigin = nil
+      dismissConfiguration(.windowClosed)
+    }
     super.viewWillMove(toWindow: next)
   }
 
@@ -63,6 +74,8 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     super.viewDidHide()
     clock?.invalidate()
     clock = nil
+    lastLeadingWindowX = nil
+    lastPaneOrigin = nil
   }
 
   private var used = Set<String>()
@@ -109,25 +122,20 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   }
 
   private func placeSeparator(at x: CGFloat) -> CGFloat {
-    let img: NSImageView
-    if usedSeparators < separators.count {
-      img = separators[usedSeparators]
-    } else {
-      img = NSImageView()
-      img.imageScaling = .scaleNone
-      let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
-      img.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-        .withSymbolConfiguration(cfg)
-      img.contentTintColor = .tertiaryLabelColor
-      addSubview(img)
-      separators.append(img)
-    }
-    usedSeparators += 1
-    img.isHidden = false
-    let size = img.image?.size ?? CGSize(width: 6, height: 10)
-    let area = CGRect(x: x + 2, y: round(22 - size.height / 2), width: 10, height: size.height)
-    if img.frame != area { img.frame = area }
-    return x + 14
+      let img: NSImageView
+      if usedSeparators < separators.count {
+        img = separators[usedSeparators]
+      } else {
+        img = TaskBreadcrumbSeparator(frame: .zero)
+        img.wantsLayer = true
+        addSubview(img)
+        separators.append(img)
+      }
+      usedSeparators += 1
+      img.isHidden = false
+      let area = CGRect(x: x + 2, y: 17, width: TaskBreadcrumbStyle.separatorWidth, height: 10)
+      if img.frame != area { img.frame = area }
+      return x + TaskBreadcrumbStyle.separatorStep
   }
   @discardableResult private func button(_ id: String, _ label: String, _ image: String?, _ title: String,
     _ x: CGFloat, _ width: CGFloat, active: Bool = false, pill: Bool = false,
@@ -144,7 +152,10 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     used.insert(id)
     b.click = { [weak self, weak b] in if let self, let b { action(self, b) } }
     if b.isHidden { b.isHidden = false }
-    let area = CGRect(x: x, y: pill ? 10 : 9, width: max(1, width), height: pill ? 24 : 26)
+    let isIconOnly = title.isEmpty && image != nil
+    let height: CGFloat = isIconOnly ? 26 : (pill ? 24 : 26)
+    let y: CGFloat = isIconOnly ? 9 : (pill ? 10 : 9)
+    let area = CGRect(x: x, y: y, width: max(1, width), height: height)
     if b.frame != area { b.frame = area }
     let tip: HaruTooltipContent? = switch id {
     case "details": .command(.toggleInspector, titleOverride: label)
@@ -159,10 +170,27 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     if b.identifier?.rawValue != (image ?? "") {
       b.identifier = .init(image ?? "")
       b.image = image.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
-      b.imagePosition = image == nil ? .noImage : title.isEmpty ? .imageOnly : .imageLeading
     }
+    let position: NSControl.ImagePosition = image == nil ? .noImage : title.isEmpty ? .imageOnly : .imageLeading
+    if b.imagePosition != position { b.imagePosition = position }
     styleButton(b, active: active, pill: pill)
     return b
+  }
+
+  private func updateFilterBadge(on button: BoardButton, count: Int) {
+    if count <= 0 {
+      filterBadge?.isHidden = true
+      return
+    }
+    let badge = filterBadge ?? FilterCountBadge()
+    if badge.superview !== button {
+      button.addSubview(badge)
+      filterBadge = badge
+    }
+    badge.count = count
+    let size = badge.preferredSize()
+    let area = CGRect(x: button.bounds.width - size.width, y: 0, width: size.width, height: size.height)
+    if badge.frame != area { badge.frame = area }
   }
 
   private func styleButton(_ b: BoardButton, active: Bool, pill: Bool) {
@@ -177,11 +205,13 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     usedHeaders.removeAll(keepingCapacity: true)
     usedSeparators = 0
     var right = bounds.width - 14
-    func take(_ width: CGFloat) -> CGFloat { right -= width + 2; return right + 2 }
+    let iconSize: CGFloat = 28
+    let toolGap: CGFloat = 4
+    func take(_ width: CGFloat) -> CGFloat { right -= width + toolGap; return right + toolGap }
     if owner.secondPane != nil {
-      button("closePane", "Close pane", "xmark", "", take(26), 26) { bar, _ in bar.owner.closePane(bar.w) }
+      button("closePane", "Close pane", "xmark", "", take(iconSize), iconSize) { bar, _ in bar.owner.closePane(bar.w) }
     } else {
-      button("details", w.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar", "sidebar.right", "", take(26), 26,
+      button("details", w.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar", "sidebar.right", "", take(iconSize), iconSize,
       active: w.accessoryVisible) { bar, _ in bar.w.accessoryVisible.toggle() }
     }
     if w === owner && owner.hasActiveFocus {
@@ -256,21 +286,23 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         }
       }
     } else if !hideSecondaryTools {
-      button("display", "Display", "slider.horizontal.3", "", take(34), 34,
+      button("display", "Display", "slider.horizontal.3", "", take(iconSize), iconSize,
         active: displayPresented, pill: true) { bar, b in
         bar.popup?.close()
         bar.panel?.close()
         bar.display.toggle(from: b)
       }
       let filters = w.filterConditions
-      let filterWidth: CGFloat = filters.isEmpty ? 42 : 64
-      button("filter", "Filter", "line.3.horizontal.decrease.circle", filters.isEmpty ? "" : String(filters.count),
-        take(filterWidth), filterWidth, active: !filters.isEmpty, pill: true) { bar, b in bar.filters(b) }
+      let filterLabel = filters.isEmpty ? "Filter" : "Filter (\(filters.count) active)"
+      let filterButton = button("filter", filterLabel, "line.3.horizontal.decrease", "",
+        take(iconSize), iconSize, active: !filters.isEmpty, pill: false) { bar, b in bar.filters(b) }
+      updateFilterBadge(on: filterButton, count: filters.count)
       if w.attentionDrilldown != nil {
-        button("clear", "Clear filter", "xmark.circle", "", take(32), 32) { bar, _ in bar.w.attentionDrilldown = nil }
+        button("clear", "Clear filter", "xmark.circle", "", take(iconSize), iconSize) { bar, _ in bar.w.attentionDrilldown = nil }
       }
     }
-    var x: CGFloat = 16 + (owner === w ? header.padding(at: frame.minX) : 0)
+    let leadingOrigin: CGFloat = 16 + (owner === w ? header.padding(at: frame.minX) : 0)
+    var x = leadingOrigin
     let project = (w.isHistory || w.attentionDrilldown != nil) ? nil : w.currentProject
     let title = w.attentionDrilldown?.rawValue ?? (w.isHistory ? "History"
       : (w.namedView == "calendar" && w.paneLayout == .calendar) ? "Calendar"
@@ -282,7 +314,8 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
       title: title, font: headerFont, showsChevron: hasProjectMenu
     )
     let ancestors = project.map { w.catalog.listAncestors(of: $0.id) } ?? []
-    let maxCrumbWidth: CGFloat = 116 + HeaderPillButton.horizontalPadding * 2
+    let maxCrumbWidth: CGFloat = TaskBreadcrumbStyle.maxTextWidth
+      + TaskBreadcrumbStyle.horizontalPadding * 2
     let ellipsisWidth = HeaderPillButton.measureWidth(
       title: "", font: crumbFont, leadingSymbol: "ellipsis",
       leadingConfig: .init(pointSize: 12, weight: .medium)
@@ -410,6 +443,22 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     if usedSeparators < separators.count {
       for i in usedSeparators..<separators.count { separators[i].isHidden = true }
     }
+    let currentWindowX = frame.minX + leadingOrigin
+    if let previousWindowX = lastLeadingWindowX, let previousOrigin = lastPaneOrigin,
+      abs(previousOrigin - frame.minX) > 1, abs(previousWindowX - currentWindowX) > 0.5,
+      window?.isVisible == true, !inLiveResize,
+      NSApp.currentEvent?.type != .leftMouseDragged,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let delta = previousWindowX - currentWindowX
+      for id in usedHeaders {
+        headerButtons[id]?.layer?.slideFromPreviousOrigin(delta)
+      }
+      for i in 0..<usedSeparators {
+        separators[i].layer?.slideFromPreviousOrigin(delta)
+      }
+    }
+    lastLeadingWindowX = currentWindowX
+    lastPaneOrigin = frame.minX
   }
 
   func handleKey(_ event: NSEvent) -> Bool {
@@ -440,16 +489,18 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     }
   }
 
-  func dismissConfiguration(_ reason: TaskDisplayPresenter.DismissReason) {
+  func dismissConfiguration(_ reason: TaskDisplayPresenter.DismissReason = .competingPresentation) {
     display.dismiss(reason)
     panel?.close()
     if configurationAnchor != nil { popup?.close() }
   }
   private func showPopover(_ controller: NSViewController, from b: NSView) {
     display.dismiss(.competingPresentation)
+    haruDismissTooltips()
     let toggleOff = configurationAnchor === b && popup?.isShown == true
     popup?.close()
     if toggleOff { return }
+    window?.presentations.closeAll()
     configurationAnchor = b
     let pop = NSPopover()
     popup = pop
@@ -524,7 +575,55 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   }
 }
 
-private final class HeaderPillButton: NSButton {
+private final class FilterCountBadge: NSView {
+  var count = 0 {
+    didSet {
+      isHidden = count <= 0
+      if oldValue != count { needsDisplay = true }
+    }
+  }
+
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  func preferredSize() -> CGSize {
+    let text = "\(count)" as NSString
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .bold)
+    let textWidth = ceil(text.size(withAttributes: [.font: font]).width)
+    let height: CGFloat = 13
+    return CGSize(width: max(height, textWidth + 6), height: height)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard count > 0 else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+      let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      let fill = contrast ? HaruColors.primaryAction : HaruColors.nativeAccent
+      let ink = (!contrast && isDark) ? HaruColors.canvasInk : HaruColors.onPrimaryAction
+      fill.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+      let text = "\(count)" as NSString
+      let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .bold)
+      let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
+      let size = text.size(withAttributes: attrs)
+      let rect = CGRect(
+        x: round((bounds.width - size.width) / 2),
+        y: round((bounds.height - size.height) / 2),
+        width: ceil(size.width),
+        height: ceil(size.height)
+      )
+      text.draw(in: rect, withAttributes: attrs)
+    }
+  }
+}
+
+final class HeaderPillButton: NSButton {
   static let height: CGFloat = 26
   static let horizontalPadding: CGFloat = 6
   static let cornerRadius: CGFloat = 6
@@ -744,7 +843,7 @@ final class TaskFiltersController: NSViewController {
   override func loadView() {
     view = root
     root.wantsLayer = true
-    root.setFrameSize(CGSize(width: HaruMetrics.Menu.width, height: HaruMetrics.Menu.listHeight + 20))
+    root.setFrameSize(CGSize(width: HaruMetrics.Menu.width, height: HaruMetrics.Menu.listHeight + 56))
     header.font = .boldSystemFont(ofSize: 13)
     summary.font = .systemFont(ofSize: 11)
     summary.textColor = .secondaryLabelColor
@@ -812,9 +911,15 @@ final class TaskFiltersController: NSViewController {
   }
 
   private func choose(_ option: TaskFilterOptions.Option) {
-    if let rule = option.rule { w.toggleFilterValue(rule) }
-    else if ["starred", "filesOnly"].contains(option.id) { w.replaceCondition(option.id) }
-    else { open(option.id) }
+    if let rule = option.rule {
+      w.toggleFilterValue(rule)
+      close()
+    } else if ["starred", "filesOnly"].contains(option.id) {
+      w.replaceCondition(option.id)
+      close()
+    } else {
+      open(option.id)
+    }
   }
 
   private func highlight(_ selected: Int, scroll: Bool = true) {

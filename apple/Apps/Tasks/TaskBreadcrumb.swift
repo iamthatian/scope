@@ -136,6 +136,51 @@ extension TaskList {
   }
 }
 
+enum TaskBreadcrumbStyle {
+  static let height: CGFloat = 26
+  static let horizontalPadding: CGFloat = 6
+  static let cornerRadius: CGFloat = 6
+  static let maxTextWidth: CGFloat = 116
+  static let separatorWidth: CGFloat = 10
+  static let separatorStep: CGFloat = 14
+  static let gap: CGFloat = 2
+  static let crumbFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+  static let titleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+  static let crumbColor = NSColor.secondaryLabelColor
+  static let crumbHoverColor = NSColor.labelColor
+  static let ellipsisConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+  static let separatorImage: NSImage? = NSImage(
+    systemSymbolName: "chevron.right", accessibilityDescription: nil
+  )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+
+  static func crumbWidth(_ title: String) -> CGFloat {
+    min(
+      maxTextWidth + horizontalPadding * 2,
+      HeaderPillButton.measureWidth(title: title, font: crumbFont))
+  }
+
+  static func ellipsisWidth() -> CGFloat {
+    HeaderPillButton.measureWidth(
+      title: "", font: crumbFont, leadingSymbol: "ellipsis", leadingConfig: ellipsisConfig)
+  }
+}
+
+final class TaskBreadcrumbSeparator: NSImageView {
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    image = TaskBreadcrumbStyle.separatorImage
+    imageScaling = .scaleNone
+    contentTintColor = .tertiaryLabelColor
+    setAccessibilityElement(false)
+  }
+  required init?(coder: NSCoder) { nil }
+  override var isFlipped: Bool { true }
+  override var intrinsicContentSize: NSSize {
+    NSSize(width: TaskBreadcrumbStyle.separatorWidth, height: 10)
+  }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class TaskBreadcrumbTitleControl: NSControl {
   private(set) var titleText = ""
   private(set) var identifierText: String?
@@ -171,16 +216,26 @@ final class TaskBreadcrumbTitleControl: NSControl {
     let idWidth = identifierWidth
     return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 27, height: 26)
   }
+  override func invalidateIntrinsicContentSize() {
+    super.invalidateIntrinsicContentSize()
+    superview?.needsLayout = true
+  }
 
-  func configure(title: String, identifier: String?) {
+  func configure(title: String, identifier: String?, deferLayout: Bool = false) {
     guard title != titleText || identifier != identifierText else { return }
     titleText = title
     identifierText = identifier
     let label = [identifier, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
     setAccessibilityLabel(String(localized: "Task actions for \(label)"))
     needsDisplay = true
+    if !deferLayout {
+      pendingIntrinsicInvalidation?.cancel()
+      pendingIntrinsicInvalidation = nil
+      invalidateIntrinsicContentSize()
+      return
+    }
     guard pendingIntrinsicInvalidation == nil else { return }
-    // Keep the commit callback inside the frame budget; the header resizes on
+    // Keep live-typing commits inside the frame budget; the header resizes on
     // the next tick without invalidating the surrounding detail hierarchy.
     let work = DispatchWorkItem { [weak self] in
       self?.pendingIntrinsicInvalidation = nil

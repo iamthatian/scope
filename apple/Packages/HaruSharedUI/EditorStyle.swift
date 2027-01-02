@@ -414,7 +414,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
     storage.removeAttribute(.backgroundColor, range: range)
     storage.addAttributes([.font: base, .foregroundColor: EditorColor.labelColor], range: range)
     let fragment = text.substring(with: range)
-    let mono = EditorFont.monospacedSystemFont(ofSize: base.pointSize - 1, weight: .regular)
+    let mono = EditorFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular)
     for span in Writing.spans(fragment) {
       let r = NSRange(location: range.location + span.start, length: span.length)
       guard NSMaxRange(r) <= storage.length, r.length > 0 else { continue }
@@ -1429,13 +1429,6 @@ extension Formatting {
             (storage.attribute(.paragraphStyle, at: prevLine.location, effectiveRange: nil)
               as? NSParagraphStyle)?.paragraphSpacing ?? 0
         }
-        let nextIsEmpty: Bool
-        if lastLine, metrics.lineEnd < text.length {
-          let nextLine = text.lineRange(for: NSRange(location: metrics.lineEnd, length: 0))
-          nextIsEmpty = isEmpty(classifyLine(nextLine))
-        } else {
-          nextIsEmpty = false
-        }
         let (codeStyle, _) = HaruDocumentTypography.codeBlockParagraphStyle(
           lineCount: metrics.lineCount,
           firstLine: firstLine,
@@ -1443,7 +1436,7 @@ extension Formatting {
           base: base,
           isFirstBlock: lineRange.location == 0,
           previousAfter: previousAfter,
-          nextIsEmpty: nextIsEmpty,
+          nextIsEmpty: false,
           showLineNumbers: editingSource ? false : nil
         )
         storage.addAttribute(.paragraphStyle, value: codeStyle, range: lineRange)
@@ -1699,16 +1692,32 @@ extension Formatting {
     if let match {
       guard match.matchedRange == NSRange(location: 0, length: input.utf16.count) else { return false }
       switch match.commandName {
-      case "setHeading", "setQuote", "insertCodeBlock":
+      case "setHeading", "setQuote", "setCallout", "insertCodeBlock":
         let key: String
         if match.commandName == "setHeading" {
           guard let level = Int(match.payload), (1...6).contains(level) else { return false }
           key = "heading"
+        } else if match.commandName == "setQuote" || match.commandName == "setCallout" {
+          key = "quote"
         } else {
-          key = match.commandName == "setQuote" ? "quote" : "fence"
+          key = "fence"
         }
+        let logicalLenBefore = HaruBlockSentinel.logicalLength(of: storage)
+        let hadNewlineAfterPrefix = NSMaxRange(prefix) < logicalLenBefore
+          && s.character(at: NSMaxRange(prefix)) == 10
         replaceRich(prefix, NSAttributedString(string: ""))
         setMark(RichRun.key(key), match.payload)
+        // Record immediate Backspace reversal (H01) so pressing Backspace right after
+        // `# `, `> `, `!! `, or ``` restores the literal trigger without eating the prior newline.
+        let insertedNewline = !hadNewlineAfterPrefix
+          && prefix.location < HaruBlockSentinel.logicalLength(of: storage)
+          && (storage.string as NSString).character(at: prefix.location) == 10
+        let literal = NSAttributedString(string: input)
+        rememberInlineRule(EditorReplacement(
+          NSRange(location: prefix.location, length: insertedNewline ? 1 : 0),
+          literal,
+          selection: NSRange(location: prefix.location + literal.length, length: 0)
+        ))
         return true
       case "wrapInList":
         guard let projection, match.payload == before,

@@ -308,53 +308,98 @@ private func trashRetentionDescription(for days: Int) -> String {
 
   @MainActor
   private final class GeneralSettingsView: NSStackView {
-    private let appearanceControl = NSSegmentedControl(
-      labels: [
-        String(localized: "System"), String(localized: "Light"), String(localized: "Dark"),
-      ],
-      trackingMode: .selectOne,
-      target: nil,
-      action: nil
-    )
-    private let scaleControl = NSSegmentedControl(
-      labels: [
-        String(localized: "Default"), String(localized: "Large"),
-        String(localized: "Extra large"),
-      ],
-      trackingMode: .selectOne,
-      target: nil,
-      action: nil
-    )
-    private let autoCompleteSwitch = NSSwitch()
-    private let trashPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let appearanceControl: HaruSegmentedControl<String>
+    private let scaleControl: HaruSegmentedControl<Double>
+    private let autoCompleteSwitch: HaruSwitch
+    private let trashSelect: HaruSelect<Int>
     private let trashNoteLabel = SettingsUI.label(
       "", font: HaruTypography.supporting, color: HaruColors.textSecondary)
     #if JOURNAL
-      private let mapsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+      private let mapsSelect: HaruSelect<String>
     #endif
 
     init(kind: Kind) {
+      let defaults = UserDefaults.standard
+      let currentAppearance = defaults.string(forKey: "HaruAppearance") ?? "system"
+      appearanceControl = HaruSegmentedControl<String>(
+        segments: [
+          .init("system", title: String(localized: "System"), systemImage: "circle.lefthalf.filled"),
+          .init("light", title: String(localized: "Light"), systemImage: "sun.max"),
+          .init("dark", title: String(localized: "Dark"), systemImage: "moon"),
+        ],
+        selection: currentAppearance,
+        scale: .regular,
+        onSelect: { _ in }
+      )
+      let currentScale = defaults.object(forKey: "HaruEditorScale") as? Double ?? 1.0
+      scaleControl = HaruSegmentedControl<Double>(
+        segments: [
+          .init(1.0, title: String(localized: "Default")),
+          .init(1.15, title: String(localized: "Large")),
+          .init(1.35, title: String(localized: "Extra large")),
+        ],
+        selection: currentScale,
+        scale: .regular,
+        onSelect: { _ in }
+      )
+      autoCompleteSwitch = HaruSwitch(
+        title: String(localized: "Auto-complete parent"),
+        isOn: defaults.bool(forKey: Storage.autoCompleteParentKey),
+        scale: .regular,
+        onChange: { _ in }
+      )
+      let currentTrash = defaults.integer(forKey: "HaruTrashRetentionDays")
+      trashSelect = HaruSelect<Int>(
+        label: String(localized: "Automatically empty Trash"),
+        selection: currentTrash,
+        options: trashRetentionOptions.map { HaruSelectionOption(id: $0.days, title: $0.title) },
+        variant: .form,
+        scale: .regular,
+        onSelect: { _ in }
+      )
+      #if JOURNAL
+        let providers = ExternalMapProvider.allCases
+        let currentMap =
+          defaults.string(forKey: MapProviderAdapter.preferenceKey)
+          ?? ExternalMapProvider.appleMaps.rawValue
+        mapsSelect = HaruSelect<String>(
+          label: String(localized: "Preferred external maps app"),
+          selection: currentMap,
+          options: providers.map { provider in
+            HaruSelectionOption(id: provider.rawValue, title: provider.displayName, systemImage: "map")
+          },
+          variant: .form,
+          scale: .regular,
+          onSelect: { _ in }
+        )
+      #endif
       super.init(frame: .zero)
       orientation = .vertical
       alignment = .leading
       spacing = HaruMetrics.Settings.pageSectionSpacing
       translatesAutoresizingMaskIntoConstraints = false
 
-      let defaults = UserDefaults.standard
-      let currentAppearance = defaults.string(forKey: "HaruAppearance") ?? "system"
-      appearanceControl.selectedSegment = appearanceValues.firstIndex(of: currentAppearance) ?? 0
-      appearanceControl.target = self
-      appearanceControl.action = #selector(appearanceChanged)
       appearanceControl.setAccessibilityLabel(String(localized: "Theme"))
-
-      let currentScale =
-        defaults.object(forKey: "HaruEditorScale") as? Double ?? 1.0
-      scaleControl.selectedSegment =
-        scaleValues.enumerated().min(by: { abs($0.element - currentScale) < abs($1.element - currentScale) })?.offset
-        ?? 0
-      scaleControl.target = self
-      scaleControl.action = #selector(scaleChanged)
+      appearanceControl.onSelect = { value in
+        UserDefaults.standard.set(value, forKey: "HaruAppearance")
+        applyHaruAppearance(value)
+      }
       scaleControl.setAccessibilityLabel(String(localized: "Text size"))
+      scaleControl.onSelect = { value in
+        UserDefaults.standard.set(value, forKey: "HaruEditorScale")
+      }
+      autoCompleteSwitch.onChange = { value in
+        UserDefaults.standard.set(value, forKey: Storage.autoCompleteParentKey)
+      }
+      trashSelect.onSelect = { [weak self] days in
+        UserDefaults.standard.set(days, forKey: "HaruTrashRetentionDays")
+        self?.trashNoteLabel.stringValue = trashRetentionDescription(for: days)
+      }
+      #if JOURNAL
+        mapsSelect.onSelect = { provider in
+          UserDefaults.standard.set(provider, forKey: MapProviderAdapter.preferenceKey)
+        }
+      #endif
 
       let card = SettingsSurfaceView(
         fill: HaruColors.surfaceInput,
@@ -387,13 +432,7 @@ private func trashRetentionDescription(for days: Int) -> String {
 
       if kind == .tasks {
         addToCard(SettingsDivider())
-        autoCompleteSwitch.state =
-          defaults.bool(forKey: Storage.autoCompleteParentKey) ? .on : .off
-        autoCompleteSwitch.target = self
-        autoCompleteSwitch.action = #selector(autoCompleteChanged)
-        addToCard(
-          SettingsRow(
-            title: String(localized: "Auto-complete parent"), control: autoCompleteSwitch))
+        addToCard(autoCompleteSwitch)
         addToCard(
           SettingsUI.label(
             String(localized: "Complete the parent task when you finish its last subtask."),
@@ -403,18 +442,9 @@ private func trashRetentionDescription(for days: Int) -> String {
       }
 
       addToCard(SettingsDivider())
-      let currentTrash = defaults.integer(forKey: "HaruTrashRetentionDays")
-      for option in trashRetentionOptions {
-        trashPopup.addItem(withTitle: option.title)
-      }
-      if let index = trashRetentionOptions.firstIndex(where: { $0.days == currentTrash }) {
-        trashPopup.selectItem(at: index)
-      }
-      trashPopup.target = self
-      trashPopup.action = #selector(trashChanged)
       trashNoteLabel.stringValue = trashRetentionDescription(for: currentTrash)
       addToCard(
-        SettingsRow(title: String(localized: "Automatically empty Trash"), control: trashPopup))
+        SettingsRow(title: String(localized: "Automatically empty Trash"), control: trashSelect))
       addToCard(trashNoteLabel)
 
       card.addSubview(cardStack)
@@ -429,23 +459,11 @@ private func trashRetentionDescription(for days: Int) -> String {
       card.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
 
       #if JOURNAL
-        let providers = ExternalMapProvider.allCases
-        for provider in providers {
-          mapsPopup.addItem(withTitle: provider.displayName)
-        }
-        let currentMap =
-          defaults.string(forKey: MapProviderAdapter.preferenceKey)
-          ?? ExternalMapProvider.appleMaps.rawValue
-        if let idx = providers.firstIndex(where: { $0.rawValue == currentMap }) {
-          mapsPopup.selectItem(at: idx)
-        }
-        mapsPopup.target = self
-        mapsPopup.action = #selector(mapsChanged)
         let mapsSection = SettingsSection(
           title: String(localized: "Maps"),
           content: [
             SettingsRow(
-              title: String(localized: "Preferred external maps app"), control: mapsPopup),
+              title: String(localized: "Preferred external maps app"), control: mapsSelect),
             SettingsUI.label(
               String(
                 localized:
@@ -462,43 +480,6 @@ private func trashRetentionDescription(for days: Int) -> String {
     }
 
     required init?(coder: NSCoder) { nil }
-
-    @objc private func appearanceChanged() {
-      let idx = appearanceControl.selectedSegment
-      guard appearanceValues.indices.contains(idx) else { return }
-      let value = appearanceValues[idx]
-      UserDefaults.standard.set(value, forKey: "HaruAppearance")
-      applyHaruAppearance(value)
-    }
-
-    @objc private func scaleChanged() {
-      let idx = scaleControl.selectedSegment
-      guard scaleValues.indices.contains(idx) else { return }
-      UserDefaults.standard.set(scaleValues[idx], forKey: "HaruEditorScale")
-    }
-
-    @objc private func autoCompleteChanged() {
-      UserDefaults.standard.set(
-        autoCompleteSwitch.state == .on, forKey: Storage.autoCompleteParentKey)
-    }
-
-    @objc private func trashChanged() {
-      let idx = trashPopup.indexOfSelectedItem
-      guard trashRetentionOptions.indices.contains(idx) else { return }
-      let days = trashRetentionOptions[idx].days
-      UserDefaults.standard.set(days, forKey: "HaruTrashRetentionDays")
-      trashNoteLabel.stringValue = trashRetentionDescription(for: days)
-    }
-
-    #if JOURNAL
-      @objc private func mapsChanged() {
-        let providers = ExternalMapProvider.allCases
-        let idx = mapsPopup.indexOfSelectedItem
-        guard providers.indices.contains(idx) else { return }
-        UserDefaults.standard.set(
-          providers[idx].rawValue, forKey: MapProviderAdapter.preferenceKey)
-      }
-    #endif
   }
 #else
   @MainActor

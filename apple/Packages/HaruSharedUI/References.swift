@@ -128,17 +128,36 @@ extension Library {
       hostWindow.beginSheet(sheet) { _ in }
     }
 
+    private var acceptsDrops: Bool { row.revision > 0 && !row.trashed }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-      extractDropStrings(sender).isEmpty ? [] : .link
+      acceptsDrops && !extractDropStrings(sender).isEmpty ? .link : []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      acceptsDrops && !extractDropStrings(sender).isEmpty ? .link : []
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      acceptsDrops && !extractDropStrings(sender).isEmpty
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
       let values = extractDropStrings(sender)
-      return library.linkDropped(values, to: row)
+      return acceptsDrops && library.linkDropped(values, to: row)
     }
 
     private func extractDropStrings(_ sender: NSDraggingInfo) -> [String] {
       let pb = sender.draggingPasteboard
+      if let items = pb.pasteboardItems, !items.isEmpty {
+        guard items.count == 1, let item = items.first,
+          let type = item.availableType(from: [
+            .string, .URL, .init("public.text"), .init("public.plain-text")
+          ]),
+          let value = item.string(forType: type), !value.isEmpty
+        else { return [] }
+        return [value]
+      }
       if let str = pb.string(forType: .string), !str.isEmpty { return [str] }
       if let url = pb.string(forType: .URL), !url.isEmpty { return [url] }
       return []
@@ -351,19 +370,21 @@ extension Library {
       presenter.present(sheet, animated: true)
     }
 
+    private var acceptsDrops: Bool { row.revision > 0 && !row.trashed }
+
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
-      session.canLoadObjects(ofClass: NSString.self)
+      acceptsDrops && session.items.count == 1 && session.canLoadObjects(ofClass: NSString.self)
     }
 
     func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession)
       -> UIDropProposal
     {
-      UIDropProposal(operation: .copy)
+      UIDropProposal(operation: acceptsDrops && session.items.count == 1 ? .copy : .forbidden)
     }
 
     func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
       session.loadObjects(ofClass: NSString.self) { [weak self] items in
-        guard let self, let text = items.first as? String else { return }
+        guard let self, let text = items.first as? String, self.acceptsDrops else { return }
         DispatchQueue.main.async {
           _ = self.library.linkDropped([text], to: self.row)
         }

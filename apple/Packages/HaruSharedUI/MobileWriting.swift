@@ -756,7 +756,8 @@
         let offset = view.moveOffset, offset < logicalLength,
         let block = BlockDropResolver.structuralBlock(
           at: offset,
-          in: view.textStorage, logicalLength: logicalLength, isEditable: true)
+          in: view.textStorage, logicalLength: logicalLength, isEditable: true,
+          projectionIndex: view.projection.session.projection)
       else { return [] }
       let context = GutterDragContext(view: view, session: self, source: block)
       view.draggingBlock = true
@@ -884,7 +885,9 @@
     func moveStructuralBlock(at offset: Int, direction: Int, in view: UITextView) -> Bool {
       let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
       guard offset >= 0, offset < logicalLength,
-        let block = BlockDropResolver.structuralBlock(at: offset, in: view.textStorage, logicalLength: logicalLength)
+        let block = BlockDropResolver.structuralBlock(
+          at: offset, in: view.textStorage, logicalLength: logicalLength,
+          projectionIndex: (view as? BodyTextView)?.projection.session.projection)
       else { return false }
       return structuralMenuMove(block, direction: direction, in: view)()
     }
@@ -902,6 +905,24 @@
     @Published var insertingLink = false
     var linkSelection: NSRange?
     var linkBody: String?
+    #if NOTES
+      var extractSelection: ((NSRange) -> Void)?
+    #endif
+
+    func pastePlainText() {
+      guard let view, view.isEditable, view.markedTextRange == nil, !applying,
+        let plain = UIPasteboard.general.string
+      else { return }
+      suggestions.dismiss()
+      let range = view.selectedRange
+      let part: NSAttributedString
+      if source {
+        part = NSAttributedString(string: plain, attributes: view.typingAttributes)
+      } else {
+        part = EditorPaste.literal(plain, in: view.textStorage, selection: range)
+      }
+      replaceRich(view, range, part, origin: .paste, intent: .paste, policy: .isolate)
+    }
     func perform(_ action: WritingAction) {
       guard let view, view.markedTextRange == nil, view.isEditable, !source else { return }
       if action.command == "insert" {
@@ -1087,22 +1108,16 @@
       _ view: UITextView,
       newParagraph: Bool = true,
       overrideSource: String? = nil,
+      resolvedBlock: NSRange? = nil,
+      resolvedLanguage: String? = nil,
       bodyAttributes: [NSAttributedString.Key: Any]
     ) -> Bool {
       let storage = view.textStorage
       let limit = HaruBlockSentinel.logicalLength(of: storage)
       guard limit > 0 else { return false }
-      let caret = min(view.selectedRange.location, limit)
       let ns = storage.mutableString
-      let probe = caret == limit
-        ? limit - 1
-        : ns.lineRange(for: NSRange(location: caret, length: 0)).location
-      guard probe < limit else { return false }
-      for kind in ["fence", "quote"] {
-        guard let value = storage.attribute(RichRun.key(kind), at: probe, effectiveRange: nil) as? String,
-          let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
-          storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
-        else { continue }
+
+      func performExit(block: NSRange, value: String) -> Bool {
         if value == "mermaid-source" || value == "latex-source" {
           var source = overrideSource ?? ns.substring(with: block)
           if overrideSource == nil, source.hasSuffix("\n") { source.removeLast() }
@@ -1124,6 +1139,25 @@
         else { applyReplacement(view, patch) }
         view.typingAttributes = bodyAttributes
         return true
+      }
+
+      if let block = resolvedBlock, let language = resolvedLanguage,
+        block.location >= 0, NSMaxRange(block) <= limit
+      {
+        return performExit(block: block, value: language)
+      }
+
+      let caret = min(view.selectedRange.location, limit)
+      let probe = caret == limit
+        ? limit - 1
+        : ns.lineRange(for: NSRange(location: caret, length: 0)).location
+      guard probe < limit else { return false }
+      for kind in ["fence", "quote"] {
+        guard let value = storage.attribute(RichRun.key(kind), at: probe, effectiveRange: nil) as? String,
+          let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
+          storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
+        else { continue }
+        return performExit(block: block, value: value)
       }
       return false
     }
@@ -1575,14 +1609,36 @@
       guard !source, textView.isEditable, textView.markedTextRange == nil else {
         return UIMenu(children: suggestedActions)
       }
+      var actions = suggestedActions
+      if range.length > 0 {
+        actions.append(UIAction(
+          title: String(localized: "Convert selection to Unicode math"),
+          image: UIImage(systemName: "function")
+        ) { [weak textView, weak self] _ in
+          guard let textView, let self else { return }
+          textView.selectedRange = range
+          _ = self.edit("notation")
+        })
+        #if NOTES
+          if let extract = extractSelection {
+            actions.append(UIAction(
+              title: String(localized: "Extract selection into a note"),
+              image: UIImage(systemName: "arrow.up.right.square")
+            ) { [weak textView] _ in
+              if let textView { textView.selectedRange = range }
+              extract(range)
+            })
+          }
+        #endif
+      }
       let storage = textView.textStorage
       let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
       guard range.location >= 0, range.location < logicalLength,
         let block = BlockDropResolver.structuralBlock(
-          at: range.location, in: storage, logicalLength: logicalLength),
+          at: range.location, in: storage, logicalLength: logicalLength,
+          projectionIndex: (textView as? BodyTextView)?.projection.session.projection),
         NSMaxRange(range) <= NSMaxRange(block.moveRange)
-      else { return UIMenu(children: suggestedActions) }
-      var actions = suggestedActions
+      else { return UIMenu(children: actions) }
       for direction in [-1, 1] {
         guard BlockDropResolver.adjacentMoveDestination(
           for: block, direction: direction, in: storage, logicalLength: logicalLength) != nil else { continue }
@@ -1754,57 +1810,77 @@
         }
         return false
       }
-      if text == "\n" && range == view.selectedRange && suggestions.handle(.accept) { return false }
-      if (text == "\n" && range == view.selectedRange) ||
-        (text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location) {
-        let logicalLen = HaruBlockSentinel.logicalLength(of: view.textStorage)
+      if text == "\n" && range == view.selectedRange {
         let base = (view as? BodyTextView)?.writingFont ?? .preferredFont(forTextStyle: .body)
         let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
-        let patch = !text.isEmpty
-          ? BlockCommands.calloutReturn(in: view.textStorage, logicalLength: logicalLen, selection: view.selectedRange, bodyAttributes: bodyAttrs)
-          : BlockCommands.containerBackspace(in: view.textStorage, logicalLength: logicalLen, selection: view.selectedRange, bodyAttributes: bodyAttrs)
-        if let patch {
-          applyReplacement(view, patch)
-          view.typingAttributes.removeValue(forKey: RichRun.key("quote"))
-          view.typingAttributes.removeValue(forKey: RichRun.key("fence"))
+        let routed = EditorCommandRouter.route(
+          .return,
+          in: view.textStorage,
+          selection: range,
+          isEditable: view.isEditable,
+          hasMarkedText: view.markedTextRange != nil,
+          sourceMode: source,
+          projection: (view as? BodyTextView)?.projection,
+          bodyAttributes: bodyAttrs,
+          codeAttributes: {
+            codeTypingAttributes(in: view.textStorage, at: range.location, language: $0, base: base)
+          },
+          acceptSuggestion: { suggestions.handle(.accept) }
+        )
+        if routed.outcome != .nativeFallback {
+          if let action = routed.action {
+            switch action {
+            case .replace(let patch):
+              applyReplacement(view, patch)
+              sanitizeTypingAttributes(in: view)
+            case .exitSource(let block, let language, let trimmedSource):
+              _ = exitEditingBlock(
+                view,
+                newParagraph: true,
+                overrideSource: trimmedSource,
+                resolvedBlock: block,
+                resolvedLanguage: language,
+                bodyAttributes: bodyAttrs
+              )
+            case .selectBlock(let blockRange):
+              view.selectedRange = blockRange
+            }
+          }
           return false
         }
       }
-      if text == "\n" {
+      if text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location {
         let base = (view as? BodyTextView)?.writingFont ?? .preferredFont(forTextStyle: .body)
         let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
-        if let action = EditorKeyboard.codeReturnAction(
+        let routed = EditorCommandRouter.route(
+          .backspace,
           in: view.textStorage,
-          selection: range,
-          allowExit: true,
-          attributes: {
-            codeTypingAttributes(
-              in: view.textStorage, at: range.location, language: $0, base: base)
-          },
-          bodyAttributes: bodyAttrs
-        ) {
-          switch action {
-          case .replace(let patch):
-            applyReplacement(view, patch)
-            if patch.content.length > 0,
-              patch.content.attribute(RichRun.key("fence"), at: 0, effectiveRange: nil) == nil
-            {
-              view.typingAttributes = bodyAttrs
+          selection: view.selectedRange,
+          isEditable: view.isEditable,
+          hasMarkedText: view.markedTextRange != nil,
+          sourceMode: source,
+          projection: (view as? BodyTextView)?.projection,
+          bodyAttributes: bodyAttrs,
+          codeAttributes: {
+            codeTypingAttributes(in: view.textStorage, at: view.selectedRange.location, language: $0, base: base)
+          }
+        )
+        if routed.outcome != .nativeFallback {
+          if let action = routed.action {
+            switch action {
+            case .replace(let patch):
+              applyReplacement(view, patch)
+              sanitizeTypingAttributes(in: view)
+            case .selectBlock(let blockRange):
+              view.selectedRange = blockRange
+            case .exitSource:
+              break
             }
-          case .exitSource(_, _, let trimmedSource):
-            _ = exitEditingBlock(
-              view, newParagraph: true, overrideSource: trimmedSource, bodyAttributes: bodyAttrs)
           }
           return false
         }
       }
       let multiCharacter = text.utf16.count > 1
-      if text == "\n", view.isEditable, let body = view as? BodyTextView,
-        let patch = ListProjection.returnKey(in: view.textStorage, selection: range, projection: body.projection) {
-        applyReplacement(view, patch)
-        sanitizeTypingAttributes(in: view)
-        return false
-      }
       let previous = transactions.generation
       if Formatting.input(text, in: view.textStorage, target: range, projection: (view as? BodyTextView)?.projection,
         typingAttributes: view.typingAttributes,
@@ -2107,6 +2183,9 @@
         session?.embedInitialQuery = ""
         session?.embeddingKind = kind
       }
+      #if NOTES
+        session.extractSelection = { [weak self] range in self?.extractSelection(range) }
+      #endif
       view.addInteraction(UIDropInteraction(delegate: self))
     }
 
@@ -2136,6 +2215,14 @@
         refresh()
       }
     }
+
+    #if NOTES
+      private func extractSelection(_ range: NSRange) {
+        guard let owner = (library as Any) as? Notebook, let note = owner.item(record),
+          note.revision > 0, !note.trashed, range.length > 0 else { return }
+        owner.extract(note, selection: range)
+      }
+    #endif
 
     private func refresh() {
       guard let current = library.item(record) else { return }
@@ -2309,49 +2396,111 @@
     private func writingActions() -> [UIMenuElement] {
       let session = self.session
       let library = self.library
-      let row = self.row
-      func command(_ title: String, _ symbol: String?, _ perform: @escaping () -> Void) -> UIAction {
-        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }) { _ in perform() }
+      let row = library.item(self.row.id) ?? self.row
+      let selection = session.view?.selectedRange ?? NSRange(location: 0, length: 0)
+      let body = session.view?.text ?? row.body
+      let hasSelection = selection.length > 0 && selection.location >= 0
+        && NSMaxRange(selection) <= ((session.view?.text ?? body) as NSString).length
+      func command(_ title: String, _ symbol: String?, enabled: Bool = true,
+        _ perform: @escaping () -> Void) -> UIAction {
+        let action = UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }) { _ in
+          perform()
+        }
+        if !enabled { action.attributes.insert(.disabled) }
+        return action
       }
       func action(_ item: WritingAction) -> UIAction {
         command(item.title, item.symbol) { session.perform(item) }
       }
       var groups = [UIMenuElement]()
       if !session.source {
-        groups.append(submenu("Text styles", symbol: "textformat",
+        groups.append(submenu(String(localized: "Text styles"), symbol: "textformat",
           children: WritingAction.inline.map(action)))
-        groups.append(submenu("Highlight color", symbol: "highlighter",
+        groups.append(submenu(String(localized: "Highlight color"), symbol: "highlighter",
           children: WritingAction.colors.map(action)))
         var paragraphs = (WritingAction.paragraphs + WritingAction.lists).map(action)
-        paragraphs.append(command("Indent", "increase.indent") { session.edit("indent") })
-        paragraphs.append(command("Outdent", "decrease.indent") { session.edit("outdent") })
-        groups.append(submenu("Paragraph", symbol: "paragraph", children: paragraphs))
+        paragraphs.append(command(String(localized: "Indent"), "increase.indent") {
+          _ = session.edit("indent")
+        })
+        paragraphs.append(command(String(localized: "Outdent"), "decrease.indent") {
+          _ = session.edit("outdent")
+        })
+        groups.append(submenu(String(localized: "Paragraph"), symbol: "paragraph", children: paragraphs))
       }
-      var insert: [UIMenuElement] = [command("Copy paragraph link", "link") {
-        guard row.revision > 0, !row.trashed,
-          session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-            copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
-          library.error = "Place the caret in one saved text paragraph and finish composing."
-          return
-        }
-      }]
+      var insert: [UIMenuElement] = [
+        command(String(localized: "Copy paragraph link"), "link") {
+          guard row.revision > 0, !row.trashed,
+            session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+              copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 })
+          else {
+            library.error = String(localized: "Place the caret in one saved text paragraph and finish composing.")
+            return
+          }
+        },
+      ]
       insert += WritingAction.blocks.map(action)
-      for name in ["row", "column", "footnote", "formula"] {
-        insert.append(command(name.capitalized, nil) { session.edit(name) })
-      }
+      insert.append(command(String(localized: "Add row"), "plus.rectangle.on.rectangle") {
+        _ = session.edit("row")
+      })
+      insert.append(command(String(localized: "Add column"), "plus.rectangle.split.3x1") {
+        _ = session.edit("column")
+      })
+      insert.append(command(String(localized: "Insert footnote"), "text.append") {
+        _ = session.edit("footnote")
+      })
+      insert.append(command(String(localized: "Insert display equation"), "function") {
+        _ = session.edit("formula")
+      })
       var templates = library.catalog.groups(.template).map { item in
-        command(item.name, nil) { session.edit("template", label: item.body) }
+        command(item.name, "doc.on.doc") { _ = session.edit("template", label: item.body) }
       }
-      templates.append(command("Manage templates", nil) { library.managing = .template })
-      insert.append(submenu("Templates", children: templates))
-      groups.append(submenu("Insert", symbol: "plus", children: insert))
-      if row.body.contains("#") {
-        let outline = Storage.outline(row.body).map { heading in
-          command(heading.title, nil) { session.jump(heading.offset) }
+      templates.append(command(String(localized: "Manage templates…"), "gearshape") {
+        library.managing = .template
+      })
+      insert.append(submenu(String(localized: "Templates"), symbol: "doc.on.doc", children: templates))
+      groups.append(submenu(String(localized: "Insert"), symbol: "plus", children: insert))
+      var editor: [UIMenuElement] = [
+        command(String(localized: "Convert selection to Unicode math"), "function",
+          enabled: hasSelection && !session.source) {
+            _ = session.edit("notation")
+          },
+        command(String(localized: "Embed note…"), "doc.text", enabled: !session.source) {
+          let text = (session.view?.text ?? "") as NSString
+          let selected = selection.length > 0 && NSMaxRange(selection) <= text.length
+            ? text.substring(with: selection).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+          session.embedRange = selection
+          session.embedInitialQuery = String(selected.prefix(180))
+          session.embeddingKind = .notes
+        },
+      ]
+      #if NOTES
+        let canExtract = hasSelection && !session.source
+          && row.revision > 0 && !row.trashed && (library as Any) is Notebook
+        editor.append(command(String(localized: "Extract selection into a note"),
+          "arrow.up.right.square", enabled: canExtract) {
+            session.extractSelection?(selection)
+          })
+      #endif
+      editor.append(command(String(localized: "Toggle Markdown source"),
+        "chevron.left.forwardslash.chevron.right") {
+          session.source.toggle()
+        })
+      editor.append(command(String(localized: "Paste plain text"), "doc.on.clipboard",
+        enabled: UIPasteboard.general.string != nil) {
+          session.pastePlainText()
+        })
+      groups.append(submenu(String(localized: "Editor"), symbol: "doc.text", children: editor))
+      if body.contains("#") {
+        let outline = Storage.outline(body).map { heading in
+          command(String(repeating: "  ", count: max(0, heading.level - 1)) + heading.title,
+            heading.level == 1 ? "textformat.size" : "textformat") {
+              session.jump(heading.offset)
+            }
         }
-        if !outline.isEmpty { groups.append(submenu("Outline", children: outline)) }
+        if !outline.isEmpty { groups.append(submenu(String(localized: "Outline"),
+          symbol: "list.bullet.indent", children: outline)) }
       }
-      groups.append(command("Find and replace", "magnifyingglass") {
+      groups.append(command(String(localized: "Find and replace"), "magnifyingglass") {
         session.view?.findInteraction?.presentFindNavigator(showingReplace: true)
       })
       return groups

@@ -1349,6 +1349,15 @@
       completer.resultTypes = [.pointOfInterest, .address]
     }
 
+    func cancel() {
+      completer.cancel()
+      if !query.isEmpty {
+        query = ""
+      } else if !completions.isEmpty {
+        completions = []
+      }
+    }
+
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
       let fragment = completer.queryFragment
       let results = Array(completer.results.prefix(6))
@@ -1748,7 +1757,9 @@
       override func viewWillDisappear() {
         super.viewWillDisappear()
         resolution?.cancel()
+        resolution = nil
         locator.cancel()
+        searcher.cancel()
       }
 
       func controlTextDidChange(_ obj: Notification) {
@@ -2230,7 +2241,9 @@
       override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         resolution?.cancel()
+        resolution = nil
         locator.cancel()
+        searcher.cancel()
       }
 
       @objc private func closeSelf() { dismiss(animated: true) }

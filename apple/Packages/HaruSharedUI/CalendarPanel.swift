@@ -92,6 +92,7 @@ struct CalendarDayIndex {
   private let touchSize: CGFloat = 44
   private var rootView: UIView { view }
   private weak var presentedDraftController: UIViewController?
+  private weak var presentedDatePickerController: UIViewController?
   #else
   private let touchSize: CGFloat = 28
   private var rootView: NSView { self }
@@ -106,8 +107,16 @@ struct CalendarDayIndex {
   private let contentContainer = CalendarFlippedSurface(frame: .zero)
   private var cancellables = Set<AnyCancellable>()
   private var renderQueued = false
+  private var headerDirty = true
   private var rendering = false
+  #if os(macOS) && HARU_BENCH
+    private weak var probeScheduleHeader: NSView?
+    private weak var probeTodayButton: NSView?
+    private weak var probeAllDay: NSView?
+  #endif
   private var lastWidth: CGFloat = 0
+  private var landingIDs = Set<String>()
+  private var landingReturning = Set<String>()
 
   init(w: TaskList, calendar: AppleCalendar, embedded: Bool = false, accessory: Bool = false) {
     self.w = w
@@ -149,13 +158,15 @@ struct CalendarDayIndex {
     scheduleRender()
   }
 
-  override func layout() {
+    override func layout() {
     super.layout()
     if abs(bounds.width - lastWidth) > 0.5 || contentContainer.subviews.isEmpty {
       lastWidth = bounds.width
+      headerDirty = true
       render()
     } else {
       layoutMainContainers()
+      recordSidebarProbes()
     }
   }
   #else
@@ -185,13 +196,15 @@ struct CalendarDayIndex {
     }
   }
 
-  override func viewDidLayoutSubviews() {
+    override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
     if abs(view.bounds.width - lastWidth) > 0.5 || contentContainer.subviews.isEmpty {
       lastWidth = view.bounds.width
+      headerDirty = true
       render()
     } else {
       layoutMainContainers()
+      recordSidebarProbes()
     }
   }
   #endif
@@ -221,14 +234,22 @@ struct CalendarDayIndex {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         guard let self else { return }
-        #if os(macOS)
-        if !self.accessory && self.lastPersistedSpan != self.calendar.span {
-          self.lastPersistedSpan = self.calendar.span
-          self.w.views.write(self.calendar.span.rawValue, to: "calendar.span", afterUpdate: true)
-        }
-        #endif
         self.scheduleRender()
         DispatchQueue.main.async { [weak self] in self?.syncDraftSheet() }
+      }
+      .store(in: &cancellables)
+
+    calendar.$span
+      .dropFirst()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] span in
+        guard let self else { return }
+        #if os(macOS)
+        if !self.accessory && self.lastPersistedSpan != span {
+          self.lastPersistedSpan = span
+          self.w.views.write(span.rawValue, to: "calendar.span", afterUpdate: true)
+        }
+        #endif
       }
       .store(in: &cancellables)
 
@@ -236,20 +257,44 @@ struct CalendarDayIndex {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         guard let self else { return }
-        self.liftedIDs = self.dragCoordinator.suppressedSourceTaskIDs(in: self.dragScope)
-        self.timedTaskIDs = self.dragCoordinator.activeTaskIDs
-        self.movingEvent = self.dragCoordinator.activeEventPayload
-        self.movingHabit = self.dragCoordinator.activeHabitID
-        let next = self.dragCoordinator.proposal(for: self.dragScope)
-        if case .timeBlockPreview = next { self.timePreview = next }
-        else { self.timePreview = .none }
-        self.scheduleRender()
+        let nextLifted = self.dragCoordinator.suppressedSourceTaskIDs(in: self.dragScope)
+        let nextTimed = self.dragCoordinator.activeTaskIDs
+        let nextMovingEvent = self.dragCoordinator.activeEventPayload
+        let nextMovingHabit = self.dragCoordinator.activeHabitID
+        let proposal = self.dragCoordinator.proposal(for: self.dragScope)
+        let nextPreview: DropProposal
+        if case .timeBlockPreview = proposal { nextPreview = proposal }
+        else { nextPreview = .none }
+
+        let selectionChanged = nextLifted != self.liftedIDs
+          || nextTimed != self.timedTaskIDs
+          || nextMovingEvent != self.movingEvent
+          || nextMovingHabit != self.movingHabit
+        let tracksPointerPreview = !nextTimed.isEmpty || nextMovingEvent != nil || nextMovingHabit != nil
+        let previewChanged = tracksPointerPreview && nextPreview != self.timePreview
+
+        self.liftedIDs = nextLifted
+        self.timedTaskIDs = nextTimed
+        self.movingEvent = nextMovingEvent
+        self.movingHabit = nextMovingHabit
+        self.timePreview = nextPreview
+        // Pointer-only proposal updates over an inactive surface never need a calendar rebuild.
+        guard selectionChanged || previewChanged else { return }
+        self.scheduleRender(header: false)
       }
       .store(in: &cancellables)
 
     LandingVisibility.shared.objectWillChange
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in self?.scheduleRender() }
+      .sink { [weak self] _ in
+        guard let self else { return }
+        let ids = LandingVisibility.shared.ids
+        let returning = LandingVisibility.shared.returning
+        guard ids != self.landingIDs || returning != self.landingReturning else { return }
+        self.landingIDs = ids
+        self.landingReturning = returning
+        self.scheduleRender(header: false)
+      }
       .store(in: &cancellables)
 
     #if os(macOS)
@@ -263,7 +308,8 @@ struct CalendarDayIndex {
     #endif
   }
 
-  private func scheduleRender() {
+  private func scheduleRender(header: Bool = true) {
+    if header { headerDirty = true }
     guard !renderQueued else { return }
     renderQueued = true
     DispatchQueue.main.async { [weak self] in
@@ -507,9 +553,12 @@ struct CalendarDayIndex {
     let innerWidth = max(1, bounds.width - padLeft - padRight)
     let wide = innerWidth >= 540
 
-    // 1. Rebuild Header
-    headerContainer.subviews.forEach { $0.removeFromSuperview() }
-    headerHeight = buildHeader(width: innerWidth, tasks: tasks)
+    // 1. Rebuild Header when structure changed (drag updates only rebuild the body)
+    if headerDirty {
+      headerContainer.subviews.forEach { $0.removeFromSuperview() }
+      headerHeight = buildHeader(width: innerWidth, tasks: tasks)
+      headerDirty = false
+    }
 
     // 2. Layout containers before populating viewport
     layoutMainContainers()
@@ -543,7 +592,25 @@ struct CalendarDayIndex {
 
     contentContainer.frame = CGRect(x: 0, y: 0, width: bodyWidth, height: contentHeight + 12)
     viewport.setDocumentHeight(contentHeight + 12)
+    recordSidebarProbes()
   }
+
+  #if os(macOS) && HARU_BENCH
+    private func recordSidebarProbes() {
+      guard accessory, let content = window?.contentView else { return }
+      if let view = probeScheduleHeader {
+        SidebarLayoutProbe.frames["schedule"] = view.convert(view.bounds, to: content)
+      }
+      if let view = probeTodayButton {
+        SidebarLayoutProbe.frames["today"] = view.convert(view.bounds, to: content)
+      }
+      if let view = probeAllDay {
+        SidebarLayoutProbe.frames["allDay"] = view.convert(view.bounds, to: content)
+      }
+    }
+  #else
+    private func recordSidebarProbes() {}
+  #endif
 
   // MARK: - Header Construction
 
@@ -563,6 +630,9 @@ struct CalendarDayIndex {
       let bar = buildAccessoryControls(width: width)
       bar.frame = CGRect(x: 0, y: y, width: width, height: Metrics.headerHeight)
       headerContainer.addSubview(bar)
+      #if os(macOS) && HARU_BENCH
+        probeScheduleHeader = bar
+      #endif
       y += Metrics.headerHeight + Metrics.sectionSpacing
 
       let strip = buildWeekStrip(width: width)
@@ -610,6 +680,9 @@ struct CalendarDayIndex {
     let todayBtn = CalendarCommandButton(String(localized: "Today")) { [weak self] in
       self?.calendar.date = Date()
     }
+    #if os(macOS) && HARU_BENCH
+      probeTodayButton = todayBtn
+    #endif
     todayBtn.label(String(localized: "Today"), tint: current ? HaruColors.textTertiary : HaruColors.textPrimary)
     todayBtn.isEnabled = !current
     applyPillBackground(todayBtn, color: HaruColors.primaryTone(opacity: current ? 0.04 : 0.07), radius: h / 2)
@@ -619,6 +692,7 @@ struct CalendarDayIndex {
       self.presentDatePicker(from: row)
     }
     dateBtn.label(headerDateLabel, tint: HaruColors.textPrimary)
+    configureDateButton(dateBtn, title: headerDateLabel)
 
     var right = width
     nextBtn.frame = CGRect(x: right - h, y: y, width: h, height: h)
@@ -661,7 +735,8 @@ struct CalendarDayIndex {
         radius: circleSize / 2
       )
       let dayNum = makeLabel(day.formatted(.dateTime.day()), font: .monospacedDigitSystemFont(ofSize: 13, weight: selected || today ? .semibold : .regular), color: HaruColors.textPrimary, align: .center)
-      dayNum.frame = badge.bounds
+      let numH = ceil(dayNum.intrinsicContentSize.height)
+      dayNum.frame = CGRect(x: 0, y: floor((circleSize - numH) / 2), width: circleSize, height: numH)
       badge.addSubview(dayNum)
       cell.addSubview(badge)
 
@@ -690,6 +765,7 @@ struct CalendarDayIndex {
       self.presentDatePicker(from: container)
     }
     dateBtn.label(headerDateLabel, tint: HaruColors.textPrimary)
+    configureDateButton(dateBtn, title: headerDateLabel)
 
     let scaleBtn = makeScalePicker()
 
@@ -876,40 +952,79 @@ struct CalendarDayIndex {
   }
   #endif
 
-  private func presentDatePicker(from source: ScheduleSurface) {
-    let picker = HaruEmbeddedCalendar(selection: calendar.date) { [weak self] picked in
-      self?.calendar.date = picked
-      #if os(macOS)
-      self?.activePopover?.close()
-      self?.activePopover = nil
-      #else
-      self?.presentedViewController?.dismiss(animated: true)
-      #endif
-    }
+  private func configureDateButton(_ button: CalendarCommandButton, title: String) {
     #if os(macOS)
+    button.toolTip = nil
+    button.setAccessibilityLabel(String(localized: "Jump to date"))
+    button.setAccessibilityValue(title)
+    #else
+    button.accessibilityLabel = String(localized: "Jump to date")
+    button.accessibilityValue = title
+    #endif
+  }
+
+  private func setButtonHelp(_ button: CalendarCommandButton, _ help: String) {
+    #if os(macOS)
+    button.toolTip = nil
+    button.setAccessibilityHelp(help)
+    #else
+    button.accessibilityHint = help
+    #endif
+  }
+
+  private func presentDatePicker(from source: ScheduleSurface) {
+    let content = HaruDatePickerContent(
+      selectedDate: calendar.date,
+      configuration: .calendarNavigation,
+      calendar: .current,
+      referenceDate: Date(),
+      onDismiss: { [weak self] in self?.dismissDatePicker() },
+      onSelect: { [weak self] picked in self?.calendar.date = picked }
+    )
+    #if os(macOS)
+    let width = HaruCalendarMetrics.popoverWidth
+    let size = content.preferredSize(width: width)
+    content.frame = CGRect(origin: .zero, size: size)
     let vc = NSViewController()
-    let size = picker.intrinsicContentSize
-    picker.frame = CGRect(x: 10, y: 10, width: size.width, height: size.height)
-    let host = CalendarFlippedSurface(frame: CGRect(x: 0, y: 0, width: size.width + 20, height: size.height + 20))
-    host.addSubview(picker)
-    vc.view = host
-    vc.preferredContentSize = host.frame.size
+    vc.view = content
+    vc.preferredContentSize = size
     let popover = NSPopover()
     popover.behavior = .transient
     popover.contentViewController = vc
+    popover.contentSize = size
+    content.onPreferredSizeChange = { [weak vc, weak popover] newSize in
+      vc?.preferredContentSize = newSize
+      popover?.contentSize = newSize
+    }
+    activePopover?.close()
     popover.show(relativeTo: source.bounds, of: source, preferredEdge: .maxY)
     activePopover = popover
     #else
+    let width = max(HaruCalendarMetrics.popoverWidth, min(340, view.bounds.width - 32))
+    let size = content.preferredSize(width: width)
+    content.frame = CGRect(origin: .zero, size: size)
     let vc = UIViewController()
-    let size = picker.intrinsicContentSize
+    vc.view = content
     vc.view.backgroundColor = HaruColors.surfacePopover
-    picker.frame = CGRect(x: 12, y: 12, width: size.width, height: size.height)
-    vc.view.addSubview(picker)
-    vc.preferredContentSize = CGSize(width: size.width + 24, height: size.height + 24)
+    vc.preferredContentSize = size
+    content.onPreferredSizeChange = { [weak vc] newSize in vc?.preferredContentSize = newSize }
     vc.modalPresentationStyle = .popover
     vc.popoverPresentationController?.sourceView = source
     vc.popoverPresentationController?.sourceRect = source.bounds
+    presentedDatePickerController?.dismiss(animated: false)
+    presentedDatePickerController = vc
     present(vc, animated: true)
+    #endif
+  }
+
+  private func dismissDatePicker() {
+    #if os(macOS)
+    activePopover?.close()
+    activePopover = nil
+    #else
+    let controller = presentedDatePickerController
+    presentedDatePickerController = nil
+    controller?.dismiss(animated: true)
     #endif
   }
 
@@ -940,10 +1055,12 @@ struct CalendarDayIndex {
       var y: CGFloat = 6
 
       if let reveal = selectedTaskOutOfRangeDate {
-        let revealBtn = CalendarCommandButton("Reveal \(reveal.formatted(.dateTime.month(.abbreviated).day()))") { [weak self] in
+        let revealTitle = String(localized: "Reveal \(reveal.formatted(.dateTime.month(.abbreviated).day()))")
+        let revealBtn = CalendarCommandButton(revealTitle) { [weak self] in
           self?.calendar.date = reveal
         }
-        revealBtn.label("Reveal \(reveal.formatted(.dateTime.month(.abbreviated).day()))", tint: Kind.tasks.tint)
+        revealBtn.label(revealTitle, tint: Kind.tasks.tint)
+        setButtonHelp(revealBtn, String(localized: "Jump calendar to this task's scheduled date"))
         revealBtn.frame = CGRect(x: 8, y: y, width: min(width - 16, 180), height: 20)
         strip.addSubview(revealBtn)
         y += 24
@@ -962,7 +1079,7 @@ struct CalendarDayIndex {
       }
 
       if !plannedOnViewed && task.completed == nil && task.canceled == nil {
-        let title = "Due \(calendar.date.formatted(.dateTime.month(.abbreviated).day()))"
+        let title = String(localized: "Due \(calendar.date.formatted(.dateTime.month(.abbreviated).day()))")
         let dueBtn = CalendarCommandButton(title) { [weak self] in
           guard let self else { return }
           _ = self.w.change([task], "schedule", .taskDate(task.taskDate?.onDay(self.calendar.date) ?? TaskDate(self.calendar.date)))
@@ -975,11 +1092,12 @@ struct CalendarDayIndex {
       }
 
       if task.taskDate == nil, task.completed == nil, task.canceled == nil, let slot = availableSlot(for: task) {
-        let title = "Book \(slot.start.formatted(date: .omitted, time: .shortened))"
+        let title = String(localized: "Book \(slot.start.formatted(date: .omitted, time: .shortened))")
         let bookBtn = CalendarCommandButton(title) { [weak self] in
           _ = self?.w.change([task], "schedule", .taskDate(slot))
         }
         bookBtn.label(title, tint: Kind.tasks.tint)
+        setButtonHelp(bookBtn, slot.label)
         let bw = ceil(bookBtn.intrinsicContentSize.width) + 10
         bookBtn.frame = CGRect(x: right - bw, y: y, width: bw, height: 22)
         strip.addSubview(bookBtn)
@@ -1003,7 +1121,7 @@ struct CalendarDayIndex {
           && $0.collectionID == project.id && ($0.scheduledStart != nil || $0.date != nil)
       }.count
       let strip = CalendarFlippedSurface(frame: CGRect(x: 0, y: 0, width: width, height: 24))
-      let countLbl = makeLabel("\(count) scheduled", font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular), color: HaruColors.textTertiary, align: .right)
+      let countLbl = makeLabel(String(localized: "\(count) scheduled"), font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular), color: HaruColors.textTertiary, align: .right)
       let cw = ceil(countLbl.intrinsicContentSize.width) + 4
       countLbl.frame = CGRect(x: width - cw - 4, y: 3, width: cw, height: 18)
       let nameLbl = makeLabel(project.name, font: .systemFont(ofSize: 11.5, weight: .medium), color: HaruColors.textSecondary)
@@ -1154,7 +1272,7 @@ struct CalendarDayIndex {
         font: .systemFont(ofSize: 12, weight: isSelectedMonth || isCurrentMonth || hasSelectedTask ? .semibold : .medium),
         color: isCurrentMonth || hasSelectedTask ? Kind.tasks.tint : HaruColors.textPrimary
       )
-      let countText = taskCount == 0 ? "—" : "\(taskCount) \(taskCount == 1 ? "task" : "tasks")"
+      let countText = taskCount == 0 ? "—" : String(localized: "\(taskCount) tasks")
       let countLbl = self.makeLabel(
         countText,
         font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
@@ -1208,7 +1326,7 @@ struct CalendarDayIndex {
           items: [CalendarButtons.Item(
             title: day.formatted(.dateTime.day()),
             label: title,
-            value: busy ? "Has events" : "No events",
+            value: busy ? String(localized: "Has events") : String(localized: "No events"),
             selected: selected,
             current: isToday,
             focused: isTargeted || (matchesTask && !selected),
@@ -1322,10 +1440,12 @@ struct CalendarDayIndex {
       wkLbl.frame = CGRect(x: 7, y: cy, width: max(0, innerW - 22), height: 14)
       let dayLbl = makeLabel(day.formatted(.dateTime.day()), font: .monospacedDigitSystemFont(ofSize: 15, weight: isToday ? .bold : .medium), color: isToday ? Kind.tasks.tint : HaruColors.textPrimary)
       dayLbl.frame = CGRect(x: 7, y: cy + 15, width: max(0, innerW - 22), height: 18)
-      let addBtn = CalendarCommandButton("Add task on \(day.formatted(date: .abbreviated, time: .omitted))", symbol: "plus") { [weak self] in
+      let addTitle = String(localized: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))")
+      let addBtn = CalendarCommandButton(addTitle, symbol: "plus") { [weak self] in
         self?.w.openCalendarComposer(date: day)
       }
       addBtn.color(HaruColors.textSecondary)
+      setButtonHelp(addBtn, addTitle)
       addBtn.frame = CGRect(x: cardW - 27, y: cy + 6, width: 20, height: 20)
       card.addSubview(wkLbl)
       card.addSubview(dayLbl)
@@ -1611,10 +1731,12 @@ struct CalendarDayIndex {
     if showDayHeading || calendar.span == .day {
       let headH: CGFloat = 24
       var right = width
-      let addBtn = CalendarCommandButton("Add task on \(day.formatted(date: .abbreviated, time: .omitted))", symbol: "plus") { [weak self] in
+      let addTitle = String(localized: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))")
+      let addBtn = CalendarCommandButton(addTitle, symbol: "plus") { [weak self] in
         self?.w.openCalendarComposer(date: day)
       }
       addBtn.color(HaruColors.textSecondary)
+      setButtonHelp(addBtn, String(localized: "Add task on this day"))
       addBtn.frame = CGRect(x: right - 24, y: y, width: 24, height: headH)
       container.addSubview(addBtn)
       right -= 28
@@ -1628,6 +1750,7 @@ struct CalendarDayIndex {
           self?.scheduleRender()
         }
         modeBtn.color(timelineMode ? Kind.tasks.tint : HaruColors.textSecondary)
+        setButtonHelp(modeBtn, timelineMode ? String(localized: "Switch to compact agenda") : String(localized: "Switch to hourly timeline"))
         modeBtn.frame = CGRect(x: right - 24, y: y, width: 24, height: headH)
         container.addSubview(modeBtn)
         right -= 28
@@ -1833,50 +1956,65 @@ struct CalendarDayIndex {
 
   private func buildBlockLengthEditor(event: AppleCalendar.Appointment, task: Todo, width: CGFloat) -> ScheduleSurface {
     let container = CalendarFlippedSurface(frame: CGRect(x: 0, y: 0, width: width, height: 30))
-    let currentMinutes = max(5, Int(event.end.timeIntervalSince(event.start) / 60))
+    let currentMinutes = min(1440, max(1, Int(event.end.timeIntervalSince(event.start) / 60)))
     var minutes = currentMinutes
 
-    let lbl = makeLabel("\(minutes) min", font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium), color: HaruColors.textPrimary)
-    lbl.frame = CGRect(x: 0, y: 5, width: 58, height: 20)
+    let field = CalendarMinuteField(frame: .zero)
+    field.configure(minutes: currentMinutes)
+    let unit = makeLabel(String(localized: "min"), font: .systemFont(ofSize: 10.5), color: HaruColors.textTertiary)
 
-    let minusBtn = CalendarCommandButton(String(localized: "Decrease duration"), symbol: "minus") {
+    var applyBtn: CalendarCommandButton!
+    field.onValue = { text in
+      guard let value = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...1440).contains(value) else {
+        applyBtn?.isEnabled = false
+        return
+      }
+      minutes = value
+      applyBtn?.isEnabled = true
+    }
+
+    let decrement = {
       minutes = max(5, minutes - 5)
-      #if os(macOS)
-      lbl.stringValue = "\(minutes) min"
-      #else
-      lbl.text = "\(minutes) min"
-      #endif
+      field.setMinutes(minutes)
+      applyBtn?.isEnabled = true
     }
-    minusBtn.color(HaruColors.textSecondary)
-    minusBtn.frame = CGRect(x: 60, y: 3, width: 24, height: 24)
-
-    let plusBtn = CalendarCommandButton(String(localized: "Increase duration"), symbol: "plus") {
+    let increment = {
       minutes = min(1440, minutes + 5)
-      #if os(macOS)
-      lbl.stringValue = "\(minutes) min"
-      #else
-      lbl.text = "\(minutes) min"
-      #endif
+      field.setMinutes(minutes)
+      applyBtn?.isEnabled = true
     }
-    plusBtn.color(HaruColors.textSecondary)
-    plusBtn.frame = CGRect(x: 86, y: 3, width: 24, height: 24)
 
-    let applyBtn = CalendarCommandButton(String(localized: "Apply")) { [weak self] in
-      self?.calendar.resize(event, task: task, minutes: minutes)
-      self?.resizingEventID = nil
-      self?.scheduleRender()
+    let minusBtn = CalendarCommandButton(String(localized: "Decrease duration"), symbol: "minus", invoke: decrement)
+    minusBtn.color(HaruColors.textSecondary)
+    let plusBtn = CalendarCommandButton(String(localized: "Increase duration"), symbol: "plus", invoke: increment)
+    plusBtn.color(HaruColors.textSecondary)
+
+    let commitDuration = { [weak self] in
+      guard let self, (1...1440).contains(minutes) else { return }
+      self.calendar.resize(event, task: task, minutes: minutes)
+      self.resizingEventID = nil
+      self.scheduleRender()
     }
+    applyBtn = CalendarCommandButton(String(localized: "Apply"), invoke: commitDuration)
     applyBtn.label(String(localized: "Apply"), tint: Kind.tasks.tint)
-    applyBtn.frame = CGRect(x: 116, y: 3, width: 48, height: 24)
+    field.onCommit = {
+      if applyBtn.isEnabled { commitDuration() }
+    }
 
     let cancelBtn = CalendarCommandButton(String(localized: "Cancel")) { [weak self] in
       self?.resizingEventID = nil
       self?.scheduleRender()
     }
     cancelBtn.label(String(localized: "Cancel"), tint: HaruColors.textSecondary)
+
+    field.frame = CGRect(x: 0, y: 4, width: 40, height: 22)
+    unit.frame = CGRect(x: 42, y: 6, width: 18, height: 16)
+    minusBtn.frame = CGRect(x: 64, y: 3, width: 24, height: 24)
+    plusBtn.frame = CGRect(x: 88, y: 3, width: 24, height: 24)
+    applyBtn.frame = CGRect(x: 116, y: 3, width: 48, height: 24)
     cancelBtn.frame = CGRect(x: 168, y: 3, width: 52, height: 24)
 
-    for sub in [lbl, minusBtn, plusBtn, applyBtn, cancelBtn] { container.addSubview(sub) }
+    for sub in [field, unit, minusBtn, plusBtn, applyBtn!, cancelBtn] { container.addSubview(sub) }
     return container
   }
 
@@ -2035,12 +2173,14 @@ struct CalendarDayIndex {
 
       if !untimedHabits.isEmpty {
         let hv = buildHabitRows(untimedHabits, width: width)
+        if ay > 0 { ay += Metrics.rowSpacing }
         hv.frame = CGRect(x: 0, y: ay, width: width, height: hv.frame.height)
         allDayBox.addSubview(hv)
-        ay += hv.frame.height + 4
+        ay += hv.frame.height
       }
 
       for event in allDayEvents {
+        if ay > 0 { ay += Metrics.rowSpacing }
         let accent = eventColor(event)
         let pill = CalendarFlippedSurface(frame: CGRect(x: 0, y: ay, width: width, height: 22))
         applyRoundedStyle(pill, fill: accent.withAlphaComponent(0.14), stroke: nil, lineWidth: 0, radius: 5)
@@ -2053,7 +2193,7 @@ struct CalendarDayIndex {
         lbl.frame = CGRect(x: accessory ? 10 : 7, y: 3, width: max(0, width - 16), height: 16)
         pill.addSubview(lbl)
         allDayBox.addSubview(pill)
-        ay += 26
+        ay += 22
       }
 
       if accessory {
@@ -2061,6 +2201,7 @@ struct CalendarDayIndex {
           let hidden = liftedIDs.contains(task.id)
           let rv = buildDayTaskRow(task, on: day, selectedID: selectedID, width: width)
           let h = CalendarLine(style: .agenda, name: task.name).height
+          if ay > 0 { ay += Metrics.rowSpacing }
           rv.frame = CGRect(x: 0, y: ay, width: width, height: h)
           #if os(macOS)
           rv.alphaValue = hidden ? 0 : 1
@@ -2069,7 +2210,7 @@ struct CalendarDayIndex {
           rv.isUserInteractionEnabled = !hidden
           #endif
           allDayBox.addSubview(rv)
-          ay += h + Metrics.rowSpacing
+          ay += h
         }
       } else if !due.isEmpty {
         let dueRows = DueRowsView(frame: .zero)
@@ -2084,8 +2225,18 @@ struct CalendarDayIndex {
       }
 
       let finalAllDayH = accessory ? min(Metrics.allDayLimit, ay) : ay
-      allDayBox.frame = CGRect(x: 0, y: y, width: width, height: finalAllDayH)
-      container.addSubview(allDayBox)
+      if accessory {
+        allDayBox.frame = CGRect(x: 0, y: 0, width: width, height: ay)
+        let host = makeAllDayScrollHost(content: allDayBox, width: width, height: finalAllDayH)
+        host.frame = CGRect(x: 0, y: y, width: width, height: finalAllDayH)
+        container.addSubview(host)
+        #if os(macOS) && HARU_BENCH
+          probeAllDay = host
+        #endif
+      } else {
+        allDayBox.frame = CGRect(x: 0, y: y, width: width, height: finalAllDayH)
+        container.addSubview(allDayBox)
+      }
       y += finalAllDayH + (accessory ? Metrics.sectionSpacing : 8)
     }
 
@@ -2418,14 +2569,18 @@ struct CalendarDayIndex {
     let container = CalendarFlippedSurface(frame: .zero)
     var y: CGFloat = 6
 
+    let unscheduledTitle = String(localized: "Unscheduled tasks · \(tasks.count)")
     let toggle = CalendarCommandButton(
-      "Unscheduled tasks · \(tasks.count)",
+      unscheduledTitle,
       symbol: unscheduledExpanded ? "chevron.down" : "chevron.right"
     ) { [weak self] in
       self?.unscheduledExpanded.toggle()
       self?.scheduleRender()
     }
-    toggle.label("Unscheduled tasks · \(tasks.count)", tint: unscheduledDropTargeted ? Kind.tasks.tint : HaruColors.textSecondary)
+    toggle.label(unscheduledTitle, tint: unscheduledDropTargeted ? Kind.tasks.tint : HaruColors.textSecondary)
+    toggle.accessibilityHint = unscheduledExpanded
+      ? String(localized: "Hide unscheduled tasks")
+      : String(localized: "Show unscheduled tasks")
     toggle.contentHorizontalAlignment = .leading
     toggle.frame = CGRect(x: 6, y: y, width: max(0, width - 12), height: 28)
     container.addSubview(toggle)
@@ -2501,6 +2656,10 @@ struct CalendarDayIndex {
 
   // MARK: - Pending Calendar Reviews
 
+  private func changeSummary(_ fields: TaskAccess.CalendarFields) -> String {
+    "\(fields.title) · \(fields.start.formatted()) · \(fields.minutes) min"
+  }
+
   private func buildCalendarChanges(width: CGFloat) -> ScheduleSurface {
     let card = CalendarFlippedSurface(frame: .zero)
     applyRoundedStyle(card, fill: HaruColors.statusWaiting.withAlphaComponent(0.07), stroke: nil, lineWidth: 0, radius: 8)
@@ -2530,7 +2689,7 @@ struct CalendarDayIndex {
             y += wh + 4
           }
           if let proposed = review.decision.proposed, review.writable, review.decision.status != "event" {
-            let summary = "From Tasks · \(proposed.title) · \(proposed.start.formatted()) · \(proposed.minutes) min"
+            let summary = String(localized: "From Tasks · \(changeSummary(proposed))")
             let lbl = makeWrappingLabel(summary, font: HaruTypography.supporting, color: HaruColors.textSecondary)
             let lh = measureHeight(lbl, width: innerW)
             lbl.frame = CGRect(x: 10, y: y, width: innerW, height: lh)
@@ -2547,7 +2706,7 @@ struct CalendarDayIndex {
             y += 28
           }
           if review.decision.status != "task" {
-            let summary = "From Calendar · \(fields.title) · \(fields.start.formatted()) · \(fields.minutes) min"
+            let summary = String(localized: "From Calendar · \(changeSummary(fields))")
             let lbl = makeWrappingLabel(summary, font: HaruTypography.supporting, color: HaruColors.textSecondary)
             let lh = measureHeight(lbl, width: innerW)
             lbl.frame = CGRect(x: 10, y: y, width: innerW, height: lh)
@@ -2599,14 +2758,15 @@ struct CalendarDayIndex {
       }
     }
 
+    let trackedTitle = String(localized: "Tracked blocks (\(calendar.reviews.count))")
     let trackedBtn = CalendarCommandButton(
-      "Tracked blocks (\(calendar.reviews.count))",
+      trackedTitle,
       symbol: trackedBlocksExpanded ? "chevron.down" : "chevron.right"
     ) { [weak self] in
       self?.trackedBlocksExpanded.toggle()
       self?.scheduleRender()
     }
-    trackedBtn.label("Tracked blocks (\(calendar.reviews.count))", tint: HaruColors.textSecondary)
+    trackedBtn.label(trackedTitle, tint: HaruColors.textSecondary)
     trackedBtn.frame = CGRect(x: 10, y: y, width: innerW, height: 22)
     card.addSubview(trackedBtn)
     y += 26
@@ -2677,7 +2837,16 @@ struct CalendarDayIndex {
     }
 
     controller.form.label(String(localized: "Start"))
-    controller.form.date(working.start) { working.start = $0 }
+    let startPicker = HaruDatePicker(
+      label: String(localized: "Start"),
+      date: working.start,
+      includeTime: true,
+      variant: .subtle,
+      scale: .compact,
+      calendar: .current
+    ) { working.start = $0 }
+    startPicker.translatesAutoresizingMaskIntoConstraints = false
+    controller.form.append(startPicker)
 
     controller.form.label(String(localized: "Duration (minutes)"))
     controller.form.text(String(localized: "Minutes"), value: String(working.minutes)) { text in
@@ -2826,9 +2995,107 @@ struct CalendarDayIndex {
   private func applyPillBackground(_ view: ScheduleSurface, color: HaruColors.Native, radius: CGFloat) {
     applyRoundedStyle(view, fill: color, stroke: nil, lineWidth: 0, radius: radius)
   }
+
+  private func makeAllDayScrollHost(content: ScheduleSurface, width: CGFloat, height: CGFloat) -> ScheduleSurface {
+    let host = CalendarFlippedSurface(frame: CGRect(x: 0, y: 0, width: width, height: height))
+    #if os(macOS)
+    let scroll = NSScrollView(frame: host.bounds)
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
+    scroll.borderType = .noBorder
+    scroll.documentView = content
+    host.addSubview(scroll)
+    #else
+    let scroll = UIScrollView(frame: host.bounds)
+    scroll.backgroundColor = .clear
+    scroll.showsVerticalScrollIndicator = false
+    scroll.alwaysBounceVertical = content.bounds.height > height + 0.5
+    scroll.delaysContentTouches = false
+    scroll.contentSize = CGSize(width: width, height: content.bounds.height)
+    scroll.addSubview(content)
+    host.addSubview(scroll)
+    #endif
+    return host
+  }
 }
 
 // MARK: - Private Native Helpers
+
+#if os(macOS)
+private final class CalendarMinuteField: NSTextField, NSTextFieldDelegate {
+  var onValue: ((String) -> Void)?
+  var onCommit: (() -> Void)?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    isEditable = true
+    isSelectable = true
+    isBordered = true
+    bezelStyle = .roundedBezel
+    drawsBackground = true
+    font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    alignment = .right
+    textColor = HaruColors.textPrimary
+    setAccessibilityLabel(String(localized: "Duration"))
+    delegate = self
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func configure(minutes: Int) { stringValue = String(minutes) }
+  func setMinutes(_ minutes: Int) { stringValue = String(minutes) }
+
+  func controlTextDidChange(_ obj: Notification) {
+    guard (currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+    onValue?(stringValue)
+  }
+
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    guard !textView.hasMarkedText() else { return false }
+    if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+      onCommit?()
+      return true
+    }
+    return false
+  }
+}
+#else
+private final class CalendarMinuteField: UITextField, UITextFieldDelegate {
+  var onValue: ((String) -> Void)?
+  var onCommit: (() -> Void)?
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    borderStyle = .roundedRect
+    font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    textAlignment = .right
+    textColor = HaruColors.textPrimary
+    keyboardType = .numberPad
+    returnKeyType = .done
+    accessibilityLabel = String(localized: "Duration")
+    delegate = self
+    addTarget(self, action: #selector(changed), for: .editingChanged)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func configure(minutes: Int) { text = String(minutes) }
+  func setMinutes(_ minutes: Int) { text = String(minutes) }
+
+  @objc private func changed() {
+    guard markedTextRange == nil else { return }
+    onValue?(text ?? "")
+  }
+
+  func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+    guard markedTextRange == nil else { return false }
+    onCommit?()
+    return true
+  }
+}
+#endif
 
 @MainActor private final class CalendarFlippedSurface: ScheduleSurface {
   var layoutHandler: ((CalendarFlippedSurface) -> Void)?
