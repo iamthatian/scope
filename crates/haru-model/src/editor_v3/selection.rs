@@ -135,7 +135,12 @@ fn validate_text_point(point: &TextPoint, doc: &DocumentV3) -> Result<()> {
 }
 
 /// Maps `TextPoint` anchors through atomic semantic edits (V3 Section 14.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum PositionTransform {
     ReplaceText {
         node_id: NodeId,

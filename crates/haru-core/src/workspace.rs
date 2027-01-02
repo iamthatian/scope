@@ -507,6 +507,66 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
     })
 }
 
+fn slice_replacement(
+    v: &Value,
+    base_revision: u64,
+) -> Result<haru_replica::editor_session::NativeEdit> {
+    if serde_json::to_vec(&v["slice"])?.len() > haru_model::clipboard::MAX_FRAGMENT_BYTES {
+        return Err("Clipboard slice exceeds fragment size limit".into());
+    }
+    Ok(haru_replica::editor_session::NativeEdit::ReplaceSlice {
+        base_revision,
+        selection: serde_json::from_value(v["selection"].clone())?,
+        slice: serde_json::from_value(v["slice"].clone())?,
+        editable: v["editable"].as_bool().unwrap_or(false),
+        single_line: v["singleLine"].as_bool().unwrap_or(false),
+        allowed_resources: v
+            .get("allowedResources")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default(),
+        require_native_projection: v["requireNativeProjection"].as_bool().unwrap_or(false),
+    })
+}
+
+fn editor_transaction_response(edit: haru_replica::editor_session::PreparedEdit) -> Value {
+    let haru_replica::editor_session::PreparedEdit {
+        doc,
+        result,
+        before,
+        projection,
+    } = edit;
+    use haru_replica::editor_session::NodeLocation;
+    use std::collections::BTreeSet;
+    let location = |loc: NodeLocation| json!({"parentId":loc.parent,"index":loc.index});
+    let mut changed: BTreeSet<_> = result.changed_nodes.into_iter().map(|id| id.0).collect();
+    let mut removed: BTreeSet<_> = result.removed_nodes.into_iter().map(|id| id.0).collect();
+    // A step can remove an entire subtree while naming just its root. Report
+    // every displaced descendant so clients never retain orphaned endpoints.
+    let mut structural = Vec::new();
+    for change in before.changes(&doc) {
+        if change.after.is_none() {
+            removed.insert(change.node_id.0.clone());
+        } else {
+            changed.insert(change.node_id.0.clone());
+            removed.remove(change.node_id.as_str());
+        }
+        structural.push(json!({"nodeId":change.node_id,
+            "before":change.before.map(location), "after":change.after.map(location)}));
+    }
+    changed.retain(|id| !removed.contains(id));
+    let mut response = json!({"revision":result.revision,"selection":result.selection,
+        "changedNodes":changed,"removedNodes":removed,
+        "positionMap":result.position_map.transforms,"structuralChanges":structural,
+        "outline":haru_model::editor_v3::OutlineIndex::derive(&doc),"doc":doc});
+    if let Some((blocks, body)) = projection {
+        response["blocks"] = blocks;
+        response["body"] = body.into();
+    }
+    response
+}
+
 fn dispatch_editor_v3(v: &Value) -> Result<Value> {
     use haru_model::editor_v3::{
         migrate_from_v2, normalize, search, validate, DocumentV3, EditorEngine, OutlineIndex,
@@ -550,7 +610,7 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             sessions.insert(session_id, Arc::new(Mutex::new(session)));
             Ok(state)
         }
-        "sessionDispatch" => {
+        "sessionDispatch" | "sessionReplaceSlice" => {
             let session = native_editor_sessions()
                 .lock()
                 .map_err(|_| "Editor session registry unavailable")?
@@ -558,7 +618,11 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 .cloned()
                 .ok_or("Unknown editor session")?;
             let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
-            let tx: Transaction = serde_json::from_value(v["tx"].clone())?;
+            let edit = if op == "sessionReplaceSlice" {
+                slice_replacement(v, v["baseRevision"].as_u64().ok_or("Missing baseRevision")?)?
+            } else {
+                serde_json::from_value::<Transaction>(v["tx"].clone())?.into()
+            };
             let input = v
                 .get("input")
                 .cloned()
@@ -567,12 +631,40 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             let expected = v["expectedRevision"]
                 .as_u64()
                 .ok_or("Missing expectedRevision")?;
-            let (doc, result) = session.dispatch_native(expected, input, tx)?;
-            Ok(
-                json!({"sessionRevision":session.revision(), "revision":result.revision,
-                "selection":result.selection,"changedNodes":result.changed_nodes,
-                "removedNodes":result.removed_nodes,"outline":OutlineIndex::derive(&doc),"doc":doc}),
-            )
+            let expected_document = v["expectedDocumentRevision"]
+                .as_u64()
+                .ok_or("Missing expectedDocumentRevision")?;
+            let operation_id = field(v, "operationId")?;
+            let prepared =
+                session.dispatch_native(operation_id, expected, expected_document, input, edit)?;
+            let mut response = editor_transaction_response(prepared);
+            response["sessionRevision"] = session.revision().into();
+            response["operationId"] = operation_id.into();
+            Ok(response)
+        }
+        "extractSlice" => {
+            let doc = serde_json::from_value(v["doc"].clone())?;
+            let selection = serde_json::from_value(v["selection"].clone())?;
+            use haru_model::editor_v3::slice::{DocumentSlice, SliceExtraction};
+            match DocumentSlice::extract_selection(&doc, &selection)? {
+                SliceExtraction::Empty => {
+                    Ok(json!({"status":"empty","slice":null,"plainText":null}))
+                }
+                SliceExtraction::Unsupported => {
+                    Ok(json!({"status":"unsupported","slice":null,"plainText":null}))
+                }
+                SliceExtraction::Content { selection, slice } => {
+                    let plain = slice.plain_text()?;
+                    Ok(
+                        json!({"status":"content","selection":selection,"slice":slice,"plainText":plain}),
+                    )
+                }
+            }
+        }
+        "replaceSlice" => {
+            let doc = serde_json::from_value(v["doc"].clone())?;
+            let edit = slice_replacement(v, v["baseRevision"].as_u64().unwrap_or_default())?;
+            Ok(editor_transaction_response(edit.prepare(doc)?))
         }
         "sessionClose" => {
             let removed = native_editor_sessions()
@@ -697,7 +789,7 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
 }
 
 fn editor_history_state(session: &haru_replica::editor_session::EditorSession) -> Value {
-    json!({"revision":session.revision(),"undo":session.history_ids(),"redo":session.redo_history_ids(),
+    json!({"revision":session.revision(),"documentRevision":session.native_document_revision(),"undo":session.history_ids(),"redo":session.redo_history_ids(),
         "canUndo":!session.history_ids().is_empty(),"canRedo":!session.redo_history_ids().is_empty()})
 }
 
@@ -712,7 +804,7 @@ mod editor_session_dispatch_tests {
                 "p", "🌱",
             )]);
         dispatch_editor_v3(&json!({"op":"sessionOpen", "sessionId":id, "doc":source})).unwrap();
-        let request = json!({"op":"sessionDispatch","expectedRevision":0,"sessionId":id,
+        let request = json!({"op":"sessionDispatch","expectedRevision":0,"sessionId":id,"operationId":"op-1","expectedDocumentRevision":0,
             "tx":{"base_revision":0,"origin":"command","steps":[
                 {"step":"replaceText","node_id":"p","start":2,"removed_len":0,"text":"!"}],
                 "selection_before":haru_model::editor_v3::Selection::caret("p",2)}});
@@ -722,9 +814,25 @@ mod editor_session_dispatch_tests {
         let result = dispatch_editor_v3(&request).unwrap();
         assert_eq!(result["doc"]["nodes"][0]["content"]["text"], "🌱!");
         assert_eq!(result["sessionRevision"], 1);
+        assert_eq!(result["operationId"], "op-1");
+        assert_eq!(
+            result["positionMap"],
+            json!([{"kind":"replaceText","nodeId":"p","start":2,"removedLen":0,"insertedLen":1}])
+        );
+        assert_eq!(result["structuralChanges"], json!([]));
+        let mut duplicate = request.clone();
+        duplicate["expectedRevision"] = json!(1);
+        duplicate["expectedDocumentRevision"] = json!(1);
+        duplicate["tx"]["base_revision"] = json!(1);
+        assert!(dispatch_editor_v3(&duplicate).is_err());
         assert!(dispatch_editor_v3(&request).is_err());
         let mut stale = request.clone();
         stale["expectedRevision"] = json!(1);
+        stale["operationId"] = json!("op-2");
+        stale["input"] = json!(source);
+        assert!(dispatch_editor_v3(&stale).is_err());
+        stale.as_object_mut().unwrap().remove("input");
+        stale["expectedDocumentRevision"] = json!(1);
         assert!(dispatch_editor_v3(&stale).is_err());
         stale["tx"]["base_revision"] = json!(1);
         stale["tx"]["selection_after"] = json!(haru_model::editor_v3::Selection::caret("p", 1));
@@ -736,6 +844,90 @@ mod editor_session_dispatch_tests {
         assert_eq!(recorded["revision"], 2);
         dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":id})).unwrap();
         assert!(dispatch_editor_v3(&request).is_err());
+    }
+
+    #[test]
+    fn ordered_maps_include_utf16_and_sibling_changes() {
+        use haru_model::editor_v3::{DocumentV3, Node, Selection};
+        let id = uuid::Uuid::new_v4().to_string();
+        let doc = DocumentV3::new(vec![Node::paragraph("p", "ab"), Node::paragraph("q", "c")]);
+        dispatch_editor_v3(&json!({"op":"sessionOpen","sessionId":id,"doc":doc})).unwrap();
+        let request = json!({"op":"sessionDispatch","sessionId":id,"operationId":"split",
+            "expectedRevision":0,"expectedDocumentRevision":0,
+            "tx":{"base_revision":0,"origin":"command","selection_before":Selection::caret("p",2),
+                "steps":[{"step":"replaceText","node_id":"p","start":1,"removed_len":0,"text":"🌱"},
+                         {"step":"splitNode","node_id":"p","offset":3,"new_node_id":"mid"}]}});
+        let response = dispatch_editor_v3(&request).unwrap();
+        assert_eq!(
+            response["positionMap"],
+            json!([
+            {"kind":"replaceText","nodeId":"p","start":1,"removedLen":0,"insertedLen":2},
+            {"kind":"splitNode","originalId":"p","newId":"mid","splitOffset":3}])
+        );
+        assert_eq!(response["selection"], json!(Selection::caret("mid", 1)));
+        assert_eq!(
+            response["structuralChanges"],
+            json!([
+            {"nodeId":"q","before":{"parentId":null,"index":1},"after":{"parentId":null,"index":2}},
+            {"nodeId":"mid","before":null,"after":{"parentId":null,"index":1}}])
+        );
+        dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":id})).unwrap();
+    }
+
+    #[test]
+    fn headless_slice_replace_requires_editable_destination() {
+        use haru_model::editor_v3::{DocumentV3, Node, Selection};
+        let doc = DocumentV3::new(vec![Node::paragraph("p", "ab")]);
+        let extracted =
+            dispatch_editor_v3(&json!({"op":"extractSlice","doc":doc,"selection":Selection::All}))
+                .unwrap();
+        assert_eq!(extracted["plainText"], "ab");
+        let mut replace = json!({"op":"replaceSlice","doc":doc,"selection":Selection::All,"slice":extracted["slice"]});
+        assert!(dispatch_editor_v3(&replace).is_err());
+        replace["editable"] = json!(true);
+        let result = dispatch_editor_v3(&replace).unwrap();
+        assert_eq!(result["doc"]["nodes"][0]["content"]["text"], "ab");
+        assert_ne!(result["doc"]["nodes"][0]["id"], "p");
+    }
+
+    #[test]
+    fn persistent_slice_requires_lossless_projection_before_publication() {
+        use haru_model::editor_v3::{DocumentV3, Node, Selection};
+        let id = uuid::Uuid::new_v4().to_string();
+        let source = DocumentV3::new(vec![Node::paragraph("p", "old")]);
+        dispatch_editor_v3(&json!({"op":"sessionOpen","sessionId":id,"doc":source})).unwrap();
+        let extracted = dispatch_editor_v3(
+            &json!({"op":"extractSlice","doc":source,"selection":Selection::All}),
+        )
+        .unwrap();
+        assert_eq!(extracted["status"], "content");
+        let mut request = json!({"op":"sessionReplaceSlice","sessionId":id,"operationId":"paste",
+            "expectedRevision":0,"expectedDocumentRevision":0,"baseRevision":4,
+            "selection":Selection::All,"slice":extracted["slice"],"editable":true,
+            "requireNativeProjection":true});
+        request["slice"]["nodes"][0]["content"]["text"] = json!("multiple\nlines");
+        assert!(dispatch_editor_v3(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("without losing content"));
+        request["slice"]["nodes"][0]["content"]["text"] = json!("new");
+        let response = dispatch_editor_v3(&request).unwrap();
+        assert_eq!(response["revision"], 5);
+        assert_eq!(response["sessionRevision"], 1);
+        assert_eq!(response["body"], "new");
+        assert_eq!(response["blocks"][0]["text"], "new");
+        assert_eq!(response["removedNodes"], json!(["p"]));
+        assert!(dispatch_editor_v3(&request).is_err());
+        let inserted = &response["doc"]["nodes"][0]["id"];
+        let next = json!({"op":"sessionDispatch","sessionId":id,"operationId":"typing",
+            "expectedRevision":1,"expectedDocumentRevision":5,
+            "tx":{"base_revision":5,"origin":"nativeTyping","selection_before":response["selection"],
+                  "steps":[{"step":"replaceText","node_id":inserted,"start":3,"removed_len":0,"text":"!"}]}});
+        assert_eq!(
+            dispatch_editor_v3(&next).unwrap()["doc"]["nodes"][0]["content"]["text"],
+            "new!"
+        );
+        dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":id})).unwrap();
     }
 
     #[test]

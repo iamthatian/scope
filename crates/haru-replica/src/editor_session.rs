@@ -16,14 +16,17 @@
 //!   local peer's contribution.
 
 use crate::editor_tree::{EditorTreeReplica, FIELD_ORIGIN};
-use haru_model::editor_v3::DocumentV3;
+use haru_model::editor_v3::{DocumentV3, Selection};
 use haru_model::Result;
 use loro::{
     CommitOptions, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId, UndoManager,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+mod native;
+pub use native::{DocumentStructure, NativeEdit, NodeLocation, PreparedEdit, StructuralChange};
 
 pub const SYSTEM_ORIGIN: &str = "system:";
 pub const EDITOR_ORIGIN_PREFIX: &str = "editor:";
@@ -246,6 +249,8 @@ pub struct EditorUpdate {
     pub document_id: String,
     pub document: DocumentV3,
     pub selection: Option<SelectionBookmark>,
+    /// Full V3 endpoints, including distinct nodes, affinities and non-text selections.
+    pub semantic_selection: Option<Selection>,
     pub recorded: bool,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -273,9 +278,15 @@ impl Default for EditorHistoryPolicy {
 }
 
 #[derive(Clone, Debug)]
+enum Bookmark {
+    Legacy(SelectionBookmark),
+    Semantic(Selection),
+}
+
+#[derive(Clone, Debug)]
 struct HistoryBookmark {
-    selection_before: SelectionBookmark,
-    selection_after: SelectionBookmark,
+    selection_before: Bookmark,
+    selection_after: Bookmark,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +366,9 @@ pub struct EditorSession {
     document_id: String,
     revision: u64,
     native_document_revision: Option<u64>,
+    accepted_operations: HashSet<String>,
+    native_history: bool,
+    typing_group: Option<String>,
     /// Stable opaque IDs for platform-native history payloads. Production
     /// clients use this ledger as the ordering authority while keeping the
     /// native payload bytes in their local cache.
@@ -400,19 +414,14 @@ impl EditorSession {
         replica: EditorTreeReplica,
         policy: EditorHistoryPolicy,
     ) -> Self {
-        let mut undo = UndoManager::new(&replica.doc);
-        undo.add_exclude_origin_prefix(FIELD_ORIGIN);
-        undo.add_exclude_origin_prefix(SYSTEM_ORIGIN);
-        // Grouping is decided by this session's explicit history policy, never
-        // by an independent time-based merge window inside Loro.
-        undo.set_merge_interval(0);
-        undo.set_max_undo_steps(policy.max_undo_steps);
-        undo.set_max_undo_bytes(policy.max_undo_bytes);
-        undo.clear();
+        let undo = Self::undo_manager(&replica, &policy);
         Self {
             document_id,
             revision: 0,
             native_document_revision: None,
+            accepted_operations: HashSet::new(),
+            native_history: false,
+            typing_group: None,
             history_ids: Vec::new(),
             redo_history_ids: Vec::new(),
             replica,
@@ -429,6 +438,19 @@ impl EditorSession {
         }
     }
 
+    fn undo_manager(replica: &EditorTreeReplica, policy: &EditorHistoryPolicy) -> UndoManager {
+        let mut undo = UndoManager::new(&replica.doc);
+        undo.add_exclude_origin_prefix(FIELD_ORIGIN);
+        undo.add_exclude_origin_prefix(SYSTEM_ORIGIN);
+        // Grouping is decided by this session's explicit history policy, never
+        // by an independent time-based merge window inside Loro.
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(policy.max_undo_steps);
+        undo.set_max_undo_bytes(policy.max_undo_bytes);
+        undo.clear();
+        undo
+    }
+
     pub fn with_policy(mut self, policy: EditorHistoryPolicy) -> Self {
         self.undo.set_max_undo_steps(policy.max_undo_steps);
         self.undo.set_max_undo_bytes(policy.max_undo_bytes);
@@ -443,6 +465,7 @@ impl EditorSession {
     /// Native text services keep attributed undo payloads. Their transaction IDs
     /// already live in this session, so don't record a second Loro undo stack.
     pub fn use_native_history(&mut self) {
+        self.native_history = true;
         self.undo
             .add_exclude_origin_prefix(crate::editor_tree::EDITOR_ORIGIN);
     }
@@ -464,41 +487,6 @@ impl EditorSession {
             return Err("Invalid native selection after transaction".into());
         }
         Ok((engine, result))
-    }
-
-    /// Validate a native input snapshot and command as one change. A pending
-    /// composition is never published as a separate intermediate revision.
-    pub fn dispatch_native(
-        &mut self,
-        expected: u64,
-        input: Option<DocumentV3>,
-        tx: haru_model::editor_v3::Transaction,
-    ) -> Result<(DocumentV3, haru_model::editor_v3::TransactionResult)> {
-        if expected != self.revision || expected == u64::MAX || tx.base_revision == u64::MAX {
-            return Err("Stale native editor transaction".into());
-        }
-        if input.is_none()
-            && self
-                .native_document_revision
-                .is_some_and(|rev| rev != tx.base_revision)
-        {
-            return Err("Stale native document revision".into());
-        }
-        let previous = self.project()?;
-        let source = input.unwrap_or_else(|| previous.clone());
-        let (engine, result) = Self::prepare_transaction(source, tx)?;
-        if let Err(error) = self.replica.load_v3(&engine.doc).and_then(|_| {
-            if self.project()? != engine.doc {
-                return Err("Replica projection mismatch".into());
-            }
-            Ok(())
-        }) {
-            self.replica.load_v3(&previous)?;
-            return Err(error);
-        }
-        self.revision += 1;
-        self.native_document_revision = Some(result.revision);
-        Ok((engine.doc, result))
     }
 
     pub fn revision(&self) -> u64 {
@@ -607,79 +595,91 @@ impl EditorSession {
         &mut self,
         tx: haru_model::editor_v3::Transaction,
     ) -> Result<EditorUpdate> {
-        if tx.base_revision != self.revision {
-            return Err(haru_model::Error::Invalid(format!(
-                "stale editor revision: expected {}, received {}",
-                self.revision, tx.base_revision
-            )));
+        use haru_model::editor_v3::{Step, TransactionOrigin};
+        if self.native_history || self.explicit_group {
+            return Err(
+                "Cannot mix semantic edits with platform or explicit history groups".into(),
+            );
         }
-        let (engine, result) = Self::prepare_transaction(self.project()?, tx.clone())?;
-        let (before, after) = match (&tx.selection_before, &result.selection) {
-            (
-                haru_model::editor_v3::Selection::Text { anchor, head },
-                haru_model::editor_v3::Selection::Text { anchor: a, head: h },
-            ) => (
-                SelectionBookmark {
-                    node_id: anchor.node_id.0.clone(),
-                    anchor: anchor.offset,
-                    head: head.offset,
-                    affinity: match anchor.affinity {
-                        haru_model::editor_v3::Affinity::Upstream => SelectionAffinity::Upstream,
-                        haru_model::editor_v3::Affinity::Downstream => {
-                            SelectionAffinity::Downstream
-                        }
-                    },
-                },
-                SelectionBookmark {
-                    node_id: a.node_id.0.clone(),
-                    anchor: a.offset,
-                    head: h.offset,
-                    affinity: match a.affinity {
-                        haru_model::editor_v3::Affinity::Upstream => SelectionAffinity::Upstream,
-                        haru_model::editor_v3::Affinity::Downstream => {
-                            SelectionAffinity::Downstream
-                        }
-                    },
-                },
-            ),
-            _ => {
-                let first = engine.doc.nodes.first().ok_or_else(|| {
-                    haru_model::Error::Invalid("editor document has no nodes".into())
-                })?;
-                let fallback = SelectionBookmark::caret(first.id.0.clone(), 0);
-                (fallback.clone(), fallback)
+        if tx.base_revision != self.revision || self.revision == u64::MAX {
+            return Err("Stale editor revision".into());
+        }
+        if matches!(
+            tx.origin,
+            TransactionOrigin::Remote | TransactionOrigin::Undo | TransactionOrigin::Redo
+        ) {
+            return Err("Use import_remote, undo or redo for non-local transactions".into());
+        }
+        let before = tx.selection_before.clone();
+        let typing = match tx.steps.as_slice() {
+            [Step::ReplaceText {
+                node_id,
+                start,
+                removed_len: 0,
+                text,
+            }] if tx.origin == TransactionOrigin::NativeTyping && !text.is_empty() => {
+                Some(EditLocation {
+                    node_id: node_id.0.clone(),
+                    offset: *start,
+                    removed_len: 0,
+                    inserted_len: text.encode_utf16().count(),
+                })
             }
+            _ => None,
         };
-        let update = self.apply(EditorTransaction::new(
-            match tx.origin {
-                haru_model::editor_v3::TransactionOrigin::NativeTyping => EditorOrigin::Keyboard,
-                haru_model::editor_v3::TransactionOrigin::Paste => EditorOrigin::Paste,
-                haru_model::editor_v3::TransactionOrigin::Outline => EditorOrigin::Drag,
-                haru_model::editor_v3::TransactionOrigin::Undo => EditorOrigin::Keyboard,
-                haru_model::editor_v3::TransactionOrigin::Redo => EditorOrigin::Keyboard,
-                _ => EditorOrigin::Menu,
-            },
-            if tx.steps.len() == 1 {
-                match tx.steps[0] {
-                    haru_model::editor_v3::Step::ReplaceText { .. } => EditorIntent::Typing,
-                    _ => EditorIntent::Structural,
+        let group = tx
+            .history_group
+            .clone()
+            .filter(|id| !id.is_empty() && typing.is_some());
+        let source = self.project()?;
+        let (engine, result) = Self::prepare_transaction(source.clone(), tx)?;
+        let mut update = if source == engine.doc {
+            self.close_group();
+            self.update(None, false)
+        } else {
+            // Preflight the exact reconciliation before opening a Loro history
+            // group. Only a local commit on the live document is undoable.
+            self.stage_reconciliation(&engine.doc, EditorTreeReplica::load_v3)?;
+            let now = self.now_ms();
+            let merge = self.group_open
+                && group.is_some()
+                && self.typing_group == group
+                && now - self.last_commit_ms <= self.policy.grouping_interval_ms
+                && self
+                    .last_edit
+                    .as_ref()
+                    .zip(typing.as_ref())
+                    .is_some_and(|(prev, next)| prev.adjacent_to(next, EditorIntent::Typing))
+                && matches!(self.undo_bookmarks.last(), Some(HistoryBookmark { selection_after:Bookmark::Semantic(sel), .. }) if *sel == before);
+            if !merge {
+                self.close_group();
+            }
+            self.open_group()?;
+            self.replica.load_v3(&engine.doc)?;
+            self.redo_bookmarks.clear();
+            if merge {
+                if let Some(last) = self.undo_bookmarks.last_mut() {
+                    last.selection_after = Bookmark::Semantic(result.selection.clone());
                 }
             } else {
-                EditorIntent::Structural
-            },
-            if tx.history_group.is_some() {
-                HistoryPolicy::AppendToCurrent
-            } else {
-                HistoryPolicy::Isolate
-            },
-            vec![EditorOperation::ReplaceDocument {
-                document_json: serde_json::to_string(&engine.doc)
-                    .map_err(haru_model::Error::replica)?,
-            }],
-            before,
-            after,
-        ))?;
+                self.undo_bookmarks.push(HistoryBookmark {
+                    selection_before: Bookmark::Semantic(before),
+                    selection_after: Bookmark::Semantic(result.selection.clone()),
+                });
+            }
+            let evicted = self.undo_bookmarks.len().saturating_sub(self.undo_depth());
+            self.undo_bookmarks.drain(..evicted);
+            self.typing_group = group;
+            self.last_edit = typing;
+            self.last_intent = None;
+            self.last_commit_ms = now;
+            if self.typing_group.is_none() {
+                self.close_group();
+            }
+            self.update(None, true)
+        };
         self.revision = result.revision;
+        update.semantic_selection = Some(result.selection);
         Ok(update)
     }
 
@@ -764,6 +764,7 @@ impl EditorSession {
     }
 
     fn close_group(&mut self) {
+        self.typing_group = None;
         if self.group_open {
             self.undo.group_end();
             self.group_open = false;
@@ -827,6 +828,9 @@ impl EditorSession {
         }
 
         self.validate_ops(&editor_ops)?;
+        if self.typing_group.is_some() {
+            self.close_group();
+        }
 
         if tx.history_policy == HistoryPolicy::Exclude {
             self.close_group();
@@ -875,8 +879,8 @@ impl EditorSession {
         let redo_count = self.undo.redo_count();
         self.redo_bookmarks.truncate(redo_count);
         let bookmark = HistoryBookmark {
-            selection_before: tx.selection_before.clone(),
-            selection_after: tx.selection_after.clone(),
+            selection_before: Bookmark::Legacy(tx.selection_before.clone()),
+            selection_after: Bookmark::Legacy(tx.selection_after.clone()),
         };
         if undo_count > previous_undo {
             // The previous group's first push was a no-op; start cleanly.
@@ -891,7 +895,7 @@ impl EditorSession {
             // Merged into the open history item: keep its original
             // before-selection, advance the after-selection.
             if let Some(last) = self.undo_bookmarks.last_mut() {
-                last.selection_after = tx.selection_after.clone();
+                last.selection_after = Bookmark::Legacy(tx.selection_after.clone());
             }
             if self.last_intent.is_none() {
                 self.last_intent = Some(tx.intent);
@@ -911,7 +915,7 @@ impl EditorSession {
         let changed = self.undo.undo().map_err(haru_model::Error::replica)?;
         let undo_count = self.undo.undo_count();
         let redo_count = self.undo.redo_count();
-        let mut restored: Option<SelectionBookmark> = None;
+        let mut restored: Option<Bookmark> = None;
         if changed {
             // The performed item now sits at the top of the redo stack. Any
             // skipped no-effect items above it were dropped by Loro.
@@ -942,7 +946,7 @@ impl EditorSession {
         self.explicit_group = false;
         self.last_intent = None;
         self.last_edit = None;
-        Ok(self.update(restored, true))
+        Ok(self.replay_update(restored, changed))
     }
 
     /// Redoes one atomic history item. Returns the restored after-selection.
@@ -952,7 +956,7 @@ impl EditorSession {
         let changed = self.undo.redo().map_err(haru_model::Error::replica)?;
         let undo_count = self.undo.undo_count();
         let redo_count = self.undo.redo_count();
-        let mut restored: Option<SelectionBookmark> = None;
+        let mut restored: Option<Bookmark> = None;
         if changed {
             let moved = if undo_count > self.undo_bookmarks.len() {
                 if redo_count < previous_redo {
@@ -981,25 +985,45 @@ impl EditorSession {
         self.explicit_group = false;
         self.last_intent = None;
         self.last_edit = None;
-        Ok(self.update(restored, true))
+        Ok(self.replay_update(restored, changed))
     }
 
     /// Imports remote updates into the same live document. Local undo history
     /// stays valid and local selection bookmarks are mapped across the change.
     pub fn import_remote(&mut self, update: &[u8]) -> Result<EditorUpdate> {
+        let frontier = self.replica.doc.oplog_vv();
         let before = flattened_texts(&self.replica.project_v3()?);
         self.replica
             .doc
             .import(update)
             .map_err(haru_model::Error::replica)?;
         let after = flattened_texts(&self.replica.project_v3()?);
-        for bookmark in self.undo_bookmarks.iter_mut() {
-            bookmark.selection_before = map_bookmark(&bookmark.selection_before, &before, &after);
-            bookmark.selection_after = map_bookmark(&bookmark.selection_after, &before, &after);
+        if self.replica.doc.oplog_vv() != frontier {
+            self.revision = self.revision.saturating_add(1);
         }
-        for bookmark in self.redo_bookmarks.iter_mut() {
-            bookmark.selection_before = map_bookmark(&bookmark.selection_before, &before, &after);
-            bookmark.selection_after = map_bookmark(&bookmark.selection_after, &before, &after);
+        for item in self
+            .undo_bookmarks
+            .iter_mut()
+            .chain(&mut self.redo_bookmarks)
+        {
+            for bookmark in [&mut item.selection_before, &mut item.selection_after] {
+                match bookmark {
+                    Bookmark::Legacy(selection) => {
+                        *selection = map_bookmark(selection, &before, &after)
+                    }
+                    Bookmark::Semantic(Selection::Text { anchor, head }) => {
+                        for point in [anchor, head] {
+                            if let (Some(old), Some(new)) = (
+                                before.get(point.node_id.as_str()),
+                                after.get(point.node_id.as_str()),
+                            ) {
+                                map_semantic_point(point, old, new);
+                            }
+                        }
+                    }
+                    Bookmark::Semantic(_) => {}
+                }
+            }
         }
         // Loro may split an open group on conflicting remote changes.
         self.close_group();
@@ -1042,6 +1066,19 @@ impl EditorSession {
         self.replica.entity_field(key)
     }
 
+    fn replay_update(&mut self, restored: Option<Bookmark>, changed: bool) -> EditorUpdate {
+        match restored {
+            Some(Bookmark::Semantic(selection)) => {
+                self.revision = self.revision.saturating_add(1);
+                let mut update = self.update(None, changed);
+                update.semantic_selection = Some(selection);
+                update
+            }
+            Some(Bookmark::Legacy(selection)) => self.update(Some(selection), changed),
+            None => self.update(None, changed),
+        }
+    }
+
     fn update(&self, selection: Option<SelectionBookmark>, recorded: bool) -> EditorUpdate {
         EditorUpdate {
             document_id: self.document_id.clone(),
@@ -1050,6 +1087,7 @@ impl EditorSession {
                 .project_v3()
                 .unwrap_or_else(|_| DocumentV3::new(Vec::new())),
             selection,
+            semantic_selection: None,
             recorded,
             can_undo: self.undo.can_undo(),
             can_redo: self.undo.can_redo(),
@@ -1435,6 +1473,35 @@ fn collect_node_text(node: &haru_model::editor_v3::Node, out: &mut HashMap<Strin
     }
 }
 
+/// Diff at scalar boundaries, but keep both V3 endpoints in UTF-16 units.
+fn map_semantic_point(point: &mut haru_model::editor_v3::TextPoint, old: &str, new: &str) {
+    use haru_model::editor_v3::{PositionMap, PositionTransform};
+    if old == new {
+        return;
+    }
+    let prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let mut map = PositionMap::default();
+    map.push(PositionTransform::ReplaceText {
+        node_id: point.node_id.clone(),
+        start: old[..prefix].encode_utf16().count(),
+        removed_len: old[prefix..old.len() - suffix].encode_utf16().count(),
+        inserted_len: new[prefix..new.len() - suffix].encode_utf16().count(),
+    });
+    *point = map.map_point(point.clone());
+}
+
 fn map_offset(old: &str, new: &str, offset: usize) -> usize {
     let old_chars: Vec<char> = old.chars().collect();
     let new_chars: Vec<char> = new.chars().collect();
@@ -1509,6 +1576,96 @@ mod tests {
         session.history_clear();
         assert!(session.history_ids().is_empty());
         assert!(session.redo_history_ids().is_empty());
+    }
+
+    #[test]
+    fn semantic_history_retains_reversed_endpoints_and_boundary_across_remote_insert() {
+        use haru_model::editor_v3::{
+            Affinity, BoundarySide, DocumentPosition, NodeId, Step, TextPoint, Transaction,
+            TransactionOrigin,
+        };
+        let mut session = EditorSession::with_document("doc", 1, &doc()).unwrap();
+        let mut peer = session.fork(2);
+        let range = |anchor_offset| Selection::Text {
+            anchor: TextPoint {
+                node_id: NodeId::new("p2"),
+                offset: anchor_offset,
+                affinity: Affinity::Upstream,
+            },
+            head: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 1,
+                affinity: Affinity::Downstream,
+            },
+        };
+        let boundary = Selection::Boundary {
+            position: DocumentPosition {
+                node_id: NodeId::new("p1"),
+                side: BoundarySide::After,
+            },
+        };
+        let update = session
+            .apply_engine_transaction(Transaction {
+                base_revision: 0,
+                origin: TransactionOrigin::Command,
+                selection_before: range(4),
+                selection_after: Some(boundary.clone()),
+                history_group: None,
+                steps: vec![Step::ReplaceText {
+                    node_id: NodeId::new("p1"),
+                    start: 5,
+                    removed_len: 0,
+                    text: "!".into(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(update.semantic_selection, Some(boundary.clone()));
+        peer.apply(typing("p2", 0, "🌱", 0, 1)).unwrap();
+        session.sync_with(&mut peer).unwrap();
+        let undone = session.undo().unwrap();
+        assert_eq!(undone.semantic_selection, Some(range(6)));
+        assert_eq!(text_of(&undone.document, "p2"), "🌱World");
+        assert_eq!(text_of(&undone.document, "p1"), "Hello");
+        assert_eq!(session.redo().unwrap().semantic_selection, Some(boundary));
+        assert_eq!(session.revision(), 4);
+    }
+
+    #[test]
+    fn semantic_typing_coalesces_only_adjacent_utf16_edits_in_the_same_group() {
+        use haru_model::editor_v3::{NodeId, Step, Transaction, TransactionOrigin};
+        let mut session = EditorSession::with_document("doc", 1, &doc()).unwrap();
+        for (rev, start, text, group) in [
+            (0, 5, "🌱", "one"),
+            (1, 7, "a", "one"),
+            (2, 8, "b", "two"),
+            (3, 1, "x", "two"),
+        ] {
+            session
+                .apply_engine_transaction(Transaction {
+                    base_revision: rev,
+                    origin: TransactionOrigin::NativeTyping,
+                    selection_before: Selection::caret("p1", start),
+                    selection_after: None,
+                    history_group: Some(group.into()),
+                    steps: vec![Step::ReplaceText {
+                        node_id: NodeId::new("p1"),
+                        start,
+                        removed_len: 0,
+                        text: text.into(),
+                    }],
+                })
+                .unwrap();
+        }
+        assert_eq!(session.undo_depth(), 3);
+        session.undo().unwrap();
+        session.undo().unwrap();
+        let undone = session.undo().unwrap();
+        assert_eq!(undone.document, doc());
+        assert_eq!(undone.semantic_selection, Some(Selection::caret("p1", 5)));
+        assert_eq!(
+            session.redo().unwrap().semantic_selection,
+            Some(Selection::caret("p1", 8))
+        );
     }
 
     #[test]
