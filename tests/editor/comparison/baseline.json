@@ -12,7 +12,7 @@
   "P02": {"haru": {"caret": 5, "length": 0, "marks": ["fence:0+8"], "text": "abcxxdef"}, "tiptap": {"text": "abcxxdef", "caret": 5, "length": 0, "marks": ["fence:0+8"]}},
   "P03": {"haru": {"caret": 5, "length": 0, "marks": ["bold:0+3", "bold:5+3"], "text": "abcxxdef"}, "tiptap": {"text": "abcxxdef", "caret": 5, "length": 0, "marks": ["bold:0+8"]}},
   "P04": {"haru": {"caret": 5, "length": 0, "marks": ["heading:0+3", "heading:5+3"], "text": "abcxxdef"}, "tiptap": {"text": "abcxxdef", "caret": 5, "length": 0, "marks": ["heading:0+8"]}},
-  "A25": {"haru": {"caret": 4, "length": 0, "marks": ["italic:1+2", "url:0+4"], "text": "ahib"}, "tiptap": {"text": "a*hi*b", "caret": 0, "length": 6, "marks": ["url:0+6"]}},
+  "A25": {"haru": {"caret": 6, "length": 0, "marks": ["url:0+6"], "text": "a*hi*b"}, "tiptap": {"text": "a*hi*b", "caret": 0, "length": 6, "marks": ["url:0+6"]}},
   "A26": {"haru": {"caret": 8, "length": 0, "marks": ["bold:6+2"], "text": "Prior\nhe"}, "tiptap": {"text": "Prior\n**hey**", "caret": 13, "length": 0, "marks": []}},
   "A27": {"haru": {"caret": 0, "length": 0, "marks": ["heading:0+6"], "text": "abcdef"}, "tiptap": {"text": "abcdef", "caret": 0, "length": 0, "marks": ["heading:0+6"]}},
   "code2": {"haru": {"caret": 4, "length": 0, "marks": ["fence:0+3"], "text": "foo\n"}, "tiptap": {"text": "foo\n\n", "caret": 5, "length": 0, "marks": ["fence:0+5"]}},

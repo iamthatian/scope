@@ -519,7 +519,9 @@ struct WritingView: NSViewRepresentable {
     view.linkPlaceholder = library.kind.linkPlaceholder
     view.isEditable = context.environment.isEnabled && view.projection.supportsEditing
     let snap = resolvedSnapshot
-    if context.coordinator.lastRecord != record {
+    let recordChanged = context.coordinator.lastRecord != record
+    let previousAcceptedRevision = view.acceptedRevision
+    if recordChanged {
       context.coordinator.lastRecord = record
       context.coordinator.lastHandledWriteFailure = nil
       view.resetDocumentRevisionTracking()
@@ -547,6 +549,16 @@ struct WritingView: NSViewRepresentable {
       durableRevision: record.map { library.durableRevision(for: $0) })
     if accepted && view.documentRevision != previousRevision {
       context.coordinator.suggestions.dismiss()
+    }
+    // Remote loads bypass textDidChange. Commands already validate the live
+    // snapshot. Publish refreshed highlights after the SwiftUI update.
+    if recordChanged || previousAcceptedRevision != view.acceptedRevision || previousRevision != view.documentRevision,
+      let onTextDidChange
+    {
+      DispatchQueue.main.async { [weak view] in
+        guard let view else { return }
+        onTextDidChange(view.string, view.documentRevision)
+      }
     }
     if context.coordinator.lastQuery != query && !view.hasMarkedText() {
       context.coordinator.lastQuery = query
@@ -667,44 +679,7 @@ struct WritingView: NSViewRepresentable {
   }
 
   private func wireFindSession() {
-    findSession.currentTextProvider = { [weak view] in
-      guard let view else { return ("", 0, nil) }
-      let cursor = view.selectedRange().location
-      return (view.string, view.documentRevision, cursor == NSNotFound ? nil : cursor)
-    }
-    findSession.onMatchesUpdated = { [weak view, weak findSession] in
-      guard let view, let findSession else { return }
-      if findSession.isPresented && !findSession.matches.isEmpty {
-        view.applySearchHighlights(findSession.matches, activeIndex: findSession.activeIndex)
-      } else {
-        view.clearSearchHighlights()
-      }
-    }
-    findSession.onNavigateToMatch = { [weak view] range in
-      view?.scrollSearchMatchToVisible(range)
-    }
-    findSession.onReplaceCurrent = { [weak view, weak findSession] range, replacement in
-      guard let view, let findSession else { return }
-      if view.replaceSearchMatch(range, with: replacement) {
-        findSession.refreshMatches(immediate: true, preserveIndex: true)
-      }
-    }
-    findSession.onReplaceAll = { [weak view, weak findSession] matches, replacement, expectedRev in
-      guard let view, let findSession else { return }
-      if view.replaceAllSearchMatches(matches, with: replacement, expectedRevision: expectedRev) {
-        findSession.refreshMatches(immediate: true, preserveIndex: false)
-      }
-    }
-    findSession.onDismiss = { [weak view] navigatedRange in
-      guard let view else { return }
-      view.clearSearchHighlights()
-      view.window?.makeFirstResponder(view)
-      if let navigatedRange, view.isEditable,
-        NSMaxRange(navigatedRange) <= (view.string as NSString).length
-      {
-        view.setSelectedRange(NSRange(location: navigatedRange.location, length: 0))
-      }
-    }
+    view.connectFindSession(findSession)
     view.onDocumentFindAction = { [weak self] showReplace in
       guard let self else { return }
       self.findSession.canReplace = self.view.isEditable

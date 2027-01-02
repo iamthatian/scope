@@ -284,6 +284,7 @@ final class DocumentFindSession: ObservableObject {
   @Published private(set) var activeIndex: Int = 0
   @Published private(set) var regexError: String? = nil
   @Published private(set) var truncated = false
+  @Published private(set) var replacementError: String?
   @Published var focusNonce: Int = 0
   @Published var canReplace = true
 
@@ -293,10 +294,26 @@ final class DocumentFindSession: ObservableObject {
   private var pendingWork: Task<Void, Never>?
   private var generation: UInt64 = 0
 
+  struct DocumentIdentity: Equatable {
+    let record: UUID
+    let revision: Int?
+  }
+
+  private struct Request {
+    let generation: UInt64
+    let identity: DocumentIdentity?
+    let revision: UInt64
+    let query: String
+    let options: SearchOptions
+    let text: String
+  }
+
+  private var completed: Request?
+  var currentIdentity: (() -> DocumentIdentity?)?
   var onMatchesUpdated: (() -> Void)?
   var onNavigateToMatch: ((NSRange) -> Void)?
-  var onReplaceCurrent: ((NSRange, String) -> Void)?
-  var onReplaceAll: (([NSRange], String, UInt64) -> Void)?
+  var onReplaceCurrent: ((NSRange, String, UInt64) -> Bool)?
+  var onReplaceAll: (([NSRange], String, UInt64) -> Bool)?
   var onDismiss: ((_ navigatedRange: NSRange?) -> Void)?
   var currentTextProvider: (() -> (text: String, revision: UInt64, cursor: Int?))?
 
@@ -324,7 +341,6 @@ final class DocumentFindSession: ObservableObject {
       isReplacePresented = false
     }
     isPresented = true
-    hasNavigated = false
     focusNonce &+= 1
     refreshMatches(immediate: true, preserveIndex: wasPresented)
   }
@@ -339,28 +355,55 @@ final class DocumentFindSession: ObservableObject {
     }
   }
 
-  func close() {
+  private func isCurrent(_ request: Request) -> Bool {
+    guard isPresented, request.generation == generation, request.identity == currentIdentity?(),
+      request.options == options, request.query.utf8.elementsEqual(query.utf8)
+    else { return false }
+    // Native storage can change before the host publishes its next revision.
+    let live = currentTextProvider?()
+    return request.revision == (live?.revision ?? revision)
+      && request.text.utf8.elementsEqual((live?.text ?? lastTextSnapshot).utf8)
+  }
+
+  var canNavigate: Bool {
+    guard let completed, activeMatch != nil else { return false }
+    return isCurrent(completed)
+  }
+
+  var message: String? {
+    if let regexError { return regexError }
+    guard isReplacePresented, canReplace else { return nil }
+    if let replacementError { return replacementError }
+    return truncated ? String(localized: "Too many matches for Replace All. Narrow your search.") : nil
+  }
+
+  private func invalidate() {
+    generation &+= 1
     pendingWork?.cancel()
     pendingWork = nil
-    let navigated = hasNavigated ? activeMatch : nil
-    isPresented = false
-    isReplacePresented = false
+    completed = nil
     matches = []
     activeIndex = 0
     regexError = nil
+    replacementError = nil
     truncated = false
     hasNavigated = false
     onMatchesUpdated?()
+  }
+
+  func close() {
+    let navigated = hasNavigated && canNavigate ? activeMatch : nil
+    isPresented = false
+    isReplacePresented = false
+    invalidate()
     onDismiss?(navigated)
   }
 
   func queryChanged() {
-    hasNavigated = false
     refreshMatches(immediate: false, preserveIndex: false)
   }
 
   func optionsChanged() {
-    hasNavigated = false
     refreshMatches(immediate: true, preserveIndex: false)
   }
 
@@ -372,114 +415,81 @@ final class DocumentFindSession: ObservableObject {
   }
 
   func refreshMatches(immediate: Bool, preserveIndex: Bool) {
-    pendingWork?.cancel()
-    pendingWork = nil
-    generation &+= 1
-    let currentGeneration = generation
-
-    let q = query
-    let opts = options
-    guard isPresented, !q.isEmpty else {
-      matches = []
-      activeIndex = 0
-      regexError = nil
-      truncated = false
-      onMatchesUpdated?()
-      return
-    }
+    let previousRange = preserveIndex ? activeMatch : nil
+    let previousIndex = activeIndex
+    invalidate()
+    guard isPresented, !query.isEmpty else { return }
 
     let snapshot = currentTextProvider?()
     let text = snapshot?.text ?? lastTextSnapshot
-    let rev = snapshot?.revision ?? revision
     let cursor = snapshot?.cursor
-    self.lastTextSnapshot = text
-    self.revision = rev
+    lastTextSnapshot = text
+    revision = snapshot?.revision ?? revision
+    let request = Request(generation: generation, identity: currentIdentity?(), revision: revision,
+      query: query, options: options, text: text)
 
-    let isLarge = text.utf16.count > 64_000
-    let needsAsync = !immediate && (isLarge || opts.regularExpression)
+    let apply: (DocumentMatchResult) -> Void = { [weak self] result in
+      guard let self, self.isCurrent(request) else { return }
+      self.pendingWork = nil
+      self.matches = result.matches
+      self.regexError = result.error
+      self.truncated = result.truncated
+      if let previousRange, let exact = result.matches.firstIndex(of: previousRange) {
+        self.activeIndex = exact
+      } else if previousRange != nil, result.matches.indices.contains(previousIndex) {
+        self.activeIndex = previousIndex
+      } else {
+        self.activeIndex = HaruSearchMatcher.initialMatchIndex(in: result.matches, preferredCursor: cursor)
+      }
+      self.completed = request
+      self.onMatchesUpdated?()
+      if let match = self.activeMatch { self.onNavigateToMatch?(match) }
+    }
 
-    if !needsAsync {
-      let result = HaruSearchMatcher.findMatches(query: q, in: text, options: opts)
-      apply(result: result, revision: rev, preferredCursor: cursor, preserveIndex: preserveIndex)
+    let q = query, opts = options
+    if immediate || (text.utf16.count <= 64_000 && !opts.regularExpression) {
+      apply(HaruSearchMatcher.findMatches(query: q, in: text, options: opts))
       return
     }
 
     let delayNs: UInt64 = opts.regularExpression ? 120_000_000 : 40_000_000
-    pendingWork = Task { [weak self] in
+    pendingWork = Task {
       try? await Task.sleep(nanoseconds: delayNs)
       guard !Task.isCancelled else { return }
       let result = await Task.detached(priority: .userInitiated) {
         HaruSearchMatcher.findMatches(query: q, in: text, options: opts)
       }.value
       guard !Task.isCancelled else { return }
-      await MainActor.run {
-        guard let self, self.generation == currentGeneration, self.isPresented else { return }
-        // Verify revision didn't go stale while computing.
-        if let live = self.currentTextProvider?(), live.revision != rev {
-          self.refreshMatches(immediate: true, preserveIndex: preserveIndex)
-          return
-        }
-        self.apply(result: result, revision: rev, preferredCursor: cursor, preserveIndex: preserveIndex)
-      }
-    }
-  }
-
-  private func apply(
-    result: DocumentMatchResult,
-    revision: UInt64,
-    preferredCursor: Int?,
-    preserveIndex: Bool
-  ) {
-    let previousRange = activeMatch
-    self.revision = revision
-    self.matches = result.matches
-    self.regexError = result.error
-    self.truncated = result.truncated
-
-    if result.matches.isEmpty {
-      self.activeIndex = 0
-    } else if preserveIndex, let prev = previousRange,
-      let exact = result.matches.firstIndex(of: prev)
-    {
-      self.activeIndex = exact
-    } else if preserveIndex && activeIndex < result.matches.count {
-      // Keep clamped index.
-    } else {
-      self.activeIndex = HaruSearchMatcher.initialMatchIndex(
-        in: result.matches,
-        preferredCursor: preferredCursor
-      )
-    }
-
-    onMatchesUpdated?()
-    if let match = activeMatch {
-      onNavigateToMatch?(match)
+      apply(result)
     }
   }
 
   func step(_ delta: Int) {
-    guard isPresented else { return }
-    if matches.isEmpty && !query.isEmpty {
-      refreshMatches(immediate: true, preserveIndex: false)
-    }
-    guard !matches.isEmpty else { return }
+    guard canNavigate else { return }
     let count = matches.count
     activeIndex = ((activeIndex + delta) % count + count) % count
     hasNavigated = true
+    replacementError = nil
     onMatchesUpdated?()
-    if let match = activeMatch {
-      onNavigateToMatch?(match)
-    }
+    if let match = activeMatch { onNavigateToMatch?(match) }
   }
 
   func replaceCurrent() {
-    guard canReplace, let match = activeMatch else { return }
-    onReplaceCurrent?(match, replacement)
+    guard canReplace, canNavigate, let match = activeMatch, let onReplaceCurrent else { return }
+    finishReplacement(onReplaceCurrent(match, replacement, revision), preserveIndex: true)
   }
 
   func replaceAll() {
-    guard canReplace, !matches.isEmpty else { return }
-    onReplaceAll?(matches, replacement, revision)
+    guard canReplace, canNavigate, !truncated, let onReplaceAll else { return }
+    finishReplacement(onReplaceAll(matches, replacement, revision), preserveIndex: false)
+  }
+
+  private func finishReplacement(_ success: Bool, preserveIndex: Bool) {
+    if success {
+      refreshMatches(immediate: true, preserveIndex: preserveIndex)
+    } else {
+      replacementError = String(localized: "Nothing replaced. Check for attachments, protected list markers or read-only text.")
+    }
   }
 
   @discardableResult

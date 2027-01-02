@@ -17,4 +17,6 @@ The default check fails on a missing case, unhandled expected key, or any change
 
 The reference projection converts list structure to visible prefixes, hard breaks to U+2028 and inter-block boundaries to LF. Positions are UTF-16. The field named caret is the selection's lower endpoint. Compare mark kinds and extents only. The test does not compare mark values, URL destinations, node IDs, selection direction, native pixels, physical key events, IME, disk or sync. It exercises Tiptap's configured ProseMirror stack, not a second independent bare ProseMirror editor.
 
+For A25 the native fixture also checks the exact URL and UTF-16 label, compatible formatting, paragraph boundaries and Undo/Redo outside the cross-editor comparison. Haru places the caret after the label, consistent with P05. Tiptap keeps the label selected.
+
 See the [implementation plan and results](../../../docs/architecture/EDITOR_REFACTOR_PLAN.md) and [full audit](../../../docs/architecture/EDITOR_BEHAVIOR_AUDIT.md).

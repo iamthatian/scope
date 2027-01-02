@@ -104,6 +104,8 @@ struct TableHistoryChange: Equatable, Sendable {
 /// never pixels, decoded bitmaps, or a live attachment object.
 struct AttachmentResizeChange: Equatable, Sendable {
   let attachmentID: String
+  let kind: String
+  let mediaKey: String
   let offset: Int
   let previousFraction: Double
   let updatedFraction: Double
@@ -113,6 +115,8 @@ struct AttachmentResizeChange: Equatable, Sendable {
   func mapped(through map: EditorPositionMap) -> AttachmentResizeChange {
     AttachmentResizeChange(
       attachmentID: attachmentID,
+      kind: kind,
+      mediaKey: mediaKey,
       offset: map.map(offset),
       previousFraction: previousFraction,
       updatedFraction: updatedFraction
@@ -183,6 +187,117 @@ enum EditorOperation {
     case .batch(let ops):
       return ops.contains { $0.conflicts(with: map) }
     }
+  }
+}
+
+/// Resolve the entire group before touching TextKit. The scratch string shares
+/// providers with storage, so stage their mutable values separately.
+@MainActor enum ReplayStep {
+  case replaceText(NSRange, NSAttributedString)
+  case setAttributes(AttributeChangeOp, [AttributeChangeOp.Span])
+  case resize(HaruEmbedAttachment, Int, Double)
+  #if os(macOS)
+    case table(HaruTableAttachment, Int, HaruTableBlock)
+  #endif
+
+  static func prepare(_ event: HistoryEvent, undo: Bool, in storage: NSTextStorage) -> [Self]? {
+    var steps: [Self] = []
+    var scratch: NSMutableAttributedString?
+    var length = HaruBlockSentinel.logicalLength(of: storage)
+    var fractions: [ObjectIdentifier: Double] = [:]
+    #if os(macOS)
+      var tables: [UUID: HaruTableBlock] = [:]
+    #endif
+
+    func valid(_ range: NSRange) -> Bool {
+      range.location >= 0 && range.location <= length && range.length >= 0 && range.length <= length - range.location
+    }
+
+    func unique<T>(_ match: (Any?) -> T?) -> (T, Int)? {
+      let text: NSAttributedString = scratch ?? storage
+      var found: (T, Int)?
+      text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: length)) { value, range, stop in
+        guard let target = match(value) else { return }
+        guard found == nil, range.length == 1,
+          (text.string as NSString).character(at: range.location) == 0xFFFC
+        else {
+          found = nil
+          stop.pointee = true
+          return
+        }
+        found = (target, range.location)
+      }
+      return found
+    }
+
+    func needsTargets(_ op: EditorOperation) -> Bool {
+      switch op {
+      case .batch(let ops): return ops.contains(where: needsTargets)
+      case .resizeAttachment, .updateTable: return true
+      case .replaceText, .setAttributes: return false
+      }
+    }
+    // Coalesced typing needs only the evolving logical length.
+    let trackTargets = event.operations.contains(where: needsTargets)
+    func visit(_ operations: [EditorOperation]) -> Bool {
+      let ordered = undo ? Array(operations.reversed()) : operations
+      for operation in ordered {
+        switch operation {
+        case .batch(let nested):
+          guard visit(nested) else { return false }
+        case .replaceText(let op):
+          let range = undo ? op.insertedRange : op.range
+          let replacement = undo ? op.removed : op.inserted
+          guard valid(range) else { return false }
+          if trackTargets {
+            if scratch == nil { scratch = NSMutableAttributedString(attributedString: storage) }
+            scratch?.replaceCharacters(in: range, with: replacement)
+          }
+          length += replacement.length - range.length
+          steps.append(.replaceText(range, replacement))
+        case .setAttributes(let op):
+          let spans = undo ? op.before : op.after
+          guard valid(op.range), spans.allSatisfy({ valid($0.range) }),
+            op.key != .attachment, op.key != RichRun.key("payload"), op.key != RichRun.key("tableHeader")
+          else { return false }
+          steps.append(.setAttributes(op, spans))
+        case .resizeAttachment(let change):
+          guard let (embed, offset) = unique({ value -> HaruEmbedAttachment? in
+            guard let embed = value as? HaruEmbedAttachment, embed.embedID == change.attachmentID else { return nil }
+            return embed
+          }), embed.kindRaw == change.kind, embed.mediaKey == change.mediaKey else { return false }
+          let key = ObjectIdentifier(embed)
+          let expected = undo ? change.updatedFraction : change.previousFraction
+          guard abs((fractions[key] ?? embed.displayFraction) - expected) < 0.000001 else { return false }
+          let fraction = undo ? change.previousFraction : change.updatedFraction
+          fractions[key] = fraction
+          steps.append(.resize(embed, offset, fraction))
+        case .updateTable(let change):
+          #if os(macOS)
+            guard let (attachment, offset) = unique({ value -> HaruTableAttachment? in
+              guard let table = value as? HaruTableAttachment, table.tableID == change.tableID else { return nil }
+              return table
+            }) else { return false }
+            let text: NSAttributedString = scratch ?? storage
+            let expected = undo ? change.after : change.before
+            let payload = text.attribute(RichRun.key("payload"), at: offset, effectiveRange: nil)
+            guard text.attribute(RichRun.key("tableHeader"), at: offset, effectiveRange: nil) != nil,
+              (tables[change.tableID] ?? attachment.table) == expected,
+              (tables[change.tableID] ?? HaruTablePayload.table(in: payload)) == expected
+            else { return false }
+            let table = undo ? change.before : change.after
+            tables[change.tableID] = table
+            steps.append(.table(attachment, offset, table))
+          #else
+            // UIKit's payload has no table UUID. An offset cannot establish identity.
+            return false
+          #endif
+        }
+      }
+      return true
+    }
+    guard visit(event.operations), !steps.isEmpty else { return nil }
+    return steps
   }
 }
 

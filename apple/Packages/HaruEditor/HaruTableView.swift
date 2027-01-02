@@ -1290,6 +1290,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func commitTableMutation(_ updated: HaruTableBlock) {
+    guard attachment.isEditable else { return }
     var updated = updated
     let widths = attachment.layout.manualWidths.filter { $0.key < updated.columnCount }
     updated.widths = widths.isEmpty ? nil : widths
@@ -1324,6 +1325,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   // MARK: - Keyboard Navigation
 
   private func navigateTab(backward: Bool) {
+    guard attachment.isEditable else { return }
     guard let pos = activeCell else { return }
     commitCellIfNeeded()
     let cols = attachment.table.columnCount
@@ -1554,6 +1556,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   // MARK: - Contextual Row / Column / Alignment Menu
 
   @objc private func appendRowAction(_ sender: Any?) {
+    guard attachment.isEditable else { return }
     commitCellIfNeeded()
     let nextRow = attachment.table.totalRowCount
     commitTableMutation(attachment.table.insertingRow(at: nextRow))
@@ -1561,6 +1564,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   @objc private func appendColumnAction(_ sender: Any?) {
+    guard attachment.isEditable else { return }
     commitCellIfNeeded()
     let nextCol = attachment.table.columnCount
     attachment.layout.adjustManualWidthsForColumnInsert(at: nextCol)
@@ -1616,26 +1620,31 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   @objc private func menuMoveRowDown(_ s: NSMenuItem) { let r = menuPos(s).row; commitTableMutation(attachment.table.movingRow(from: r, to: r + 1)) }
   @objc private func menuDeleteRow(_ s: NSMenuItem) { commitTableMutation(attachment.table.deletingRow(at: menuPos(s).row)) }
   @objc private func menuInsertColLeft(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     let idx = menuPos(s).col
     attachment.layout.adjustManualWidthsForColumnInsert(at: idx)
     commitTableMutation(attachment.table.insertingColumn(at: idx))
   }
   @objc private func menuInsertColRight(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     let idx = menuPos(s).col + 1
     attachment.layout.adjustManualWidthsForColumnInsert(at: idx)
     commitTableMutation(attachment.table.insertingColumn(at: idx))
   }
   @objc private func menuMoveColLeft(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     let c = menuPos(s).col
     attachment.layout.adjustManualWidthsForColumnMove(from: c, to: c - 1)
     commitTableMutation(attachment.table.movingColumn(from: c, to: c - 1))
   }
   @objc private func menuMoveColRight(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     let c = menuPos(s).col
     attachment.layout.adjustManualWidthsForColumnMove(from: c, to: c + 1)
     commitTableMutation(attachment.table.movingColumn(from: c, to: c + 1))
   }
   @objc private func menuDeleteCol(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     let c = menuPos(s).col
     attachment.layout.adjustManualWidthsForColumnDelete(at: c)
     commitTableMutation(attachment.table.deletingColumn(at: c))
@@ -1654,6 +1663,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     board.setString(attachment.table.toTSV(), forType: .string)
   }
   @objc private func menuDeleteTable(_ s: NSMenuItem) {
+    guard attachment.isEditable else { return }
     isEditingCell = false
     cellEditor.isHidden = true
     attachment.onDeleteTable?()

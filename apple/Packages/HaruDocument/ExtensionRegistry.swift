@@ -83,24 +83,34 @@ public struct DecorationProvider: Sendable {
 }
 
 public struct ExtensionRegistry: Sendable {
+    private struct Registration: Sendable {
+        let id: String
+        let rules: [InputRule]
+        let providers: [DecorationProvider]
+    }
+
+    private var registrations: [Registration] = []
     public private(set) var inputRules: [InputRule] = []
     public private(set) var decorationProviders: [DecorationProvider] = []
-    public private(set) var registeredExtensions: [String] = []
+    public var registeredExtensions: [String] { registrations.map(\.id) }
 
     public init() {}
 
+    /// Returns false without changing the registry if the extension ID is already in use.
+    @discardableResult
     public mutating func register(
         extensionID: String,
         inputRules: [InputRule] = [],
         decorationProviders: [DecorationProvider] = []
-    ) {
-        if !registeredExtensions.contains(extensionID) {
-            registeredExtensions.append(extensionID)
-        }
-        self.inputRules.append(contentsOf: inputRules)
-        self.inputRules.sort { $0.priority > $1.priority }
-        self.decorationProviders.append(contentsOf: decorationProviders)
-        self.decorationProviders.sort { $0.priority > $1.priority }
+    ) -> Bool {
+        guard !registrations.contains(where: { $0.id == extensionID }) else { return false }
+        let index = registrations.firstIndex { $0.id > extensionID } ?? registrations.endIndex
+        registrations.insert(Registration(id: extensionID, rules: inputRules, providers: decorationProviders), at: index)
+
+        // Stable priority sorting preserves extension ID order, then declaration order for ties.
+        self.inputRules = registrations.flatMap(\.rules).sorted { $0.priority > $1.priority }
+        self.decorationProviders = registrations.flatMap(\.providers).sorted { $0.priority > $1.priority }
+        return true
     }
 
     /// Evaluates input rules in deterministic priority order.
@@ -130,7 +140,7 @@ public struct ExtensionRegistry: Sendable {
     }
 
     /// Default Haru writing extensions: Markdown heading (`# `..`###### `),
-    /// callout (`> [!NOTE]`), code fence (```` ``` ````), and horizontal divider (`---`).
+    /// code fence and horizontal divider (`---`).
     public static func haruDefaults() -> ExtensionRegistry {
         var reg = ExtensionRegistry()
         reg.register(

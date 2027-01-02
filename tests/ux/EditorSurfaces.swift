@@ -6,6 +6,7 @@ import UIKit
 #endif
 
 @MainActor private func checkControls() {
+  ExtensionRegistryTests.run()
   let container = MediaPreviewContainer(frame: CGRect(x: 0, y: 0, width: 624, height: 220))
   var fraction: CGFloat = 0.5
   container.fraction = { fraction }
@@ -486,6 +487,31 @@ import UIKit
 @main struct EditorSurfaces {
   @MainActor static func main() async {
     _ = NSApplication.shared
+    // A23. A read-only click establishes a cell selection. Exercise the real
+    // grid key handler, then enable editing to verify that final Tab still appends.
+    do {
+      let original = HaruTableBlock(alignments: [.left],
+        header: HaruTableRow(strings: ["Name"]), rows: [HaruTableRow(strings: ["Last"])])
+      let attachment = HaruTableAttachment(table: original, baseFont: .systemFont(ofSize: 14))
+      attachment.isEditable = false
+      var commits = 0
+      attachment.onCommit = { [weak attachment] update in
+        commits += 1
+        attachment?.table = update
+      }
+      let grid = HaruTableView(attachment: attachment)
+      grid.frame = NSRect(x: 0, y: 0, width: 420, height: 200)
+      grid.recomputeLayoutNow()
+      grid.beginEditing(cell: HaruTableCellPos(row: original.totalRowCount - 1, col: 0))
+      let tab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil, characters: "\t",
+        charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+      grid.keyDown(with: tab)
+      precondition(commits == 0 && attachment.table == original, "Read-only Tab committed a row")
+      attachment.isEditable = true
+      grid.keyDown(with: tab)
+      precondition(commits == 1 && attachment.table.totalRowCount == original.totalRowCount + 1)
+    }
     checkControls()
     // Match the native interaction harness. No WindowServer activation or
     // stealing focus from the foreground application for a geometry fixture.
@@ -504,10 +530,8 @@ import UIKit
     let bar = DocumentFindView(frame: CGRect(x: 0, y: 185, width: 320, height: 66))
     window.contentView!.addSubview(bar)
     let model = DocumentFindSession()
-    model.currentTextProvider = { (editor.string, editor.documentRevision, 0) }
-    model.onReplaceAll = { ranges, text, revision in
-      precondition(editor.replaceAllSearchMatches(ranges, with: text, expectedRevision: revision))
-    }
+    editor.connectFindSession(model)
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
     model.open(initialQuery: "red", showReplace: true)
     bar.update(model, tint: .systemBlue)
     bar.layoutSubtreeIfNeeded()
@@ -550,7 +574,85 @@ import UIKit
     precondition(bar.replacement.isHiddenOrHasHiddenAncestor)
     precondition(bar.query.onCommand?(.dismiss) == true && !model.isPresented)
     print("PASS AppKit Find, marked text, caret, regex validation, Replace All, undo and redo")
+    await checkFindTargets()
     checkBlockModelInvariants(window: window)
+  }
+
+  @MainActor private static func checkFindTargets() async {
+    let editor = ListTextView(usingTextLayoutManager: true)
+    editor.isEditable = true
+    editor.allowsUndo = true
+    editor.string = "red blue"
+    let session = DocumentFindSession()
+    editor.connectFindSession(session)
+    let bar = DocumentFindView(frame: .zero)
+    session.options.regularExpression = true
+    session.open(initialQuery: "red", showReplace: true)
+    session.replacement = "X"
+    bar.update(session, tint: .systemBlue)
+
+    @MainActor func assertRefused() {
+      let body = editor.string, selection = editor.selectedRange()
+      let undo = editor.editorHistory.undoStack.count, redo = editor.editorHistory.redoStack.count
+      precondition(!session.canNavigate)
+      precondition(bar.query.onCommand?(.next) == true && !session.hasNavigated)
+      precondition(bar.replacement.onCommand?(.submit) == true)
+      session.replaceAll()
+      precondition(editor.string == body && editor.selectedRange() == selection)
+      precondition(editor.editorHistory.undoStack.count == undo && editor.editorHistory.redoStack.count == redo)
+    }
+
+    bar.query.onTextChanged?("blue")
+    precondition(session.matches.isEmpty && editor.appliedSearchHighlightRanges.isEmpty)
+    assertRefused()
+    try? await Task.sleep(for: .milliseconds(240))
+    precondition(session.activeMatch == NSRange(location: 4, length: 4))
+    session.open(initialQuery: "red")
+    editor.string = "new red blue"
+    session.documentDidChange(text: editor.string, revision: editor.documentRevision)
+    assertRefused()
+    bar.query.onTextChanged?("[")
+    assertRefused()
+    try? await Task.sleep(for: .milliseconds(240))
+    precondition(session.regexError != nil)
+    assertRefused()
+
+    bar.query.onTextChanged?("blue")
+    session.close()
+    session.open(initialQuery: "red")
+    try? await Task.sleep(for: .milliseconds(240))
+    precondition(session.activeMatch == NSRange(location: 4, length: 3))
+    session.options.caseSensitive.toggle()
+    assertRefused()
+    session.optionsChanged()
+    let revision = editor.documentRevision
+    editor.editorHistory.reset(documentID: UUID())
+    precondition(editor.documentRevision == revision)
+    assertRefused()
+    session.open()
+    editor.textStorage!.replaceCharacters(in: NSRange(location: 0, length: 3), with: "other")
+    assertRefused()
+
+    editor.string = String(repeating: "a", count: 10_001)
+    session.open(initialQuery: "a", showReplace: true)
+    session.replacement = "bb"
+    precondition(session.truncated && session.message != nil)
+    session.replaceAll()
+    precondition(editor.string.utf16.count == 10_001 && editor.editorHistory.undoStack.isEmpty)
+    editor.richEditing = true
+    for body in ["a a\u{fffc}", "a\n• item"] {
+      editor.string = body
+      session.open(initialQuery: "a\u{fffc}|a|• ")
+      precondition(session.matches.count == 2)
+      session.replaceAll()
+      precondition(session.replacementError != nil && editor.string == body && editor.editorHistory.undoStack.isEmpty)
+    }
+    editor.string = "red"
+    session.open(initialQuery: "(red)")
+    session.replacement = "$1"
+    session.replaceCurrent()
+    precondition(editor.string == "$1")
+    print("PASS Find invalidation, cancellation, record identity, protected targets, cap and literal replacement")
   }
 
   @MainActor private static func checkBlockModelInvariants(window: NSWindow) {

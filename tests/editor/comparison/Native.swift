@@ -10,7 +10,7 @@ import AppKit
     let window = FixtureWindow(contentRect: NSRect(x: -3000, y: 100, width: 520, height: 300),
       styleMask: .borderless, backing: .buffered, defer: false)
 
-    func run(_ id: String, _ body: String, _ start: Int, _ length: Int = 0,
+    func run(_ id: String?, _ body: String, _ start: Int, _ length: Int = 0,
       _ kind: String? = nil, _ action: (ListTextView) -> Void) {
       let view = ListTextView(usingTextLayoutManager: true)
       view.frame = window.contentView!.bounds
@@ -29,6 +29,7 @@ import AppKit
       view.loadRich(body, runs: runs, embeds: [])
       view.setSelectedRange(NSRange(location: start, length: length))
       action(view)
+      guard let id else { return }
       let snapshot = view.projection.publication(in: view.textStorage!)
       let result: [String: Any] = [
         "id": id, "text": snapshot.body, "caret": view.selectedRange().location,
@@ -58,7 +59,39 @@ import AppKit
     run("P02", "abcdef", 3, 0, "fence") { paste($0, "xx") }
     run("P03", "abcdef", 3, 0, "bold") { paste($0, "xx") }
     run("P04", "abcdef", 3, 0, "heading") { paste($0, "xx") }
-    run("A25", "a*hi*b", 0, 6) { paste($0, "https://example.org") }
+    let destination = "https://example.org"
+    func checkLink(_ id: String?, _ body: String, _ start: Int, _ length: Int,
+      _ kind: String? = nil, ranges: [NSRange]? = nil) {
+      run(id, body, start, length, kind) { view in
+        let storage = view.textStorage!
+        let before = view.projection.publication(in: storage)
+        let links = (ranges ?? [NSRange(location: start, length: length)]).map {
+          RichRun(kind: "url", start: $0.location, length: $0.length, value: destination)
+        }
+        @MainActor func verify(_ expected: [RichRun]) {
+          let snapshot = view.projection.publication(in: storage)
+          precondition(snapshot.body.utf16.elementsEqual(body.utf16))
+          precondition(snapshot.runs.count == expected.count && Set(snapshot.runs) == Set(expected),
+            "Unexpected URL paste runs for \(body): \(snapshot.runs)")
+        }
+        paste(view, destination)
+        verify(before.runs + links)
+        precondition(view.selectedRange() == NSRange(location: start + length, length: 0))
+        view.undo(nil)
+        verify(before.runs)
+        precondition(view.selectedRange() == NSRange(location: start, length: length))
+        view.redo(nil)
+        verify(before.runs + links)
+      }
+    }
+    checkLink("A25", "a*hi*b", 0, 6)
+    checkLink(nil, "abcdef", 1, 3)
+    for kind in ["bold", "italic", "heading", "quote"] {
+      checkLink(nil, "abcdef", 1, 3, kind)
+    }
+    checkLink(nil, "  a[1]😀  ", 0, 10)
+    checkLink(nil, "one\ntwo", 0, 7, ranges: [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
+    precondition(HaruClipboardPlanner.safePasteURL("javascript:alert(1)") == nil)
     run("A26", "Prior\n", 6) { view in
       for char in "**hey**" { view.insertText(String(char), replacementRange: view.selectedRange()) }
       back(view)

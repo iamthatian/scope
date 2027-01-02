@@ -1228,19 +1228,17 @@
     }
 
     private func replayHistoryEvent(_ event: HistoryEvent, isUndo: Bool, in view: UITextView) -> Bool {
+      guard let body = view as? BodyTextView else { return false }
+      guard let steps = ReplayStep.prepare(event, undo: isUndo, in: view.textStorage) else { return false }
       replaySpan = nil
       transactions.startSemanticReplay(
         owner: isUndo ? .undo : .redo, selection: view.selectedRange)
       applying = true
-      var appliedAny = false
-      let ops = isUndo ? Array(event.operations.reversed()) : event.operations
-      for op in ops {
-        if applyHistoryOperation(op, isUndo: isUndo, in: view) { appliedAny = true }
-      }
+      for step in steps { applyHistoryOperation(step, in: body) }
       applying = false
       guard let state = transactions.finishSemanticReplay() else {
         replaySpan = nil
-        return appliedAny
+        return false
       }
       changed = replaySpan
       replaySpan = nil
@@ -1269,77 +1267,31 @@
       }
     }
 
-    private func applyHistoryOperation(_ op: EditorOperation, isUndo: Bool, in view: UITextView) -> Bool {
+    private func applyHistoryOperation(_ step: ReplayStep, in view: BodyTextView) {
       let storage = view.textStorage
-      switch op {
-      case .replaceText(let rep):
-        let targetRange = isUndo ? rep.insertedRange : rep.range
-        let replacement = isUndo ? rep.removed : rep.inserted
-        (view as? BodyTextView)?.removeTrailingSentinelIfTouchingEOF(targetRange)
-        guard targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length else { return false }
+      switch step {
+      case .replaceText(let targetRange, let replacement):
+        view.removeTrailingSentinelIfTouchingEOF(targetRange)
         storage.replaceCharacters(in: targetRange, with: replacement)
         replaySpan = NSRange(location: targetRange.location, length: replacement.length)
         transactions.replayChanged()
-        return true
 
-      case .setAttributes(let attr):
-        guard attr.range.location >= 0, NSMaxRange(attr.range) <= storage.length else { return false }
-        let spans = isUndo ? attr.before : attr.after
+      case .setAttributes(let attr, let spans):
         storage.beginEditing()
         storage.removeAttribute(attr.key, range: attr.range)
         for span in spans where NSMaxRange(span.range) <= storage.length {
           if let value = span.value { storage.addAttribute(attr.key, value: value, range: span.range) }
         }
         storage.endEditing()
-        guard let body = view as? BodyTextView else { return false }
-        body.projection.recordAttributes(in: attr.range)
+        view.projection.recordAttributes(in: attr.range)
         replaySpan = attr.range
         transactions.replayChanged()
-        return true
 
-      case .updateTable(let change):
-        let table = isUndo ? change.before : change.after
-        let offset = change.offset
-        guard offset >= 0, offset < storage.length else { return false }
-        let range = NSRange(location: offset, length: 1)
-        let attrs = table.attributedPayload().attributes(at: 0, effectiveRange: nil)
-        storage.beginEditing()
-        if let header = attrs[RichRun.key("tableHeader")] {
-          storage.addAttribute(RichRun.key("tableHeader"), value: header, range: range)
-        }
-        if let payload = attrs[RichRun.key("payload")] {
-          storage.addAttribute(RichRun.key("payload"), value: payload, range: range)
-        }
-        storage.endEditing()
-        replaySpan = range
-        transactions.replayChanged()
-        return true
-
-      case .resizeAttachment(let change):
-        let targetFraction = isUndo ? change.previousFraction : change.updatedFraction
-        var targetOffset: Int?
-        var targetEmbed: HaruEmbedAttachment?
-        storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) {
-          value, range, stop in
-          if let embed = value as? HaruEmbedAttachment, embed.embedID == change.attachmentID {
-            targetOffset = range.location
-            targetEmbed = embed
-            stop.pointee = true
-          }
-        }
-        guard let offset = targetOffset, let embed = targetEmbed else { return false }
-        embed.displayFraction = min(1, max(0.1, targetFraction))
+      case .resize(let embed, let offset, let fraction):
+        embed.displayFraction = min(1, max(0.1, fraction))
+        view.projection.invalidateEmbeds()
         replaySpan = NSRange(location: offset, length: 1)
         transactions.replayChanged()
-        return true
-
-      case .batch(let subOps):
-        let ordered = isUndo ? Array(subOps.reversed()) : subOps
-        var any = false
-        for sub in ordered {
-          if applyHistoryOperation(sub, isUndo: isUndo, in: view) { any = true }
-        }
-        return any
       }
     }
 

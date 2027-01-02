@@ -1,6 +1,6 @@
 # Native editor refactor plan
 
-Baseline `c85e72c` · [Behavior audit and reproduction details](EDITOR_BEHAVIOR_AUDIT.md) · [Comparison fixtures](../../tests/editor/comparison/README.md)
+Implementation baseline `a861ca5` · Original audit `c85e72c` · [Behavior audit and reproduction details](EDITOR_BEHAVIOR_AUDIT.md) · [Comparison fixtures](../../tests/editor/comparison/README.md)
 
 **Start two tracks immediately.** Protect edits that can change the wrong content, starting with stale Find results. In the same phase, capture production caret and layout measurements and extract read-only geometry queries. Neither depends on completing the structural editor refactor.
 
@@ -13,6 +13,14 @@ The [selection ownership contracts](EDITOR_SELECTION.md#architecture-and-ownersh
 The [native attachment runtime](EDITOR_ATTACHMENTS.md) and [transaction and extension contracts](#transaction-and-extension-contracts) incorporate the supplied Proton and ProseMirror/Tiptap reviews. The first attachment safety checks belong in phase 0 alongside Find.
 
 The [structural clipboard plan](EDITOR_CLIPBOARD.md) covers extraction, replacement, format selection, transfer and deferred imports. The [V3 migration gates](#v3-migration-gates) below reconcile the complete remediation guide with the existing five phases.
+
+## Implementation status
+
+The first implementation pass covers stale Find operations (A07–A08), read-only table mutation (A23), literal links (A25) and history replay preflight. [EditorGeometry](../../apple/Packages/HaruEditor/EditorGeometry.swift) extracts the existing AppKit caret, block and first-line queries. The current move-handle fallback remains in the view pending visible-line measurements. The selection renderer, persistent transaction cutover, structural clipboard and later gates remain open.
+
+The isolated AppKit surface run used the baseline with the Swift UserDefaults spelling fix (`ebeae0d`) and the editor changes. Read-only final Tab triggered a commit before the fix. It now leaves the table unchanged while the editable control appends one row. Find rejects stale, truncated and protected replacements. Duplicate extension registration is refused before mutation, with stable priority, extension ID and declaration order verified in both registration orders. The native comparison passed its 18 reviewed expectations with six equal snapshots. The full AppKit Lists suite passed, including replay preflight and the empty heading terminator assertion. The iOS simulator type-check covers compilation only.
+
+The original behavior audit is historical evidence. For A25 the new native expectation preserves literal text and compatible marks while retaining Haru’s collapsed caret after paste. Tiptap retains the range selection. For replay, a unique matching provider is a transitional check. Ambiguous media and reconstructed tables without verifiable identity must fail safely until stable occurrence mapping exists.
 
 ## Delivery sequence
 
@@ -28,7 +36,7 @@ Keep scope small within each phase. A07 needs no schema work. A11 can carry a mo
 
 ## V3 migration gates
 
-The supplied remediation guide and the checked-out editor sources share baseline `c85e72c`. These are implementation gates within the existing phases. The narrower selection and attachment plans use the master phase numbers. Probes and read-only prototypes may proceed early. Each production writer needs the persistent transaction contract first.
+The supplied guide refers to `c85e72c`. The implementation starts from `a861ca5`, which adds the audit, fixture infrastructure, Tasks display and icon changes. Source line links describe the original analysis and may move during extraction. These are implementation gates within the existing phases. The narrower selection and attachment plans use the master phase numbers. Probes and read-only prototypes may proceed early. Each production writer needs the persistent transaction contract first.
 
 | Master phase | Guide gates | Exit evidence |
 | --- | --- | --- |
@@ -215,7 +223,7 @@ These rows are cross-checks for the delivery phases. The original audit IDs rema
 
 ## Comparative regression results
 
-**18 paired cases, 2 January 2027.** The offscreen AppKit fixture produced byte-identical output on two runs. Tiptap StarterKit 3.35.4 ran on its locked ProseMirror dependencies in jsdom. [Exact snapshots](../../tests/editor/comparison/baseline.json) include normalized text, UTF-16 selection location and length, and mark kinds and ranges. [Run instructions and limitations](../../tests/editor/comparison/README.md) describe the normalization.
+**Original 18 paired cases, 2 January 2027 (before implementation).** The offscreen AppKit fixture produced byte-identical output on two runs. Tiptap StarterKit 3.35.4 ran on its locked ProseMirror dependencies in jsdom. [Current reviewed snapshots](../../tests/editor/comparison/baseline.json) include normalized text, UTF-16 selection location and length, and mark kinds and ranges. [Run instructions and limitations](../../tests/editor/comparison/README.md) describe the normalization.
 
 | Classification | Cases | Result |
 | --- | --- | --- |

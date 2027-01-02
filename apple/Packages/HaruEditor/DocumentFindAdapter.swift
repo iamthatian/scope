@@ -3,6 +3,48 @@ import AppKit
 // MARK: - Transient TextKit 2 Search Highlights & Revision-Safe Replace
 
 extension ListTextView {
+  /// Find uses logical editor text, including folded text revealed by navigation.
+  /// Nested cell contents and attachment labels belong to the separate block index.
+  func connectFindSession(_ findSession: DocumentFindSession) {
+    let view = self
+    findSession.currentIdentity = { [weak view] in
+      guard let view else { return nil }
+      return .init(record: view.editorHistory.documentID, revision: view.acceptedRevision)
+    }
+    findSession.currentTextProvider = { [weak view] in
+      guard let view, let storage = view.textStorage else { return ("", 0, nil) }
+      let cursor = view.selectedRange().location
+      return (HaruBlockSentinel.logicalString(of: storage), view.documentRevision, cursor == NSNotFound ? nil : cursor)
+    }
+    findSession.onMatchesUpdated = { [weak view, weak findSession] in
+      guard let view, let findSession else { return }
+      if findSession.isPresented && !findSession.matches.isEmpty {
+        view.applySearchHighlights(findSession.matches, activeIndex: findSession.activeIndex)
+      } else {
+        view.clearSearchHighlights()
+      }
+    }
+    findSession.onNavigateToMatch = { [weak view] range in
+      view?.scrollSearchMatchToVisible(range)
+    }
+    findSession.onReplaceCurrent = { [weak view] range, replacement, revision in
+      view?.replaceSearchMatch(range, with: replacement, expectedRevision: revision) ?? false
+    }
+    findSession.onReplaceAll = { [weak view] matches, replacement, revision in
+      view?.replaceAllSearchMatches(matches, with: replacement, expectedRevision: revision) ?? false
+    }
+    findSession.onDismiss = { [weak view] navigatedRange in
+      guard let view else { return }
+      view.clearSearchHighlights()
+      view.window?.makeFirstResponder(view)
+      if let navigatedRange, view.isEditable,
+        NSMaxRange(navigatedRange) <= (view.string as NSString).length
+      {
+        view.setSelectedRange(NSRange(location: navigatedRange.location, length: 0))
+      }
+    }
+  }
+
   /// Searches across both flat document text and collapsed structured blocks
   /// (tables, equations, diagrams, and media/bookmark titles) in document order.
   func searchAllBlocks(
@@ -146,14 +188,29 @@ extension ListTextView {
     return raw.isEmpty ? nil : raw
   }
 
+  private func permitsSearchReplacement(_ range: NSRange, in storage: NSTextStorage) -> Bool {
+    let length = HaruBlockSentinel.logicalLength(of: storage)
+    guard range.location >= 0, range.length > 0, range.location <= length,
+      range.length <= length - range.location,
+      storage.mutableString.range(of: "\u{fffc}", options: .literal, range: range).location == NSNotFound
+    else { return false }
+    guard richEditing, !sourceMode else { return true }
+    guard ListProjection.permitsNativeEdit(range, in: storage) else { return false }
+    // Even a complete prefix is structural. Check interior lines of regex matches too.
+    var offset = range.location
+    while offset < NSMaxRange(range) {
+      if let item = ListProjection.at(offset, in: storage), offset < item.contentStart { return false }
+      offset = NSMaxRange(storage.mutableString.lineRange(for: NSRange(location: offset, length: 0)))
+    }
+    return true
+  }
+
   /// Replaces a single match range in a revision-safe, undoable edit preserving surrounding formatting.
   @discardableResult
-  func replaceSearchMatch(_ range: NSRange, with replacement: String) -> Bool {
-    guard isEditable, !hasMarkedText(), let storage = textStorage else { return false }
-    guard range.location >= 0, NSMaxRange(range) <= storage.length else { return false }
-    let existing = (storage.string as NSString).substring(with: range)
-    // Never replace inline attachment characters.
-    guard !existing.contains("\u{fffc}") else { return false }
+  func replaceSearchMatch(_ range: NSRange, with replacement: String, expectedRevision: UInt64? = nil) -> Bool {
+    guard isEditable, !hasMarkedText(), expectedRevision == nil || expectedRevision == documentRevision,
+      let storage = textStorage, permitsSearchReplacement(range, in: storage)
+    else { return false }
     forcedNativeIntent = (.findReplace, .replaceAll, .isolate)
     guard shouldChangeText(in: range, replacementString: replacement) else {
       forcedNativeIntent = nil
@@ -179,15 +236,9 @@ extension ListTextView {
       let storage = textStorage, !matches.isEmpty
     else { return false }
 
-    let ns = storage.string as NSString
-    let validMatches = matches
-      .filter { r in
-        r.location >= 0 && NSMaxRange(r) <= storage.length
-          && !ns.substring(with: r).contains("\u{fffc}")
-      }
-      .sorted { $0.location > $1.location }
-
-    guard !validMatches.isEmpty, zip(validMatches, validMatches.dropFirst()).allSatisfy({
+    guard matches.allSatisfy({ permitsSearchReplacement($0, in: storage) }) else { return false }
+    let validMatches = matches.sorted { $0.location > $1.location }
+    guard zip(validMatches, validMatches.dropFirst()).allSatisfy({
       NSMaxRange($1) <= $0.location
     }) else { return false }
 

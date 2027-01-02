@@ -1061,7 +1061,12 @@ struct Lists {
       let h1 = WritingAction.block(alias: "h1", insertion: "# ")!
       editor.executeSlashStyle(h1, replacing: NSRange(location: 0, length: 8))
       undo.endUndoGrouping()
-      precondition(editor.string.isEmpty, "Slash trigger was not removed")
+      // A blank heading stores its style on the paragraph terminator.
+      let headingStorage = editor.textStorage!
+      precondition(HaruBlockSentinel.logicalString(of: headingStorage) == "\n"
+        && headingStorage.attribute(RichRun.key("heading"), at: 0, effectiveRange: nil) as? String == "1"
+        && editor.selectedRange() == NSRange(location: 0, length: 0),
+        "Slash trigger should become a single empty heading")
       precondition(editor.typingAttributes[RichRun.key("heading")] as? String == "1",
                    "Empty heading line lost heading typingAttributes")
       undo.undo()
@@ -1969,6 +1974,93 @@ struct Lists {
       }
       func logical(_ editor: ListTextView) -> String {
         HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      }
+
+      // A refused replay must leave the event available through the native undo bridge.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let storage = editor.textStorage!
+        let first = NSRange(location: 0, length: 1)
+        let second = NSRange(location: 2, length: 1)
+        let media = HaruEmbedAttachment(embedID: "photo", kindRaw: "image")
+        media.displayFraction = 0.5
+        let other = HaruEmbedAttachment(embedID: "other", kindRaw: "image")
+        other.displayFraction = 0.5
+        editor.loadRich("\u{fffc}\n\u{fffc}", runs: [], embeds: [])
+        storage.addAttribute(.attachment, value: media, range: first)
+        storage.addAttribute(.attachment, value: other, range: second)
+        editor.recordAttachmentResize(embed: media, offset: 0, previousFraction: 1, updatedFraction: 0.5)
+        let bridge = editor.undoManager!
+        let id = editor.editorHistory.undoStack.last!.id
+        _ = editor.takePublication()
+        let selection = editor.selectedRange()
+        func refused() {
+          bridge.undo()
+          precondition(editor.editorHistory.undoStack.last?.id == id && !bridge.canRedo)
+          precondition(editor.selectedRange() == selection && editor.takePublication() == nil)
+          precondition(media.displayFraction == 0.5 && other.displayFraction == 0.5)
+        }
+        storage.addAttribute(.attachment, value: other, range: first)
+        refused()
+        storage.addAttribute(.attachment, value: media, range: second)
+        let duplicate = HaruEmbedAttachment(embedID: "photo", kindRaw: "image")
+        duplicate.displayFraction = 0.5
+        storage.addAttribute(.attachment, value: duplicate, range: first)
+        refused()
+        precondition(duplicate.displayFraction == 0.5)
+        storage.addAttribute(.attachment, value: other, range: first)
+        media.kindRaw = "video"
+        refused()
+        media.kindRaw = "image"
+        bridge.undo()
+        precondition(media.displayFraction == 1 && other.displayFraction == 0.5 && bridge.canRedo)
+        bridge.redo()
+        precondition(media.displayFraction == 0.5)
+
+        // Undo would first delete the first placement, then fail on a missing resize.
+        let bookmark = SelectionBookmark(range: editor.selectedRange())
+        let deletion = TextReplacementOp(range: NSRange(location: 0, length: 0),
+          removed: NSAttributedString(string: ""), inserted: storage.attributedSubstring(from: first))
+        let resize = AttachmentResizeChange(attachmentID: "other", kind: "image", mediaKey: "other",
+          offset: 0, previousFraction: 1, updatedFraction: 0.5)
+        precondition(editor.editorHistory.record(origin: .userDrag, intent: .resizeAttachment, policy: .isolate,
+          operation: .batch([.resizeAttachment(resize), .replaceText(deletion)]),
+          selectionBefore: bookmark, selectionAfter: bookmark))
+        let before = storage.string
+        _ = editor.takePublication()
+        bridge.undo()
+        precondition(storage.string == before && other.displayFraction == 0.5 && !bridge.canRedo)
+        precondition(editor.takePublication() == nil)
+      }
+
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("/x", runs: [], embeds: [])
+        editor.executeSlashStyle(.table, replacing: NSRange(location: 0, length: 2))
+        let storage = editor.textStorage!
+        let first = NSRange(location: 0, length: 1)
+        let original = storage.attribute(.attachment, at: 0, effectiveRange: nil) as! HaruTableAttachment
+        let before = original.table
+        var after = before
+        after.rows[0].cells[0] = HaruTableCell("Updated")
+        original.onCommit?(after)
+        precondition(original.table == after)
+        let id = editor.editorHistory.undoStack.last!.id
+        _ = editor.takePublication()
+        storage.removeAttribute(.attachment, range: first)
+        editor.syncTables(in: first)
+        let rebuilt = storage.attribute(.attachment, at: 0, effectiveRange: nil) as! HaruTableAttachment
+        precondition(rebuilt.tableID != original.tableID)
+        editor.undoManager!.undo()
+        precondition(rebuilt.table == after && editor.editorHistory.undoStack.last?.id == id)
+        precondition(editor.takePublication() == nil)
+        storage.addAttribute(.attachment, value: original, range: first)
+        editor.undoManager!.undo()
+        precondition(original.table == before)
+        editor.undoManager!.redo()
+        precondition(original.table == after)
       }
 
       // 1. Code double-Return escape creates three isolated events and round-trips undo/redo.

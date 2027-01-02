@@ -10,6 +10,8 @@ mkdir "$dir/src"
 fixture=tests/ux/EditorSurfaces.swift
 if [[ ${HARU_EDITOR_COMPARISON:-0} == 1 && $# == 0 ]]; then
   fixture=tests/editor/comparison/Native.swift
+else
+  cp tests/editor/ExtensionRegistryTests.swift "$dir/src/"
 fi
 cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift "$fixture" "$dir/src/"
 if (( $# == 0 )); then

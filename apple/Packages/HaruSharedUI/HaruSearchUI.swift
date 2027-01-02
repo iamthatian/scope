@@ -244,7 +244,7 @@ import SwiftUI
       field(query, search, String(localized: "Find in document…"))
       field(replacement, replace, String(localized: "Replace with…"))
       query.onTextChanged = { [weak self] text in
-        guard let session = self?.session, session.query != text else { return }
+        guard let session = self?.session, !session.query.utf8.elementsEqual(text.utf8) else { return }
         session.query = text
         session.queryChanged()
       }
@@ -324,13 +324,13 @@ import SwiftUI
         HaruSearchAccessibility.announceCount(model.countDisplay)
       }
       count.isHidden = model.query.isEmpty
-      error.stringValue = model.regexError ?? ""
-      error.isHidden = model.regexError == nil
+      error.stringValue = model.message ?? ""
+      error.isHidden = model.message == nil
       replace.isHidden = !model.isReplacePresented || !model.canReplace
-      previous.isEnabled = !model.matches.isEmpty
+      previous.isEnabled = model.canNavigate
       next.isEnabled = previous.isEnabled
-      all.isEnabled = previous.isEnabled
-      one.isEnabled = model.activeMatch != nil
+      one.isEnabled = previous.isEnabled && model.canReplace
+      all.isEnabled = one.isEnabled && !model.truncated
       refreshBorder()
       invalidateIntrinsicContentSize()
       needsLayout = true

@@ -248,6 +248,14 @@ enum HaruClipboardPlanner {
     haruSmartLinkPaste(url: url, selected: selected)
   }
 
+  static func safePasteURL(_ value: String) -> String? {
+    // The existing bridge exposes Rust's is_safe_url only through smart-link
+    // paste. A fixed eligible label tests the URL independently of the rich
+    // selection, which may contain brackets and paragraph boundaries.
+    guard smartLink(url: value, selected: "label") != nil else { return nil }
+    return value.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   static func sanitizeFilename(_ name: String) -> String {
     haruSanitizeFilename(name: name)
   }
@@ -679,6 +687,40 @@ extension HaruRichClipboardFragment {
     return part
   }
 
+  // A rich label is already document content. Keep its exact UTF-16 text,
+  // compatible marks and object instances instead of reparsing it as Markdown.
+  private static func linking(_ url: String, in storage: NSAttributedString,
+    selection: NSRange) -> EditorPaste
+  {
+    let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: selection))
+    let text = part.string as NSString
+    let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\u{fffc}"))
+    var start = 0
+    var changed = false
+    while start < part.length {
+      let rest = NSRange(location: start, length: part.length - start)
+      let boundary = text.rangeOfCharacter(from: separators, range: rest).location
+      let end = min(boundary, part.length)
+      let offset = selection.location + start
+      let content = ListProjection.at(offset, in: storage)?.contentStart ?? offset
+      let lower = max(offset, content)
+      if lower < selection.location + end {
+        let range = NSRange(location: lower, length: selection.location + end - lower)
+        storage.enumerateAttributes(in: range) { attrs, span, _ in
+          guard attrs[.attachment] == nil, attrs[HaruBlockSentinel.attributeKey] == nil,
+            attrs[RichRun.key("code")] == nil, attrs[RichRun.key("fence")] == nil,
+            attrs[RichRun.key("payload")] == nil, attrs[RichRun.key("url")] as? String != url
+          else { return }
+          part.addAttribute(RichRun.key("url"), value: url,
+            range: NSRange(location: span.location - selection.location, length: span.length))
+          changed = true
+        }
+      }
+      start = end + 1
+    }
+    return changed ? .rich(part) : .handled
+  }
+
   static func route(
     storage: NSAttributedString, selection: NSRange, rich: Bool,
     plain: String?, uri: String?, markdown: @autoclosure () -> String?,
@@ -699,9 +741,16 @@ extension HaruRichClipboardFragment {
       return .text(raw)
     }
     let selected = selection.length > 0 ? (storage.string as NSString).substring(with: selection) : nil
-    if let selected, let url = uri ?? plain,
-      let link = HaruClipboardPlanner.smartLink(url: url, selected: selected) {
-      return rich ? .rich(RichDocument.pasted(link).attributed()) : .text(link)
+    if let selected, let url = uri ?? plain {
+      if rich {
+        // A visible URL remains an ordinary replacement, as in source mode.
+        if let target = HaruClipboardPlanner.safePasteURL(url),
+          HaruClipboardPlanner.safePasteURL(selected) == nil {
+          return linking(target, in: storage, selection: selection)
+        }
+      } else if let link = HaruClipboardPlanner.smartLink(url: url, selected: selected) {
+        return .text(link)
+      }
     }
     if rich, let fragment = HaruRichClipboardFragment.decode(native()) {
       return .rich(fragment.attributed(resolve: resolve))

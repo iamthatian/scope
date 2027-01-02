@@ -579,6 +579,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func replayHistoryEvent(_ event: HistoryEvent, isUndo: Bool, in storage: NSTextStorage) -> Bool {
+    guard let steps = ReplayStep.prepare(event, undo: isUndo, in: storage) else { return false }
     replaySpan = nil
     replayPaintSpan = nil
     repaintedReplaySteps = 0
@@ -588,13 +589,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       serial: layoutEditSerial
     )
     applying = true
-    var appliedAny = false
-    let ops = isUndo ? Array(event.operations.reversed()) : event.operations
-    for op in ops {
-      if applyHistoryOperation(op, isUndo: isUndo, in: storage) {
-        appliedAny = true
-      }
-    }
+    for step in steps { applyHistoryOperation(step, in: storage) }
     applying = false
 
     let targetBookmark = editorHistory.originatedHere(event)
@@ -608,7 +603,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard let state = transactions.finishSemanticReplay(serial: layoutEditSerial) else {
       replaySpan = nil
       replayPaintSpan = nil
-      return appliedAny
+      return false
     }
     preformattedChange = repaintedReplaySteps > 0 && layoutEditSerial == state.serial &+ repaintedReplaySteps
     editedSpan = replaySpan
@@ -631,16 +626,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func applyHistoryOperation(_ op: EditorOperation, isUndo: Bool, in storage: NSTextStorage) -> Bool {
-    switch op {
-    case .replaceText(let rep):
-      let targetRange = isUndo ? rep.insertedRange : rep.range
-      let replacement = isUndo ? rep.removed : rep.inserted
+  private func applyHistoryOperation(_ step: ReplayStep, in storage: NSTextStorage) {
+    switch step {
+    case .replaceText(let targetRange, let replacement):
       removeTrailingSentinelIfTouchingEOF(targetRange)
-      guard targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length else {
-        reconcileTrailingSentinel()
-        return false
-      }
       let end = NSMaxRange(targetRange)
       if replacement.length == 0, targetRange.length > 0, end < storage.length,
         storage.mutableString.character(at: end) == 10 {
@@ -661,12 +650,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           syncTables(in: newRange)
         }
       }
-      return true
 
-    case .setAttributes(let attr):
+    case .setAttributes(let attr, let spans):
       let fullRange = attr.range
-      guard fullRange.location >= 0, NSMaxRange(fullRange) <= storage.length else { return false }
-      let spans = isUndo ? attr.before : attr.after
       storage.beginEditing()
       let emphasis = attr.key == RichRun.key("bold") || attr.key == RichRun.key("italic")
       let repaint = emphasis && baseFont != nil && richEditing
@@ -687,91 +673,28 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       recordLayoutEdit(old: fullRange, new: fullRange, repainted: repaint)
       if repaint { repaintedReplaySteps &+= 1 }
       transactions.replayChanged()
-      return true
 
-    case .updateTable(let change):
-      let targetTable = isUndo ? change.before : change.after
-      guard let attachment = resolveTableAttachment(id: change.tableID, fallbackOffset: change.offset, in: storage) else {
-        return false
-      }
-      writeTablePayloadInternal(targetTable, to: attachment, in: storage)
+    case .table(let attachment, let offset, let table):
+      writeTablePayloadInternal(table, to: attachment, at: offset, in: storage)
       transactions.replayChanged()
-      return true
 
-    case .resizeAttachment(let change):
-      let targetFraction = isUndo ? change.previousFraction : change.updatedFraction
-      return applyAttachmentFraction(
-        targetFraction, attachmentID: change.attachmentID, fallbackOffset: change.offset, in: storage)
-
-    case .batch(let subOps):
-      let ordered = isUndo ? Array(subOps.reversed()) : subOps
-      var any = false
-      for sub in ordered {
-        if applyHistoryOperation(sub, isUndo: isUndo, in: storage) { any = true }
-      }
-      return any
+    case .resize(let embed, let offset, let fraction):
+      embed.displayFraction = min(1, max(0.1, fraction))
+      let range = NSRange(location: offset, length: 1)
+      projection.invalidateEmbeds()
+      recordLayoutEdit(old: range, new: range, repainted: true)
+      repaintedReplaySteps &+= 1
+      invalidateLayout(for: range)
+      bumpLayoutRevision()
+      embed.onReflow?()
+      onMediaLayout?()
+      transactions.replayChanged()
     }
-  }
-
-  private func resolveTableAttachment(id: UUID, fallbackOffset: Int, in storage: NSTextStorage) -> HaruTableAttachment? {
-    // First search by semantic tableID so attachment reconstruction or offset shifts still match.
-    var byID: HaruTableAttachment?
-    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, stop in
-      if let table = value as? HaruTableAttachment, table.tableID == id {
-        byID = table
-        stop.pointee = true
-      }
-    }
-    if let byID { return byID }
-    // Fallback to offset (and trigger syncTables if the attachment was reconstructed from payload).
-    if fallbackOffset >= 0, fallbackOffset < storage.length {
-      if let existing = storage.attribute(.attachment, at: fallbackOffset, effectiveRange: nil) as? HaruTableAttachment {
-        return existing
-      }
-      syncTables(in: NSRange(location: fallbackOffset, length: 1))
-      return storage.attribute(.attachment, at: fallbackOffset, effectiveRange: nil) as? HaruTableAttachment
-    }
-    return nil
-  }
-
-  private func applyAttachmentFraction(
-    _ fraction: Double,
-    attachmentID: String,
-    fallbackOffset: Int,
-    in storage: NSTextStorage
-  ) -> Bool {
-    var targetOffset: Int?
-    var targetEmbed: HaruEmbedAttachment?
-    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
-      if let embed = value as? HaruEmbedAttachment, embed.embedID == attachmentID {
-        targetOffset = range.location
-        targetEmbed = embed
-        stop.pointee = true
-      }
-    }
-    if targetEmbed == nil, fallbackOffset >= 0, fallbackOffset < storage.length,
-      let embed = storage.attribute(.attachment, at: fallbackOffset, effectiveRange: nil) as? HaruEmbedAttachment
-    {
-      targetOffset = fallbackOffset
-      targetEmbed = embed
-    }
-    guard let offset = targetOffset, let embed = targetEmbed else { return false }
-    embed.displayFraction = min(1, max(0.1, fraction))
-    let range = NSRange(location: offset, length: 1)
-    projection.invalidateEmbeds()
-    recordLayoutEdit(old: range, new: range, repainted: true)
-    repaintedReplaySteps &+= 1
-    invalidateLayout(for: range)
-    bumpLayoutRevision()
-    embed.onReflow?()
-    onMediaLayout?()
-    transactions.replayChanged()
-    return true
   }
 
   /// Records a completed attachment resize gesture as a single isolated history event.
   func recordAttachmentResize(
-    attachmentID: String,
+    embed: HaruEmbedAttachment,
     offset: Int,
     previousFraction: Double,
     updatedFraction: Double
@@ -783,7 +706,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       intent: .resizeAttachment,
       policy: .isolate,
       operation: .resizeAttachment(AttachmentResizeChange(
-        attachmentID: attachmentID,
+        attachmentID: embed.embedID,
+        kind: embed.kindRaw,
+        mediaKey: embed.mediaKey,
         offset: offset,
         previousFraction: previousFraction,
         updatedFraction: updatedFraction
@@ -1485,7 +1410,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       else { return }
       // One gesture, one isolated history event, recorded on completion.
       self.recordAttachmentResize(
-        attachmentID: embed.embedID,
+        embed: embed,
         offset: offset,
         previousFraction: previous,
         updatedFraction: fraction
@@ -1948,22 +1873,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func firstVisualLineRect(for range: NSRange, in storage: NSTextStorage) -> NSRect? {
-    let origin = textContainerOrigin
-    if range.location < storage.length, let layout = textLayoutManager,
-      let manager = layout.textContentManager,
-      let loc = manager.location(manager.documentRange.location, offsetBy: range.location),
-      let fragment = layout.textLayoutFragment(for: loc),
-      let line = fragment.textLineFragments.first
-    {
-      let frame = fragment.layoutFragmentFrame
-      let lineBounds = line.typographicBounds
-      return NSRect(
-        x: origin.x + frame.minX + lineBounds.minX,
-        y: origin.y + frame.minY + lineBounds.minY,
-        width: max(1, lineBounds.width),
-        height: max(1, lineBounds.height)
-      )
-    }
+    if let measured = geometry.firstVisualLineRect(for: range, in: storage) { return measured }
+    // Preserve the existing move-handle fallback until empty fragments are measured.
     guard let box = blockBounds(for: range, ensureLayout: true) else { return nil }
     return NSRect(x: box.minX, y: box.minY, width: 1, height: 18)
   }
@@ -2102,7 +2013,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       self.applyTablePayload(updated, to: attachment, undoable: true)
     }
     attachment.onDeleteTable = { [weak self, weak attachment] in
-      guard let self, let attachment, let offset = self.tableOffset(for: attachment) else { return }
+      guard let self, self.isEditable, let attachment, attachment.isEditable,
+        let offset = self.tableOffset(for: attachment) else { return }
       self.replaceRich(NSRange(location: offset, length: 1), with: NSAttributedString(string: ""))
       self.window?.makeFirstResponder(self)
     }
@@ -2114,7 +2026,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       if below {
         let after = offset + 1
         if after >= storage.length {
-          self.replaceRich(NSRange(location: storage.length, length: 0), with: NSAttributedString(string: "\n"))
+          if self.isEditable && attachment.isEditable {
+            self.replaceRich(NSRange(location: storage.length, length: 0), with: NSAttributedString(string: "\n"))
+          }
           self.setSelectedRange(NSRange(location: storage.length, length: 0))
         } else {
           let ns = storage.string as NSString
@@ -2158,7 +2072,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     to attachment: HaruTableAttachment,
     undoable: Bool
   ) {
-    guard let storage = textStorage, let offset = tableOffset(for: attachment),
+    guard isEditable, attachment.isEditable, let storage = textStorage, let offset = tableOffset(for: attachment),
       offset < storage.length
     else { return }
     let previous = attachment.table
@@ -2181,8 +2095,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func writeTablePayloadInternal(_ table: HaruTableBlock, to attachment: HaruTableAttachment, in storage: NSTextStorage) {
-    guard let offset = tableOffset(for: attachment), offset < storage.length else { return }
+  private func writeTablePayloadInternal(_ table: HaruTableBlock, to attachment: HaruTableAttachment, at offset: Int, in storage: NSTextStorage) {
     let range = NSRange(location: offset, length: 1)
     let attrs = table.attributedPayload().attributes(at: 0, effectiveRange: nil)
     attachment.table = table
@@ -3274,31 +3187,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   /// Returns the TextKit 2 selection/caret rectangle in view coordinates, ensuring
   /// layout (including the extra line fragment at EOF) before querying.
   func caretSelectionRect(for range: NSRange) -> NSRect? {
-    guard let layout = textLayoutManager, let content = layout.textContentManager else {
-      return nil
-    }
-    let length = textStorage?.length ?? 0
-    let startOffset = min(max(0, range.location), length)
-    let endOffset = min(max(startOffset, NSMaxRange(range)), length)
-    guard let startLoc = content.location(content.documentRange.location, offsetBy: startOffset),
-      let endLoc = content.location(content.documentRange.location, offsetBy: endOffset),
-      let textRange = NSTextRange(location: startLoc, end: endLoc)
-    else { return nil }
-    layout.ensureLayout(for: textRange)
-    if startOffset == length {
-      layout.enumerateTextLayoutFragments(
-        from: startLoc, options: [.ensuresLayout, .ensuresExtraLineFragment]
-      ) { _ in false }
-    }
-    let origin = textContainerOrigin
-    var rect = NSRect.null
-    layout.enumerateTextSegments(in: textRange, type: .selection, options: .rangeNotRequired) { _, seg, _, _ in
-      guard !seg.isNull else { return true }
-      let shifted = seg.offsetBy(dx: origin.x, dy: origin.y)
-      rect = rect.isNull ? shifted : rect.union(shifted)
-      return range.length > 0
-    }
-    return rect.isNull ? nil : rect
+    geometry.caretSelectionRect(for: range)
   }
 
   private var lastOutOfBoundsSeek: (revision: UInt64, width: CGFloat, location: Int)?
@@ -4102,31 +3991,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   func blockBounds(for range: NSRange, ensureLayout: Bool = true) -> NSRect? {
-    let trace = HaruEditorTrace.begin("blockBounds")
-    defer { trace.end() }
-    HaruEditorTrace.count("blockBounds.calls")
-    if ensureLayout { HaruEditorTrace.count("blockBounds.forcedLayouts") }
-    guard range.length > 0,
-      let layout = textLayoutManager, let manager = layout.textContentManager,
-      let startLoc = manager.location(manager.documentRange.location, offsetBy: range.location),
-      let endLoc = manager.location(startLoc, offsetBy: range.length)
-    else { return nil }
-    var unionRect = NSRect.null
-    let origin = textContainerOrigin
-    layout.enumerateTextLayoutFragments(
-      from: startLoc, options: ensureLayout ? [.ensuresLayout] : []
-    ) { fragment in
-      let fragRange = fragment.rangeInElement
-      if fragRange.location.compare(endLoc) != .orderedAscending { return false }
-      if fragRange.endLocation.compare(startLoc) == .orderedDescending {
-        var r = fragment.layoutFragmentFrame
-        r.origin.x += origin.x
-        r.origin.y += origin.y
-        unionRect = unionRect.isNull ? r : unionRect.union(r)
-      }
-      return true
-    }
-    return unionRect.isNull ? nil : unionRect
+    geometry.blockBounds(for: range, ensureLayout: ensureLayout)
   }
 
   // Background decorations and foreground links share one range for this
