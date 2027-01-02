@@ -62,7 +62,59 @@ enum Bookmark {
 #[derive(Deserialize, Serialize)]
 struct Fragment {
     text: String,
-    runs: Vec<Value>,
+    runs: Vec<Run>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Run {
+    range: [usize; 2],
+    values: Value,
+}
+
+impl Fragment {
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        // Native ranges count UTF-16 units. Never round a cut inside a surrogate pair.
+        let mut units = 0;
+        let byte = self.text.char_indices().find_map(|(byte, c)| {
+            let here = units;
+            units += c.len_utf16();
+            (here == at).then_some(byte)
+        })?;
+        let mut right = Fragment {
+            text: self.text.split_off(byte),
+            runs: Vec::new(),
+        };
+        self.runs.retain_mut(|run| {
+            let [start, length] = run.range;
+            let end = start.saturating_add(length);
+            if end > at {
+                right.runs.push(Run {
+                    range: [start.saturating_sub(at), end - start.max(at)],
+                    values: run.values.clone(),
+                });
+            }
+            run.range[1] = length.min(at.saturating_sub(start));
+            start < at
+        });
+        Some(right)
+    }
+}
+
+fn split_spans(spans: &mut Vec<Span>, at: usize, gap: usize) -> Vec<Span> {
+    let mut right = Vec::new();
+    spans.retain_mut(|span| {
+        let [start, length] = span.range;
+        let end = start.saturating_add(length);
+        if end > at {
+            right.push(Span {
+                range: [start.max(at).saturating_add(gap), end - start.max(at)],
+                value: span.value.clone(),
+            });
+        }
+        span.range[1] = length.min(at.saturating_sub(start));
+        start < at
+    });
+    right
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,7 +156,7 @@ enum Operation {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub struct NativeMap {
     start: usize,
     removed: usize,
@@ -145,28 +197,96 @@ impl NativeMap {
         }
     }
 
-    /// An overlapping event is discarded as a unit, including any earlier
-    /// operations already mapped within its batch.
-    fn map_operation(&self, op: &mut Operation) -> bool {
+    // Commute the peer splice through the local replay. Each operation sees
+    // the peer offset in its own source document, including inside batches.
+    fn map_operations(&mut self, ops: &mut Vec<Operation>, undo: bool) -> Result<()> {
+        let count = ops.len();
+        for step in 0..count {
+            let index = if undo {
+                count - step - 1
+            } else {
+                ops.len() - (count - step)
+            };
+            if let Some(right) = self.map_operation(&mut ops[index], undo)? {
+                // Replay the suffix first so the prefix keeps its original offset.
+                ops.insert(index + usize::from(undo), right);
+            }
+        }
+        Ok(())
+    }
+
+    fn map_operation(&mut self, op: &mut Operation, undo: bool) -> Result<Option<Operation>> {
         match op {
             Operation::ReplaceText {
-                range, inserted, ..
+                range,
+                removed,
+                inserted,
+                identity,
             } => {
-                if self.overlaps(*range)
-                    || self.overlaps([range[0], inserted.text.encode_utf16().count()])
-                {
-                    return false;
+                let (source, target) = if undo {
+                    (inserted, removed)
+                } else {
+                    (removed, inserted)
+                };
+                let start = range[0];
+                let len = source.text.encode_utf16().count();
+                let target_len = target.text.encode_utf16().count();
+                if self.overlaps([start, len]) {
+                    if self.removed != 0 || identity.is_some() {
+                        return Err("Conflicting native replacement".into());
+                    }
+                    let cut = self.start - start;
+                    let suffix = source
+                        .split_off(cut)
+                        .ok_or("Invalid native UTF-16 boundary")?;
+                    if !undo {
+                        range[1] = cut;
+                    }
+                    let empty = Fragment {
+                        text: String::new(),
+                        runs: Vec::new(),
+                    };
+                    let offset = self.start.saturating_add(self.inserted);
+                    self.start = start.saturating_add(target_len);
+                    let (removed, inserted) = if undo {
+                        (empty, suffix)
+                    } else {
+                        (suffix, empty)
+                    };
+                    return Ok(Some(Operation::ReplaceText {
+                        range: [offset, if undo { 0 } else { len - cut }],
+                        removed,
+                        inserted,
+                        identity: None,
+                    }));
                 }
-                range[0] = self.point(range[0], true);
+                if self.start.saturating_add(self.removed) <= start {
+                    range[0] = self.point(start, true);
+                } else if self.start >= start.saturating_add(len) {
+                    self.start = (self.start - len).saturating_add(target_len);
+                } else {
+                    return Err("Deleted native insertion anchor".into());
+                }
             }
             Operation::SetAttributes {
                 range,
                 before,
                 after,
-                ..
+                key,
             } => {
                 if self.overlaps(*range) {
-                    return false;
+                    if self.removed != 0 {
+                        return Err("Conflicting native attributes".into());
+                    }
+                    let cut = self.start - range[0];
+                    let right = Operation::SetAttributes {
+                        range: [self.start.saturating_add(self.inserted), range[1] - cut],
+                        before: split_spans(before, self.start, self.inserted),
+                        after: split_spans(after, self.start, self.inserted),
+                        key: key.clone(),
+                    };
+                    range[1] = cut;
+                    return Ok(Some(right));
                 }
                 self.range(range);
                 for span in before.iter_mut().chain(after) {
@@ -175,13 +295,35 @@ impl NativeMap {
             }
             Operation::UpdateTable { _0: change } | Operation::ResizeAttachment { _0: change } => {
                 if self.overlaps([change.offset, 1]) {
-                    return false;
+                    return Err("Deleted native object".into());
                 }
                 change.offset = self.point(change.offset, true);
             }
-            Operation::Batch { _0: ops } => return ops.iter_mut().all(|op| self.map_operation(op)),
+            Operation::Batch { _0: ops } => self.map_operations(ops, undo)?,
         }
-        true
+        Ok(None)
+    }
+}
+
+// If an event is discarded, its edits stay in the document. Older history
+// must cross those edits as well as the peer splice.
+fn local_maps(ops: &[Operation], undo: bool, maps: &mut Vec<NativeMap>) {
+    for op in ops {
+        match op {
+            Operation::ReplaceText {
+                range, inserted, ..
+            } => {
+                let old = range[1];
+                let new = inserted.text.encode_utf16().count();
+                maps.push(NativeMap {
+                    start: range[0],
+                    removed: if undo { old } else { new },
+                    inserted: if undo { new } else { old },
+                });
+            }
+            Operation::Batch { _0: nested } => local_maps(nested, undo, maps),
+            _ => {}
+        }
     }
 }
 
@@ -349,19 +491,45 @@ impl EditorSession {
         }
         self.close_native_group();
         let mut dropped = Vec::new();
-        for (id, event) in &mut self.native_events {
-            let payload = &mut event.payload;
-            for map in maps {
-                if !payload
-                    .operations
-                    .iter_mut()
-                    .all(|op| map.map_operation(op))
-                {
-                    dropped.push(id.clone());
-                    break;
+        for undo in [true, false] {
+            let mut pending: Vec<_> = maps
+                .iter()
+                .copied()
+                .filter(|m| m.removed != 0 || m.inserted != 0)
+                .collect();
+            let ids = if undo {
+                &self.history_ids
+            } else {
+                &self.redo_history_ids
+            };
+            for index in 0..ids.len() {
+                let id = &ids[if undo { ids.len() - index - 1 } else { index }];
+                let Some(event) = self.native_events.get_mut(id) else {
+                    continue;
+                };
+                let payload = &mut event.payload;
+                let mut retained = Vec::new();
+                local_maps(&payload.operations, undo, &mut retained);
+                let mut projected = pending.clone();
+                for map in &mut projected {
+                    let (source, target) = if undo {
+                        (&mut payload.after, &mut payload.before)
+                    } else {
+                        (&mut payload.before, &mut payload.after)
+                    };
+                    map.bookmark(source);
+                    if map.map_operations(&mut payload.operations, undo).is_err() {
+                        dropped.push(id.clone());
+                        if !undo {
+                            retained.reverse();
+                        }
+                        retained.append(&mut pending);
+                        projected = retained;
+                        break;
+                    }
+                    map.bookmark(target);
                 }
-                map.bookmark(&mut payload.before);
-                map.bookmark(&mut payload.after);
+                pending = projected;
             }
         }
         self.history_drop(&dropped);
@@ -391,6 +559,167 @@ mod tests {
             "typing",
             None,
         )
+    }
+
+    fn splice(start: usize, old: &str, new: &str) -> Value {
+        json!({"replaceText":{
+            "range":[start,old.encode_utf16().count()],
+            "removed":{"text":old,"runs":[]},
+            "inserted":{"text":new,"runs":[]}
+        }})
+    }
+
+    fn peer(start: usize) -> NativeMap {
+        NativeMap {
+            start,
+            removed: 0,
+            inserted: 1,
+        }
+    }
+
+    // Exercise the same exact source match and evolving UTF-16 coordinates as
+    // the native preflight, in both directions.
+    fn replay(session: &mut EditorSession, id: &str, body: &str, undo: bool) -> String {
+        fn apply(ops: &[Operation], body: &mut Vec<u16>, undo: bool) {
+            for i in 0..ops.len() {
+                match &ops[if undo { ops.len() - 1 - i } else { i }] {
+                    Operation::ReplaceText {
+                        range,
+                        removed,
+                        inserted,
+                        ..
+                    } => {
+                        assert_eq!(range[1], removed.text.encode_utf16().count());
+                        let (source, target) = if undo {
+                            (inserted, removed)
+                        } else {
+                            (removed, inserted)
+                        };
+                        let expected = source.text.encode_utf16().collect::<Vec<_>>();
+                        let slice = range[0]..range[0] + expected.len();
+                        assert_eq!(body[slice.clone()], expected);
+                        body.splice(slice, target.text.encode_utf16());
+                    }
+                    Operation::Batch { _0 } => apply(_0, body, undo),
+                    Operation::SetAttributes { .. } => {}
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let mut body = body.encode_utf16().collect::<Vec<_>>();
+        apply(
+            &session.native_events[id].payload.operations,
+            &mut body,
+            undo,
+        );
+        if undo {
+            session.history_undo(id).unwrap();
+        } else {
+            session.history_redo(id).unwrap();
+        }
+        String::from_utf16(&body).unwrap()
+    }
+
+    #[test]
+    fn peer_insertions_split_nested_text_runs_and_mark_spans() {
+        let mut session = EditorSession::new("doc", 1);
+        session.use_native_history();
+        let mut text = splice(1, "z", "ab😀cd");
+        text["replaceText"]["inserted"]["runs"] = json!([
+            {"range":[1,4],"values":{"font":{"native":"token"}}}
+        ]);
+        let op = json!({"batch":{"_0":[text,{"setAttributes":{
+            "range":[1,6],"key":"bold","before":[{"range":[1,6]}],
+            "after":[{"range":[1,6],"value":{"flag":{"_0":true}}}]
+        }}]}});
+        session
+            .record_native("a".into(), record(op, "paste", None))
+            .unwrap();
+        session.remap_native(&[peer(3), peer(6)]).unwrap();
+        let event = session.native_event("a").unwrap();
+        // Both insertions project just past the restored "z", before offset 5.
+        assert_eq!(event["payload"]["before"]["text"]["head"]["offset"], 7);
+        let ops = &event["payload"]["operations"][0]["batch"]["_0"];
+        for (index, (start, run)) in [(1, [1, 1]), (4, [0, 2]), (7, [0, 1])]
+            .into_iter()
+            .enumerate()
+        {
+            let fragment = &ops[index]["replaceText"]["inserted"];
+            assert_eq!(fragment["runs"][0]["range"], json!(run));
+            assert_eq!(fragment["runs"][0]["values"]["font"]["native"], "token");
+            let mark = &ops[index + 3]["setAttributes"];
+            for field in ["before", "after"] {
+                assert_eq!(mark[field][0]["range"], json!([start, 2]));
+            }
+        }
+        assert_eq!(replay(&mut session, "a", "<abX😀Ycd>", true), "<zXY>");
+        assert_eq!(replay(&mut session, "a", "<zXY>", false), "<abX😀Ycd>");
+        assert_eq!(session.undo_depth(), 0);
+    }
+
+    #[test]
+    fn redo_deletion_preserves_a_peer_insertion_in_restored_text() {
+        let mut session = EditorSession::new("doc", 1);
+        session.use_native_history();
+        session
+            .record_native(
+                "a".into(),
+                record(splice(1, "ab", ""), "deleteBackward", None),
+            )
+            .unwrap();
+        assert_eq!(replay(&mut session, "a", "<>", true), "<ab>");
+        session.remap_native(&[peer(2)]).unwrap();
+        assert_eq!(replay(&mut session, "a", "<aXb>", false), "<X>");
+        assert_eq!(replay(&mut session, "a", "<X>", true), "<aXb>");
+    }
+
+    #[test]
+    fn peer_coordinates_cross_coalesced_steps_and_both_stacks_in_replay_order() {
+        let mut session = EditorSession::new("doc", 1);
+        session.use_native_history();
+        for (id, start, text) in [
+            ("a", 1, "ab"),
+            ("b", 0, "01"),
+            ("c", 2, "23"),
+            ("d", 0, "!"),
+        ] {
+            session
+                .record_native(id.into(), record(splice(start, "", text), "typing", None))
+                .unwrap();
+        }
+        assert_eq!(session.history_ids(), &["a", "b", "d"]);
+        assert_eq!(replay(&mut session, "d", "!0123<ab>", true), "0123<ab>");
+        session.remap_native(&[peer(2), peer(7)]).unwrap();
+        assert_eq!(replay(&mut session, "b", "01X23<aYb>", true), "X<aYb>");
+        assert_eq!(replay(&mut session, "a", "X<aYb>", true), "X<Y>");
+        session.remap_native(&[peer(0)]).unwrap();
+        assert_eq!(replay(&mut session, "a", "ZX<Y>", false), "ZX<aYb>");
+        assert_eq!(replay(&mut session, "b", "ZX<aYb>", false), "Z01X23<aYb>");
+        assert_eq!(
+            replay(&mut session, "d", "Z01X23<aYb>", false),
+            "Z!01X23<aYb>"
+        );
+    }
+
+    #[test]
+    fn discarded_group_keeps_its_surviving_offsets_for_older_undo() {
+        let mut session = EditorSession::new("doc", 1);
+        session.use_native_history();
+        session
+            .record_native("a".into(), record(splice(1, "", "ab"), "typing", None))
+            .unwrap();
+        session
+            .record_native("b".into(), record(splice(0, "", "123"), "typing", None))
+            .unwrap();
+        session
+            .remap_native(&[NativeMap {
+                start: 1,
+                removed: 1,
+                inserted: 1,
+            }])
+            .unwrap();
+        assert_eq!(session.history_ids(), &["a"]);
+        assert_eq!(replay(&mut session, "a", "1X3<ab>", true), "1X3<>");
     }
 
     #[test]

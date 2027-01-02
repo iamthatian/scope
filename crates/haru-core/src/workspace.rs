@@ -600,7 +600,7 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 session.initialize_revision(revision)?;
             }
             let mut state = editor_history_state(&session);
-            state["doc"] = serde_json::to_value(session.project()?)?;
+            state["doc"] = serde_json::to_value(session.prepare_publications()?)?;
             let mut sessions = native_editor_sessions()
                 .lock()
                 .map_err(|_| "Editor session registry unavailable")?;
@@ -610,7 +610,10 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             sessions.insert(session_id, Arc::new(Mutex::new(session)));
             Ok(state)
         }
-        "sessionDispatch" | "sessionReplaceSlice" => {
+        "sessionDispatch"
+        | "sessionReplaceSlice"
+        | "sessionPreparePublication"
+        | "sessionFinishPublication" => {
             let session = native_editor_sessions()
                 .lock()
                 .map_err(|_| "Editor session registry unavailable")?
@@ -618,6 +621,41 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 .cloned()
                 .ok_or("Unknown editor session")?;
             let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
+            let expected = v["expectedRevision"]
+                .as_u64()
+                .ok_or("Missing expectedRevision")?;
+            let expected_document = v["expectedDocumentRevision"]
+                .as_u64()
+                .ok_or("Missing expectedDocumentRevision")?;
+            let operation_id = field(v, "operationId")?;
+            if op == "sessionPreparePublication" {
+                let map = session.prepare_native_publication(
+                    operation_id,
+                    expected,
+                    expected_document,
+                    serde_json::from_value(v.clone())?,
+                )?;
+                return Ok(
+                    json!({"operationId":operation_id, "positionMap":map.map(|m|m.transforms)}),
+                );
+            }
+            if op == "sessionFinishPublication" {
+                session.finish_native_publication(
+                    operation_id,
+                    expected,
+                    expected_document,
+                    v["accepted"]
+                        .as_bool()
+                        .ok_or("Missing publication outcome")?,
+                )?;
+                return Ok(
+                    json!({"operationId":operation_id, "sessionRevision":session.revision(),
+                    "revision":session.native_document_revision()}),
+                );
+            }
+            if session.publication_pending() {
+                return Err("Publication in progress".into());
+            }
             if session.replay_pending() {
                 return Err("History replay in progress".into());
             }
@@ -631,13 +669,6 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?;
-            let expected = v["expectedRevision"]
-                .as_u64()
-                .ok_or("Missing expectedRevision")?;
-            let expected_document = v["expectedDocumentRevision"]
-                .as_u64()
-                .ok_or("Missing expectedDocumentRevision")?;
-            let operation_id = field(v, "operationId")?;
             let prepared =
                 session.dispatch_native(operation_id, expected, expected_document, input, edit)?;
             let mut response = editor_transaction_response(prepared);
@@ -696,6 +727,9 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 .cloned()
                 .ok_or("Unknown editor session")?;
             let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
+            if session.publication_pending() {
+                return Err("Publication in progress".into());
+            }
             if session.replay_pending() && op != "historyFinish" {
                 return Err("History replay in progress".into());
             }
@@ -833,6 +867,79 @@ fn editor_history_state(session: &haru_replica::editor_session::EditorSession) -
 #[cfg(test)]
 mod editor_session_dispatch_tests {
     use super::*;
+    #[test]
+    fn publication_requires_matching_ack_and_preserves_mark_only_changes() {
+        use haru_model::editor_v3::{DocumentV3, Node, Selection};
+        let id = uuid::Uuid::new_v4().to_string();
+        let send = |mut request: Value| {
+            request["sessionId"] = json!(id);
+            dispatch_editor_v3(&request)
+        };
+        let initial = Node::paragraph("p", "é");
+        let next = Node::paragraph("p", "e\u{301}🌱");
+        send(json!({"op":"sessionOpen", "doc":DocumentV3::new(vec![initial.clone()])})).unwrap();
+        let prepare = json!({"op":"sessionPreparePublication","operationId":"typing","expectedRevision":0,
+            "expectedDocumentRevision":0,"baseRevision":9,"start":0,"removed":[initial],"inserted":[next]});
+        let finish = json!({"op":"sessionFinishPublication","operationId":"typing","expectedRevision":0,
+            "expectedDocumentRevision":0,"accepted":true});
+        let map = send(prepare.clone()).unwrap();
+        assert_eq!(
+            map["positionMap"],
+            json!([{"kind":"replaceText","nodeId":"p","start":0,"removedLen":1,"insertedLen":4}])
+        );
+        assert!(send(prepare.clone()).is_err());
+        assert!(send(json!({"op":"historyClear","expectedRevision":0})).is_err());
+        let mut wrong = finish.clone();
+        wrong["operationId"] = "other".into();
+        assert!(send(wrong).is_err());
+        let mut refused = finish.clone();
+        refused["accepted"] = false.into();
+        assert_eq!(send(refused).unwrap()["sessionRevision"], 0);
+        send(prepare.clone()).unwrap();
+        assert_eq!(send(finish.clone()).unwrap()["revision"], 10);
+        assert!(send(finish.clone()).is_err());
+        let mut style = prepare;
+        style["expectedRevision"] = json!(1);
+        style["baseRevision"] = json!(10);
+        style["expectedDocumentRevision"] = json!(10);
+        style["removed"] = json!([next]);
+        style["inserted"][0]["content"]["marks"] =
+            json!([{"kind":{"type":"bold"},"start":2,"length":2}]);
+        assert!(send(style.clone()).is_err());
+        style["operationId"] = "style".into();
+        for (key, invalid) in [
+            ("expectedRevision", 0),
+            ("expectedDocumentRevision", 9),
+            ("start", 1),
+        ] {
+            let mut stale = style.clone();
+            stale[key] = json!(invalid);
+            assert!(send(stale).is_err());
+        }
+        let mut invalid = style.clone();
+        invalid["inserted"][0]["content"]["marks"][0]["length"] = json!(1);
+        assert!(send(invalid).is_err());
+        assert_eq!(send(style).unwrap()["positionMap"], json!([]));
+        send(
+            json!({"op":"sessionFinishPublication","operationId":"style","expectedRevision":1,
+            "expectedDocumentRevision":10,"accepted":true}),
+        )
+        .unwrap();
+        let command = send(
+            json!({"op":"sessionDispatch","operationId":"command","expectedRevision":2,
+            "expectedDocumentRevision":11, "tx":{"base_revision":11,"origin":"command",
+            "steps":[{"step":"replaceText","node_id":"p","start":0,"removed_len":0,"text":"!"}],
+            "selection_before":Selection::caret("p",0)}}),
+        )
+        .unwrap();
+        assert_eq!(
+            command["doc"]["nodes"][0]["content"]["marks"][0]["start"],
+            3
+        );
+        assert_eq!(command["doc"]["nodes"][0]["content"]["text"], "!e\u{301}🌱");
+        send(json!({"op":"sessionClose"})).unwrap();
+    }
+
     #[test]
     fn native_semantic_command_and_history_share_revision_and_reject_replay() {
         let id = uuid::Uuid::new_v4().to_string();
@@ -985,12 +1092,15 @@ mod editor_session_dispatch_tests {
         };
         let record = |revision: u64, start: usize, view: &str, tx: &str, text: &str| {
             let length = text.encode_utf16().count();
-            send(json!({"op":"historyRecord","baseRevision":revision,"txId":tx,
+            send(
+                json!({"op":"historyRecord","baseRevision":revision,"txId":tx,
                 "record":{"view":view,"origin":"userKeyboard","intent":"typing","policy":"coalesce",
                     "time":revision * 100, "interval":500,
                     "bytes":132,"before":caret(start),"after":caret(start+length),
                     "operation":{"replaceText":{"range":[start,0],"removed":{"text":"","runs":[]},
-                        "inserted":{"text":text,"runs":[]}}}}})).unwrap()
+                        "inserted":{"text":text,"runs":[]}}}}}),
+            )
+            .unwrap()
         };
         record(0, 5, "one", "a", "하");
         assert_eq!(record(1, 6, "one", "b", "😀")["undo"], json!(["a"]));

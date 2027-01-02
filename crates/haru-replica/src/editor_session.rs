@@ -29,8 +29,10 @@ use std::time::Instant;
 
 mod native;
 mod native_history;
+mod publication;
 pub use native::{DocumentStructure, NativeEdit, NodeLocation, PreparedEdit, StructuralChange};
 pub use native_history::{NativeMap, NativeRecord};
+pub use publication::NativePublication;
 
 pub const SYSTEM_ORIGIN: &str = "system:";
 pub const EDITOR_ORIGIN_PREFIX: &str = "editor:";
@@ -376,6 +378,9 @@ pub struct EditorSession {
     document_id: String,
     revision: u64,
     native_document_revision: Option<u64>,
+    pending_publication: Option<publication::PendingPublication>,
+    native_staging: Option<EditorTreeReplica>,
+    native_source: Option<(loro::VersionVector, DocumentV3)>,
     accepted_operations: HashSet<String>,
     native_history: bool,
     typing_group: Option<String>,
@@ -428,6 +433,9 @@ impl EditorSession {
             document_id,
             revision: 0,
             native_document_revision: None,
+            pending_publication: None,
+            native_staging: None,
+            native_source: None,
             accepted_operations: HashSet::new(),
             native_history: false,
             typing_group: None,

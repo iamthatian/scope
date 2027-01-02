@@ -548,7 +548,7 @@ impl EditorTreeReplica {
         self.reconcile_v3_children(
             TreeParentId::Root,
             &v3.nodes,
-            true,
+            (0, None),
             &mut existing_by_id,
             &mut retained,
         )?;
@@ -561,6 +561,85 @@ impl EditorTreeReplica {
         }
         self.doc
             .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        Ok(())
+    }
+
+    /// A root splice can only change section ownership until the next
+    /// heading. Unaffected roots already occupy the correct relative order.
+    pub(crate) fn splice_native_roots(
+        &self,
+        old: std::ops::Range<usize>,
+        target: &haru_model::editor_v3::DocumentV3,
+        inserted: usize,
+    ) -> haru_model::Result<()> {
+        use haru_model::editor_v3::{Node, NodeKind};
+        let roots = self.tree.children(TreeParentId::Root).unwrap_or_default();
+        let mut existing = HashMap::new();
+        for &id in roots.get(old.clone()).ok_or("Invalid root splice")? {
+            let name = self
+                .read_string(&self.meta_of(id), "node_id")
+                .ok_or("Missing root identity")?;
+            existing.insert(name, id);
+            self.collect_existing_nodes(TreeParentId::Node(id), &mut existing);
+        }
+        let heading = |n: &Node| matches!(n.kind, NodeKind::Heading { .. });
+        let owner = target.nodes[..old.start]
+            .iter()
+            .rev()
+            .find(|n| heading(n))
+            .map(|n| n.id.as_str());
+        let end = old.start + inserted;
+        let mut retained = std::collections::HashSet::new();
+        self.reconcile_v3_children(
+            TreeParentId::Root,
+            &target.nodes[old.start..end],
+            (old.start, owner),
+            &mut existing,
+            &mut retained,
+        )?;
+        for (_, id) in existing {
+            if !retained.contains(&id) && !self.tree.is_node_deleted(&id).unwrap_or(false) {
+                self.tree.delete(id).map_err(haru_model::Error::replica)?;
+            }
+        }
+        let ids = self.tree.children(TreeParentId::Root).unwrap_or_default();
+        if ids.len() != target.nodes.len()
+            || ids[..old.start] != roots[..old.start]
+            || ids[end..] != roots[old.end..]
+        {
+            return Err("Native splice changed unrelated roots".into());
+        }
+        let next_owner = target.nodes[..end]
+            .iter()
+            .rev()
+            .find(|n| heading(n))
+            .map(|n| n.id.as_str());
+        for (&id, node) in ids[end..].iter().zip(&target.nodes[end..]) {
+            if heading(node) {
+                break;
+            }
+            let meta = self.meta_of(id);
+            if self.read_string(&meta, "section_owner").as_deref() == next_owner {
+                break;
+            }
+            if let Some(owner) = next_owner {
+                meta.insert("section_owner", owner)
+                    .map_err(haru_model::Error::replica)?;
+            } else {
+                meta.delete("section_owner")
+                    .map_err(haru_model::Error::replica)?;
+            }
+        }
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        if inserted > 0 {
+            let mut slice =
+                haru_model::editor_v3::DocumentV3::new(self.read_v3_nodes(&ids[old.start..end])?);
+            haru_model::editor_v3::normalize(&mut slice);
+            if slice.nodes != target.nodes[old.start..end] {
+                return Err("Native splice projection mismatch".into());
+            }
+        }
         Ok(())
     }
 
@@ -693,14 +772,15 @@ impl EditorTreeReplica {
         &self,
         parent: TreeParentId,
         nodes: &[haru_model::editor_v3::Node],
-        track_section_owner: bool,
+        placement: (usize, Option<&str>),
         existing_by_id: &mut HashMap<String, TreeID>,
         retained: &mut std::collections::HashSet<TreeID>,
     ) -> haru_model::Result<()> {
         use haru_model::editor_v3::NodeKind;
-        let mut current_heading: Option<&str> = None;
+        let (offset, mut current_heading) = placement;
 
-        for (target_idx, node) in nodes.iter().enumerate() {
+        for (index, node) in nodes.iter().enumerate() {
+            let target_idx = offset + index;
             let (kind_tag, level, text_str) = match &node.kind {
                 NodeKind::Paragraph { content } => ("paragraph", 0u8, content.text.as_str()),
                 NodeKind::Heading { level, content, .. } => {
@@ -712,7 +792,7 @@ impl EditorTreeReplica {
                 _ => ("structured", 0, ""),
             };
 
-            let desired_owner: Option<&str> = if track_section_owner {
+            let desired_owner: Option<&str> = if parent == TreeParentId::Root {
                 if matches!(node.kind, NodeKind::Heading { .. }) {
                     current_heading = Some(node.id.as_str());
                     None
@@ -813,7 +893,7 @@ impl EditorTreeReplica {
                 self.reconcile_v3_children(
                     TreeParentId::Node(tid),
                     children,
-                    false,
+                    (0, None),
                     existing_by_id,
                     retained,
                 )?;
@@ -827,10 +907,49 @@ impl EditorTreeReplica {
         Ok(())
     }
 
-    fn apply_incremental_text_diff(text: &LoroText, target: &str) -> haru_model::Result<()> {
+    /// A content-only splice has already proved the entire subtree shape,
+    /// object identities and attributes unchanged. Touch only live text leaves.
+    pub(crate) fn write_native_content(
+        &self,
+        tids: &[TreeID],
+        nodes: &[haru_model::editor_v3::Node],
+        map: &mut haru_model::editor_v3::PositionMap,
+    ) -> haru_model::Result<()> {
+        if tids.len() != nodes.len() {
+            return Err("Native subtree changed".into());
+        }
+        for (&tid, node) in tids.iter().zip(nodes) {
+            if let Some(content) = node.text_content() {
+                let text = self.text_of(tid);
+                if let Some((start, removed_len, inserted_len)) =
+                    Self::apply_incremental_text_diff(&text, &content.text)?
+                {
+                    map.push(haru_model::editor_v3::PositionTransform::ReplaceText {
+                        node_id: node.id.clone(),
+                        start,
+                        removed_len,
+                        inserted_len,
+                    });
+                }
+                Self::sync_v3_marks(&text, &content.text, &content.marks)?;
+            } else if let Some(children) = node.children() {
+                let ids = self
+                    .tree
+                    .children(TreeParentId::Node(tid))
+                    .unwrap_or_default();
+                self.write_native_content(&ids, children, map)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_incremental_text_diff(
+        text: &LoroText,
+        target: &str,
+    ) -> haru_model::Result<Option<(usize, usize, usize)>> {
         let current = text.to_string();
         if current == target {
-            return Ok(());
+            return Ok(None);
         }
         let cur_chars: Vec<char> = current.chars().collect();
         let tgt_chars: Vec<char> = target.chars().collect();
@@ -855,7 +974,12 @@ impl EditorTreeReplica {
             text.insert(prefix, &ins_slice)
                 .map_err(haru_model::Error::replica)?;
         }
-        Ok(())
+        let units = |chars: &[char]| chars.iter().map(|c| c.len_utf16()).sum();
+        Ok(Some((
+            units(&cur_chars[..prefix]),
+            units(&cur_chars[prefix..prefix + del_len]),
+            ins_slice.encode_utf16().count(),
+        )))
     }
 
     fn v3_mark_ranges(text: &LoroText) -> HashMap<String, Vec<(usize, usize, String)>> {
@@ -976,12 +1100,19 @@ impl EditorTreeReplica {
         &self,
         parent: TreeParentId,
     ) -> haru_model::Result<Vec<haru_model::editor_v3::Node>> {
-        use haru_model::editor_v3::{Node, NodeId, NodeKind, TextContent};
         let Some(children) = self.tree.children(parent) else {
             return Ok(Vec::new());
         };
+        self.read_v3_nodes(&children)
+    }
+
+    pub(crate) fn read_v3_nodes(
+        &self,
+        children: &[TreeID],
+    ) -> haru_model::Result<Vec<haru_model::editor_v3::Node>> {
+        use haru_model::editor_v3::{Node, NodeId, NodeKind, TextContent};
         let mut out = Vec::with_capacity(children.len());
-        for tid in children {
+        for &tid in children {
             let meta = self.meta_of(tid);
             let node_id = NodeId::new(self.read_string(&meta, "node_id").unwrap_or_default());
             let live_text = self.text_of(tid).to_string();
