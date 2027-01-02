@@ -687,7 +687,8 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             Ok(json!({"closed":removed}))
         }
         "historyRecord" | "historyUndo" | "historyRedo" | "historyDrop" | "historyClear"
-        | "historyClose" | "historyPrepare" | "historyFinish" => {
+        | "historyClose" | "historyPrepare" | "historyFinish" | "historySnapshot"
+        | "historyMap" => {
             let session = native_editor_sessions()
                 .lock()
                 .map_err(|_| "Editor session registry unavailable")?
@@ -708,18 +709,33 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 return Err("Stale editor revision".into());
             }
             let mut moved = None;
+            let mut event = None;
             match op {
+                "historyRecord" if v.get("record").is_some() => {
+                    session.record_native(
+                        field(v, "txId")?.to_owned(),
+                        serde_json::from_value(v["record"].clone())?,
+                    )?;
+                }
+                "historySnapshot" => return Ok(json!({"events":session.native_snapshot()})),
+                "historyMap" => {
+                    let maps: Vec<_> = serde_json::from_value(v["maps"].clone())?;
+                    session.remap_native(&maps)?;
+                }
                 "historyRecord" => {
                     session.history_record(
                         field(v, "txId")?.to_owned(),
                         v["merge"].as_bool().unwrap_or(false),
                     )?;
                 }
-                "historyPrepare" => session.prepare_replay(
-                    field(v, "token")?,
-                    field(v, "txId")?,
-                    v["undo"].as_bool().ok_or("Missing replay direction")?,
-                )?,
+                "historyPrepare" => {
+                    event = session.native_event(field(v, "txId")?);
+                    session.prepare_replay(
+                        field(v, "token")?,
+                        field(v, "txId")?,
+                        v["undo"].as_bool().ok_or("Missing replay direction")?,
+                    )?;
+                }
                 "historyFinish" => {
                     moved = session.finish_replay(
                         field(v, "token")?,
@@ -733,13 +749,19 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                     session.history_drop(&ids);
                 }
                 "historyClear" => session.history_clear(),
-                "historyClose" => session.close_history(),
+                "historyClose" => {
+                    session.close_native_group();
+                    session.close_history();
+                }
                 _ => unreachable!(),
             }
             if op == "historyRecord" || moved.is_some() {
                 session.advance_external_revision(expected)?;
             }
             let mut state = editor_history_state(&session);
+            if let Some(event) = event {
+                state["event"] = event;
+            }
             if let Some(tx_id) = moved {
                 state["txId"] = tx_id.into();
             }
@@ -943,6 +965,61 @@ mod editor_session_dispatch_tests {
             "new!"
         );
         dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":id})).unwrap();
+    }
+
+    #[test]
+    fn native_history_replays_grouped_payload_after_view_handoff_and_discards_abandoned_branch() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let send = |mut input: Value| {
+            input["sessionId"] = json!(id);
+            dispatch_editor_v3(&input)
+        };
+        let doc =
+            haru_model::editor_v3::DocumentV3::new(vec![haru_model::editor_v3::Node::paragraph(
+                "p", "Hello",
+            )]);
+        send(json!({"op":"sessionOpen", "doc":doc})).unwrap();
+        let caret = |offset| {
+            json!({"text":{"anchor":{"offset":offset,"blockID":"p"},
+            "head":{"offset":offset,"blockID":"p"},"affinity":"upstream"}})
+        };
+        let record = |revision: u64, start: usize, view: &str, tx: &str, text: &str| {
+            let length = text.encode_utf16().count();
+            send(json!({"op":"historyRecord","baseRevision":revision,"txId":tx,
+                "record":{"view":view,"origin":"userKeyboard","intent":"typing","policy":"coalesce",
+                    "time":revision * 100, "interval":500,
+                    "bytes":132,"before":caret(start),"after":caret(start+length),
+                    "operation":{"replaceText":{"range":[start,0],"removed":{"text":"","runs":[]},
+                        "inserted":{"text":text,"runs":[]}}}}})).unwrap()
+        };
+        record(0, 5, "one", "a", "하");
+        assert_eq!(record(1, 6, "one", "b", "😀")["undo"], json!(["a"]));
+        assert_eq!(record(2, 8, "two", "c", "!")["undo"], json!(["a", "c"]));
+        let replay = |rev, tx, undo, applied| {
+            let response = send(json!({"op":"historyPrepare","expectedRevision":rev,
+                "token":"token","txId":tx,"undo":undo}))
+            .unwrap();
+            send(json!({"op":"historyFinish","expectedRevision":rev,"token":"token","applied":applied})).unwrap();
+            response["event"].clone()
+        };
+        replay(3, "c", true, true);
+        let refused = replay(4, "a", true, false);
+        let event = replay(4, "a", true, true);
+        assert_eq!(event, refused);
+        assert_eq!(event["view"], "one");
+        assert_eq!(event["payload"]["before"], caret(5));
+        assert_eq!(event["payload"]["after"], caret(8));
+        assert_eq!(
+            event["payload"]["operations"][1]["replaceText"]["inserted"]["text"],
+            "😀"
+        );
+        assert_eq!(event, replay(5, "a", false, true));
+        let branch = record(6, 8, "one", "new", "?");
+        assert_eq!(branch["redo"], json!([]));
+        assert_eq!(branch["undo"], json!(["a", "new"]));
+        let snapshot = send(json!({"op":"historySnapshot","expectedRevision":7})).unwrap();
+        assert!(snapshot["events"].get("c").is_none());
+        send(json!({"op":"sessionClose"})).unwrap();
     }
 
     #[test]

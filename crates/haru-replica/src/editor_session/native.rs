@@ -178,7 +178,7 @@ impl EditorSession {
         Ok(staged)
     }
 
-    /// The native client owns replay payloads. Publish the staged tree and its
+    /// Publish the staged tree and its
     /// excluded undo manager together, preserving the ordered native ledger.
     pub fn dispatch_native(
         &mut self,

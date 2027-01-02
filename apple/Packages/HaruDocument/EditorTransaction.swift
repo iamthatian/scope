@@ -1,6 +1,6 @@
 import Foundation
 
-enum EditOrigin: Equatable, Sendable {
+enum EditOrigin: String, Codable, Equatable, Sendable {
   case userKeyboard
   case userToolbar
   case userMenu
@@ -17,7 +17,7 @@ enum EditOrigin: Equatable, Sendable {
   case system
 }
 
-enum EditIntent: Equatable, Sendable {
+enum EditIntent: String, Codable, Equatable, Sendable {
   case typing
   case deleteBackward
   case deleteForward
@@ -34,30 +34,21 @@ enum EditIntent: Equatable, Sendable {
   case structural
   case replaceAll
   case external
-
-  var isCoalescable: Bool {
-    switch self {
-    case .typing, .composition, .deleteBackward, .deleteForward:
-      return true
-    default:
-      return false
-    }
-  }
 }
 
-enum HistoryPolicy: Equatable, Sendable {
+enum HistoryPolicy: String, Codable, Equatable, Sendable {
   case coalesce
   case isolate
   case appendToCurrent
   case exclude
 }
 
-enum SelectionAffinity: Equatable, Sendable {
+enum SelectionAffinity: String, Codable, Equatable, Sendable {
   case upstream
   case downstream
 }
 
-struct DocumentPosition: Equatable, Sendable {
+struct DocumentPosition: Codable, Equatable, Sendable {
   let offset: Int
   let blockID: String?
 
@@ -67,7 +58,7 @@ struct DocumentPosition: Equatable, Sendable {
   }
 }
 
-enum SelectionBookmark: Equatable, Sendable {
+enum SelectionBookmark: Codable, Equatable, Sendable {
   case text(anchor: DocumentPosition, head: DocumentPosition, affinity: SelectionAffinity = .downstream)
   case block(id: UUID, range: NSRange)
   case tableCell(tableID: UUID, row: Int, column: Int, textRange: NSRange?)
@@ -124,23 +115,6 @@ enum SelectionBookmark: Equatable, Sendable {
       let loc = min(max(0, range.location), limit)
       let len = min(max(0, range.length), limit - loc)
       return .block(id: id, range: NSRange(location: loc, length: len))
-    case .tableCell, .document:
-      return self
-    }
-  }
-
-  func mapped(through map: EditorPositionMap) -> SelectionBookmark {
-    switch self {
-    case .text(let anchor, let head, let affinity):
-      let newAnchor = map.map(anchor.offset)
-      let newHead = map.map(head.offset)
-      return .text(
-        anchor: DocumentPosition(offset: newAnchor, blockID: anchor.blockID),
-        head: DocumentPosition(offset: newHead, blockID: head.blockID),
-        affinity: affinity
-      )
-    case .block(let id, let range):
-      return .block(id: id, range: map.map(range))
     case .tableCell, .document:
       return self
     }

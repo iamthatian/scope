@@ -25,15 +25,6 @@ struct TextReplacementOp {
     return 128 + chars * 4
   }
 
-  func mapped(through map: EditorPositionMap) -> TextReplacementOp {
-    let newLoc = map.map(range.location, followInsertion: true)
-    return TextReplacementOp(
-      range: NSRange(location: newLoc, length: range.length),
-      removed: removed,
-      inserted: inserted, identityChange: identityChange
-    )
-  }
-
   func collectEmbedIDs(into ids: inout Set<String>) {
     for fragment in [removed, inserted] where fragment.length > 0 {
       fragment.enumerateAttribute(.attachment, in: NSRange(location: 0, length: fragment.length)) { value, _, _ in
@@ -65,28 +56,18 @@ struct AttributeChangeOp {
   var estimatedBytes: Int {
     128 + (before.count + after.count) * 48
   }
-
-  func mapped(through map: EditorPositionMap) -> AttributeChangeOp {
-    let mappedRange = map.map(range)
-    return AttributeChangeOp(
-      range: mappedRange,
-      key: key,
-      before: before.map { Span(range: map.map($0.range), value: $0.value) },
-      after: after.map { Span(range: map.map($0.range), value: $0.value) }
-    )
-  }
 }
 
 /// The enclosing event supplies the document ID. Without a verified native
 /// projection an occurrence can only follow its original attachment.
-enum AttachmentOccurrence: Equatable, Sendable {
+enum AttachmentOccurrence: Codable, Equatable, Sendable {
   case object(String)
   case native(UUID)
 }
 
 /// Semantic table edit referencing table identity + immutable payloads,
 /// never a live `HaruTableAttachment` or `HaruTableView` instance.
-struct TableHistoryChange: Equatable, Sendable {
+struct TableHistoryChange: Codable, Equatable, Sendable {
   let occurrence: AttachmentOccurrence
   let offset: Int
   let before: HaruTableBlock
@@ -96,21 +77,12 @@ struct TableHistoryChange: Equatable, Sendable {
     let cells = before.totalRowCount * before.columnCount + after.totalRowCount * after.columnCount
     return 256 + cells * 32
   }
-
-  func mapped(through map: EditorPositionMap) -> TableHistoryChange {
-    TableHistoryChange(
-      occurrence: occurrence,
-      offset: map.map(offset),
-      before: before,
-      after: after
-    )
-  }
 }
 
 /// Semantic attachment resize change recorded once on gesture completion.
 /// Stores the user-visible display fraction (relative to the container width),
 /// never pixels, decoded bitmaps, or a live attachment object.
-struct AttachmentResizeChange: Equatable, Sendable {
+struct AttachmentResizeChange: Codable, Equatable, Sendable {
   let occurrence: AttachmentOccurrence
   let attachmentID: String
   let kind: String
@@ -120,18 +92,6 @@ struct AttachmentResizeChange: Equatable, Sendable {
   let updatedFraction: Double
 
   var estimatedBytes: Int { 128 }
-
-  func mapped(through map: EditorPositionMap) -> AttachmentResizeChange {
-    AttachmentResizeChange(
-      occurrence: occurrence,
-      attachmentID: attachmentID,
-      kind: kind,
-      mediaKey: mediaKey,
-      offset: map.map(offset),
-      previousFraction: previousFraction,
-      updatedFraction: updatedFraction
-    )
-  }
 }
 
 enum EditorOperation {
@@ -151,16 +111,6 @@ enum EditorOperation {
     }
   }
 
-  func mapped(through map: EditorPositionMap) -> EditorOperation {
-    switch self {
-    case .replaceText(let op): return .replaceText(op.mapped(through: map))
-    case .setAttributes(let op): return .setAttributes(op.mapped(through: map))
-    case .updateTable(let op): return .updateTable(op.mapped(through: map))
-    case .resizeAttachment(let op): return .resizeAttachment(op.mapped(through: map))
-    case .batch(let ops): return .batch(ops.map { $0.mapped(through: map) })
-    }
-  }
-
   func collectEmbedIDs(into ids: inout Set<String>) {
     switch self {
     case .replaceText(let op):
@@ -171,31 +121,6 @@ enum EditorOperation {
       for op in ops { op.collectEmbedIDs(into: &ids) }
     case .setAttributes, .updateTable:
       break
-    }
-  }
-
-  /// True when the external replacement overlaps text this operation owns, so
-  /// mapping it forward would corrupt the stored range.
-  func conflicts(with map: EditorPositionMap) -> Bool {
-    let removed = map.removed
-    let insertedPoint = map.inserted.location
-    func conflicts(_ range: NSRange) -> Bool {
-      if removed.length > 0 {
-        return NSIntersectionRange(range, removed).length > 0
-      }
-      return range.length > 0 && insertedPoint > range.location && insertedPoint < NSMaxRange(range)
-    }
-    switch self {
-    case .replaceText(let op):
-      return conflicts(op.range) || conflicts(op.insertedRange)
-    case .setAttributes(let op):
-      return conflicts(op.range)
-    case .updateTable(let change):
-      return conflicts(NSRange(location: change.offset, length: 1))
-    case .resizeAttachment(let change):
-      return conflicts(NSRange(location: change.offset, length: 1))
-    case .batch(let ops):
-      return ops.contains { $0.conflicts(with: map) }
     }
   }
 }
@@ -351,159 +276,179 @@ enum EditorOperation {
 
 // MARK: - History Event & Policy
 
-struct HistoryRecord {
-  let documentID: UUID
-  let origin: EditOrigin
-  let intent: EditIntent
-  let policy: HistoryPolicy
-  let timestamp: ContinuousClock.Instant
-  let operation: EditorOperation
-  let selectionBefore: SelectionBookmark
-  let selectionAfter: SelectionBookmark
-  /// Optional locality metadata for coalescing checks.
-  let editStart: Int?
-  let removedLength: Int
-  let insertedLength: Int
-
-  init(
-    documentID: UUID,
-    origin: EditOrigin,
-    intent: EditIntent,
-    policy: HistoryPolicy,
-    timestamp: ContinuousClock.Instant,
-    operation: EditorOperation,
-    selectionBefore: SelectionBookmark,
-    selectionAfter: SelectionBookmark,
-    editStart: Int? = nil,
-    removedLength: Int = 0,
-    insertedLength: Int = 0
-  ) {
-    self.documentID = documentID
-    self.origin = origin
-    self.intent = intent
-    self.policy = policy
-    self.timestamp = timestamp
-    self.operation = operation
-    self.selectionBefore = selectionBefore
-    self.selectionAfter = selectionAfter
-    if let editStart {
-      self.editStart = editStart
-      self.removedLength = removedLength
-      self.insertedLength = insertedLength
-    } else if case .replaceText(let rep) = operation {
-      self.editStart = rep.range.location
-      self.removedLength = rep.removed.length
-      self.insertedLength = rep.inserted.length
-    } else {
-      self.editStart = nil
-      self.removedLength = 0
-      self.insertedLength = 0
-    }
-  }
-}
-
 struct HistoryEvent {
-  var originatingView: UUID?
+  let originatingView: UUID
   let id: UUID
   let documentID: UUID
   let origin: EditOrigin
   let intent: EditIntent
-  var operations: [EditorOperation]
-  var selectionBefore: SelectionBookmark
-  var selectionAfter: SelectionBookmark
-  let createdAt: ContinuousClock.Instant
-  var lastEditTime: ContinuousClock.Instant
-  var lastEditStart: Int?
-  var lastInsertedEnd: Int?
-  var hasSelectionBoundary: Bool = false
-  var isClosed: Bool = false
-  var estimatedBytes: Int
-
-  init(from record: HistoryRecord) {
-    self.id = UUID()
-    self.documentID = record.documentID
-    self.origin = record.origin
-    self.intent = record.intent
-    self.operations = [record.operation]
-    self.selectionBefore = record.selectionBefore
-    self.selectionAfter = record.selectionAfter
-    self.createdAt = record.timestamp
-    self.lastEditTime = record.timestamp
-    self.lastEditStart = record.editStart
-    self.lastInsertedEnd = record.editStart.map { $0 + record.insertedLength }
-    self.isClosed = record.policy == .isolate || !record.intent.isCoalescable
-    self.estimatedBytes = 256 + record.operation.estimatedBytes
-  }
-
-  /// Checks strict edit locality so edits at different paragraphs or non-adjacent
-  /// positions never merge even when milliseconds apart.
-  func isAdjacent(to incoming: HistoryRecord) -> Bool {
-    guard let incomingStart = incoming.editStart,
-      let prevStart = lastEditStart,
-      let prevEnd = lastInsertedEnd
-    else { return false }
-
-    switch incoming.intent {
-    case .typing, .composition:
-      // Adjacent pure insertion directly at the previous insertion end.
-      return incoming.removedLength == 0 && incoming.insertedLength > 0 && incomingStart == prevEnd
-    case .deleteBackward:
-      // Contiguous backward deletion immediately before the previous deletion point.
-      return incoming.insertedLength == 0 && incoming.removedLength > 0
-        && (incomingStart + incoming.removedLength) == prevStart
-    case .deleteForward:
-      // Contiguous forward deletion at the exact same offset.
-      return incoming.insertedLength == 0 && incoming.removedLength > 0
-        && incomingStart == prevStart
-    default:
-      return false
-    }
-  }
-
-  mutating func append(_ record: HistoryRecord) {
-    operations.append(record.operation)
-    selectionAfter = record.selectionAfter
-    lastEditTime = record.timestamp
-    lastEditStart = record.editStart
-    lastInsertedEnd = record.editStart.map { $0 + record.insertedLength }
-    estimatedBytes += record.operation.estimatedBytes
-    if record.policy == .isolate {
-      isClosed = true
-    }
-  }
-
-  mutating func map(through map: EditorPositionMap) {
-    operations = operations.map { $0.mapped(through: map) }
-    selectionBefore = selectionBefore.mapped(through: map)
-    selectionAfter = selectionAfter.mapped(through: map)
-    if let s = lastEditStart { lastEditStart = map.map(s) }
-    if let e = lastInsertedEnd { lastInsertedEnd = map.map(e) }
-  }
+  let operations: [EditorOperation]
+  let selectionBefore: SelectionBookmark
+  let selectionAfter: SelectionBookmark
 }
 
 struct EditorHistoryPolicy: Equatable, Sendable {
   var groupingInterval: Duration = .milliseconds(500)
   var maxDepth: Int = 100
   var maxMemoryBytes: Int = 32 * 1024 * 1024
-
-  func shouldMerge(previous: HistoryEvent, incoming: HistoryRecord) -> Bool {
-    if incoming.policy == .appendToCurrent {
-      return previous.documentID == incoming.documentID && !previous.isClosed
-    }
-    guard incoming.policy == .coalesce else { return false }
-    guard incoming.intent.isCoalescable else { return false }
-    guard previous.documentID == incoming.documentID else { return false }
-    guard previous.intent == incoming.intent else { return false }
-    guard !previous.isClosed && !previous.hasSelectionBoundary else { return false }
-    guard incoming.timestamp - previous.lastEditTime <= groupingInterval else { return false }
-    return previous.isAdjacent(to: incoming)
-  }
 }
 
 // MARK: - Replica history projection
 
-/// Rust owns ordering and branch invalidation. Only the platform can retain
-/// attributed fragments and live attachment references, indexed by event ID.
+/// Keep native providers, fonts and other nonportable attribute values alive
+/// without retaining any text, ranges, bookmarks or operations in the view.
+private final class NativeValues {
+  private var values: [UUID: Any] = [:]
+  func retain(_ value: Any) -> UUID {
+    let id = UUID()
+    values[id] = value
+    return id
+  }
+  func resolve(_ id: UUID) throws -> Any {
+    guard let value = values[id] else { throw CocoaError(.coderReadCorrupt) }
+    return value
+  }
+  func absorb(_ incoming: NativeValues) {
+    for (id, value) in incoming.values { values[id] = value }
+  }
+}
+
+private enum StoredValue: Codable {
+  case string(String)
+  case flag(Bool)
+  case native(UUID)
+
+  init(_ value: Any, in cache: NativeValues) {
+    if let text = value as? String { self = .string(text) }
+    else if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+      self = .flag(number.boolValue)
+    } else { self = .native(cache.retain(value)) }
+  }
+
+  func resolve(in cache: NativeValues) throws -> Any {
+    switch self {
+    case .string(let text): return text
+    case .flag(let value): return value
+    case .native(let id): return try cache.resolve(id)
+    }
+  }
+}
+
+private struct StoredFragment: Codable {
+  struct Run: Codable {
+    let range: NSRange
+    let values: [String: StoredValue]
+  }
+  let text: String
+  let runs: [Run]
+
+  init(_ fragment: NSAttributedString, in cache: NativeValues) {
+    text = fragment.string
+    var result: [Run] = []
+    fragment.enumerateAttributes(in: NSRange(location: 0, length: fragment.length)) { attributes, range, _ in
+      if !attributes.isEmpty {
+        let values = Dictionary(uniqueKeysWithValues: attributes.map { ($0.key.rawValue, StoredValue($0.value, in: cache)) })
+        result.append(Run(range: range, values: values))
+      }
+    }
+    runs = result
+  }
+
+  func resolve(in cache: NativeValues) throws -> NSAttributedString {
+    let fragment = NSMutableAttributedString(string: text)
+    for run in runs {
+      guard run.range.location >= 0, run.range.length >= 0,
+        run.range.location <= fragment.length - run.range.length else { throw CocoaError(.coderReadCorrupt) }
+      for (key, value) in run.values {
+        fragment.addAttribute(NSAttributedString.Key(key), value: try value.resolve(in: cache), range: run.range)
+      }
+    }
+    return fragment
+  }
+}
+
+private enum StoredOperation: Codable {
+  struct Span: Codable {
+    let range: NSRange
+    let value: StoredValue?
+  }
+  case replaceText(range: NSRange, removed: StoredFragment, inserted: StoredFragment, identity: SemanticBlocks.IdentityChange?)
+  case setAttributes(range: NSRange, key: String, before: [Span], after: [Span])
+  case updateTable(TableHistoryChange)
+  case resizeAttachment(AttachmentResizeChange)
+  case batch([StoredOperation])
+
+  init(_ op: EditorOperation, in cache: NativeValues) {
+    func store(_ span: AttributeChangeOp.Span) -> Span {
+      Span(range: span.range, value: span.value.map { StoredValue($0, in: cache) })
+    }
+    switch op {
+    case .replaceText(let text):
+      self = .replaceText(range: text.range, removed: StoredFragment(text.removed, in: cache),
+        inserted: StoredFragment(text.inserted, in: cache), identity: text.identityChange)
+    case .setAttributes(let edit):
+      self = .setAttributes(range: edit.range, key: edit.key.rawValue, before: edit.before.map(store), after: edit.after.map(store))
+    case .updateTable(let edit): self = .updateTable(edit)
+    case .resizeAttachment(let edit): self = .resizeAttachment(edit)
+    case .batch(let ops): self = .batch(ops.map { StoredOperation($0, in: cache) })
+    }
+  }
+
+  func resolve(in cache: NativeValues) throws -> EditorOperation {
+    func restore(_ span: Span) throws -> AttributeChangeOp.Span {
+      .init(range: span.range, value: try span.value?.resolve(in: cache))
+    }
+    switch self {
+    case .replaceText(let range, let removed, let inserted, let identity):
+      return try .replaceText(.init(range: range, removed: removed.resolve(in: cache),
+        inserted: inserted.resolve(in: cache), identityChange: identity))
+    case .setAttributes(let range, let key, let before, let after):
+      return try .setAttributes(.init(range: range, key: NSAttributedString.Key(key),
+        before: before.map(restore), after: after.map(restore)))
+    case .updateTable(let edit): return .updateTable(edit)
+    case .resizeAttachment(let edit): return .resizeAttachment(edit)
+    case .batch(let ops): return try .batch(ops.map { try $0.resolve(in: cache) })
+    }
+  }
+}
+
+private struct StoredPayload: Codable {
+  let before: SelectionBookmark
+  let after: SelectionBookmark
+  let operations: [StoredOperation]
+}
+
+private struct StoredEvent: Decodable {
+  let view: UUID
+  let origin: EditOrigin
+  let intent: EditIntent
+  let payload: StoredPayload
+
+  func resolve(id: UUID, documentID: UUID, in cache: NativeValues) throws -> HistoryEvent {
+    try HistoryEvent(originatingView: view, id: id, documentID: documentID, origin: origin, intent: intent,
+      operations: payload.operations.map { try $0.resolve(in: cache) },
+      selectionBefore: payload.before, selectionAfter: payload.after)
+  }
+}
+
+private struct NativeRecord: Encodable {
+  let view: UUID
+  let origin: EditOrigin
+  let intent: EditIntent
+  let policy: HistoryPolicy
+  let group: UUID?
+  let time: Int64
+  let interval: Int64
+  let bytes: Int
+  let before: SelectionBookmark
+  let after: SelectionBookmark
+  let operation: StoredOperation
+}
+
+private func historyJSON(_ value: some Encodable) throws -> Any {
+  try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+}
+
 final class NativeEditorReplica {
   let id = UUID().uuidString
   private lazy var bridge = EditorSession(executor: { haruCommand(input: $0) })
@@ -556,7 +501,14 @@ final class NativeEditorReplica {
     return response
   }
 
-  func request(_ operation: String, _ fields: [String: Any] = [:]) throws -> ([UUID], [UUID]) {
+  fileprivate func snapshot() throws -> [String: StoredEvent] {
+    guard let revision else { throw CocoaError(.coderInvalidValue) }
+    let response = try bridge.callRust(op: "historySnapshot", payload: ["sessionId": id, "expectedRevision": revision])
+    guard let events = response["events"] else { throw CocoaError(.coderReadCorrupt) }
+    return try JSONDecoder().decode([String: StoredEvent].self, from: JSONSerialization.data(withJSONObject: events))
+  }
+
+  fileprivate func request(_ operation: String, _ fields: [String: Any] = [:]) throws -> (([UUID], [UUID]), StoredEvent?) {
     var input = fields
     input["sessionId"] = id
     guard let revision else { throw CocoaError(.coderInvalidValue) }
@@ -572,7 +524,10 @@ final class NativeEditorReplica {
         return id
       }
     }
-    return (try identifiers("undo"), Array(try identifiers("redo").reversed()))
+    let event = try response["event"].map {
+      try JSONDecoder().decode(StoredEvent.self, from: JSONSerialization.data(withJSONObject: $0))
+    }
+    return ((try identifiers("undo"), Array(try identifiers("redo").reversed())), event)
   }
 
   deinit {
@@ -587,10 +542,14 @@ final class NativeEditorReplica {
   final class Ledger {
     fileprivate let replica: NativeEditorReplica
     init(replica: NativeEditorReplica = NativeEditorReplica()) { self.replica = replica }
-    fileprivate var payloads: [UUID: HistoryEvent] = [:]
+    fileprivate let epoch = ContinuousClock.now
+    fileprivate var values: [UUID: NativeValues] = [:]
+    fileprivate var sizes: [UUID: Int] = [:]
+    fileprivate var embeds: [UUID: Set<String>] = [:]
     fileprivate var order: ([UUID], [UUID]) = ([], [])
     fileprivate var replaying = false
-    fileprivate var bytes = 0
+    fileprivate var recordedDocument: UUID?
+    fileprivate var boundarySent = false
     fileprivate var failure: Error?
     var projectedBody: String?
     fileprivate let endpoints = NSMapTable<NSUUID, EditorHistory>.strongToWeakObjects()
@@ -598,27 +557,33 @@ final class NativeEditorReplica {
   private let local = Ledger()
   private var localDocumentID: UUID
   private let viewID = UUID()
-  /// Return nil when detached. A mounted editor can refuse replay during IME.
   var replayInView: ((HistoryEvent, Bool) -> Bool?)?
   weak var projection: EditorProjection?
   var documentID: UUID { projection?.recordID ?? localDocumentID }
   private var ledger: Ledger { projection?.sharedLedger ?? local }
-  private var payloads: [UUID: HistoryEvent] {
-    get { ledger.payloads }
-    _modify { yield &ledger.payloads }
-  }
-  private var order: ([UUID], [UUID]) {
-    get { ledger.order }
-    set { ledger.order = newValue }
-  }
+  private var order: ([UUID], [UUID]) { ledger.order }
   var lastFailure: Error? { ledger.failure }
   func originatedHere(_ event: HistoryEvent) -> Bool { event.originatingView == viewID }
   func detachResponder() {
     ledger.endpoints.removeObject(forKey: viewID as NSUUID)
   }
 
-  var undoStack: [HistoryEvent] { order.0.compactMap { payloads[$0] } }
-  var redoStack: [HistoryEvent] { order.1.compactMap { payloads[$0] } }
+  var undoStack: [HistoryEvent] { snapshot(order.0) }
+  var redoStack: [HistoryEvent] { snapshot(order.1) }
+
+  private func snapshot(_ ids: [UUID]) -> [HistoryEvent] {
+    guard !ids.isEmpty else { return [] }
+    do {
+      let events = try ledger.replica.snapshot()
+      return try ids.map { id in
+        guard let event = events[id.uuidString], let cache = ledger.values[id] else { throw CocoaError(.coderReadCorrupt) }
+        return try event.resolve(id: id, documentID: documentID, in: cache)
+      }
+    } catch {
+      ledger.failure = error
+      return []
+    }
+  }
 
   @discardableResult private func commit(_ op: String, _ fields: [String: Any],
     on owner: Ledger? = nil) -> Bool {
@@ -626,34 +591,27 @@ final class NativeEditorReplica {
     do {
       let replica = ledger.replica
       try replica.openIfNeeded(documentID: documentID, document: projection?.session.documentJSON)
-      let result = try replica.request(op, fields)
-      if op == "historyPrepare" {
-        guard ledger.order == result else { throw CocoaError(.coderReadCorrupt) }
-        ledger.failure = nil
-        return true
+      let (order, _) = try replica.request(op, fields)
+      let live = Set(order.0 + order.1)
+      ledger.order = order
+      for id in Array(ledger.sizes.keys) where !live.contains(id) {
+        ledger.values[id] = nil
+        ledger.sizes[id] = nil
+        ledger.embeds[id] = nil
       }
-      let live = Set(result.0 + result.1)
-      guard live.count == result.0.count + result.1.count,
-        live.allSatisfy({ ledger.payloads[$0] != nil }) else { throw CocoaError(.coderReadCorrupt) }
-      ledger.order = result
-      for id in Array(ledger.payloads.keys) where !live.contains(id) { ledger.payloads[id] = nil }
       ledger.failure = nil
-      ledger.bytes = ledger.payloads.values.reduce(0) { $0 + $1.estimatedBytes }
       return true
     } catch {
-      // Preserve the last acknowledged projection for recovery. Never replay
-      // an unacknowledged event as if the Rust session had accepted it.
       ledger.failure = error
       NSLog("Editor history request %@ failed: %@", op, error.localizedDescription)
       return false
     }
   }
-  var isReplaying: Bool { ledger.replaying }
-  var totalMemoryBytes: Int { ledger.bytes }
-  private var explicitGroupDepth: Int = 0
-  private var explicitGroupHasEvent: Bool = false
 
-  /// Injectable monotonic clock for deterministic testing of grouping intervals.
+  var isReplaying: Bool { ledger.replaying }
+  var totalMemoryBytes: Int { ledger.sizes.values.reduce(0, +) }
+  private var explicitGroupDepth = 0
+  private var group: UUID?
   var clockNow: () -> ContinuousClock.Instant = { ContinuousClock.now }
 
   init(documentID: UUID = UUID(), policy: EditorHistoryPolicy = EditorHistoryPolicy()) {
@@ -661,23 +619,17 @@ final class NativeEditorReplica {
     self.policy = policy
   }
 
-  /// Explicitly opens a compound history group (e.g. `group_start()`).
-  /// All edits recorded before the matching `endExplicitGroup()` merge into one atomic event.
   func beginExplicitGroup() {
-    if explicitGroupDepth == 0 {
-      closeGroup()
-      explicitGroupHasEvent = false
-    }
+    if explicitGroupDepth == 0 { group = UUID() }
     explicitGroupDepth += 1
   }
 
-  /// Closes the innermost explicit compound history group.
   func endExplicitGroup() {
     guard explicitGroupDepth > 0 else { return }
     explicitGroupDepth -= 1
     if explicitGroupDepth == 0 {
-      if explicitGroupHasEvent { closeGroup() }
-      explicitGroupHasEvent = false
+      group = nil
+      closeGroup()
     }
   }
 
@@ -685,21 +637,10 @@ final class NativeEditorReplica {
   var canRedo: Bool { !order.1.isEmpty }
   var undoDepth: Int { order.0.count }
   var redoDepth: Int { order.1.count }
-
-  /// All embed/attachment IDs referenced by live undo or redo history so
-  /// garbage collection does not purge assets that can still be restored.
   var referencedEmbedIDs: Set<String> {
-    var ids = Set<String>()
-    for event in undoStack {
-      for op in event.operations { op.collectEmbedIDs(into: &ids) }
-    }
-    for event in redoStack {
-      for op in event.operations { op.collectEmbedIDs(into: &ids) }
-    }
-    return ids
+    ledger.embeds.values.reduce(into: Set<String>()) { $0.formUnion($1) }
   }
 
-  /// Records a committed semantic edit. Returns `true` if added/merged into undo history.
   @discardableResult
   func record(
     origin: EditOrigin,
@@ -710,50 +651,40 @@ final class NativeEditorReplica {
     selectionAfter: SelectionBookmark,
     timestamp: ContinuousClock.Instant? = nil
   ) -> Bool {
-    guard !isReplaying, editPolicy != .exclude else { return false }
-    let now = timestamp ?? clockNow()
-    let record = HistoryRecord(
-      documentID: documentID,
-      origin: origin,
-      intent: intent,
-      policy: editPolicy,
-      timestamp: now,
-      operation: operation,
-      selectionBefore: selectionBefore,
-      selectionAfter: selectionAfter
-    )
-
-    let previous = order.0.last.flatMap { payloads[$0] }
-    let merge = previous.map {
-      originatedHere($0) && (explicitGroupDepth > 0 ? explicitGroupHasEvent : policy.shouldMerge(previous: $0, incoming: record))
-    } ?? false
-    var event = HistoryEvent(from: record)
-    if merge, let previous {
-      event = previous
-      event.append(record)
+    guard !isReplaying, editPolicy != .exclude,
+      ledger.recordedDocument == nil || ledger.recordedDocument == documentID else { return false }
+    func micros(_ duration: Duration) -> Int64 {
+      let parts = duration.components
+      return parts.seconds * 1_000_000 + parts.attoseconds / 1_000_000_000_000
     }
-    if explicitGroupDepth > 0 { event.isClosed = false }
-    ledger.endpoints.setObject(self, forKey: viewID as NSUUID)
-    event.originatingView = viewID
-    payloads[event.id] = event
-    guard commit("historyRecord", ["txId": event.id.uuidString, "merge": merge]),
-      order.0.last == event.id else {
-      payloads[event.id] = merge ? previous : nil
+    let cache = NativeValues()
+    let record = NativeRecord(view: viewID, origin: origin, intent: intent, policy: editPolicy,
+      group: group, time: micros((timestamp ?? clockNow()) - ledger.epoch), interval: micros(policy.groupingInterval),
+      bytes: operation.estimatedBytes,
+      before: selectionBefore, after: selectionAfter, operation: StoredOperation(operation, in: cache))
+    do {
+      let fields: [String: Any] = ["txId": UUID().uuidString, "record": try historyJSON(record)]
+      guard commit("historyRecord", fields), let id = order.0.last else { return false }
+      ledger.recordedDocument = documentID
+      ledger.boundarySent = false
+      ledger.endpoints.setObject(self, forKey: viewID as NSUUID)
+      if let previous = ledger.values[id] { previous.absorb(cache) }
+      else { ledger.values[id] = cache }
+      ledger.sizes[id, default: 256] += record.bytes
+      operation.collectEmbedIDs(into: &ledger.embeds[id, default: []])
+      enforceLimits()
+      return true
+    } catch {
+      ledger.failure = error
       return false
     }
-    if explicitGroupDepth > 0 { explicitGroupHasEvent = true }
-    enforceLimits()
-    return true
   }
 
-  func noteSelectionBoundary() {
-    guard !isReplaying, let id = order.0.last else { return }
-    payloads[id]?.hasSelectionBoundary = true
-  }
+  func noteSelectionBoundary() { closeGroup() }
 
   func closeGroup() {
-    guard let id = order.0.last else { return }
-    payloads[id]?.isClosed = true
+    guard !isReplaying, group == nil, canUndo, !ledger.boundarySent else { return }
+    ledger.boundarySent = commit("historyClose", [:])
   }
 
   @discardableResult
@@ -767,23 +698,24 @@ final class NativeEditorReplica {
   }
 
   private func replay(undo: Bool, _ apply: (HistoryEvent) -> Bool) -> HistoryEvent? {
-    guard !isReplaying, let id = (undo ? order.0 : order.1).last,
-      var event = payloads[id] else { return nil }
-    guard event.documentID == documentID else { clear(); return nil }
+    guard !isReplaying, ledger.recordedDocument == documentID, let id = (undo ? order.0 : order.1).last,
+      let cache = ledger.values[id] else { return nil }
     let owner = ledger
     owner.replaying = true
     defer { owner.replaying = false }
-    // Reserve without moving the ID. A responder can refuse before applying
-    // the inverse, and a synchronous publication can rebind this view.
     let token = UUID().uuidString
-    guard commit("historyPrepare", ["token": token, "txId": id.uuidString, "undo": undo],
-      on: owner) else {
-      // A malformed response may have arrived after Rust reserved the ID.
-      // Only this attempt's token can release it. Keep the original error.
+    let event: HistoryEvent
+    do {
+      let (order, stored) = try owner.replica.request("historyPrepare",
+        ["token": token, "txId": id.uuidString, "undo": undo])
+      guard order == owner.order, let stored else { throw CocoaError(.coderReadCorrupt) }
+      event = try stored.resolve(id: id, documentID: documentID, in: cache)
+    } catch {
+      owner.failure = error
       _ = try? owner.replica.request("historyFinish", ["token": token, "applied": false])
       return nil
     }
-    let endpoint = event.originatingView.flatMap { owner.endpoints.object(forKey: $0 as NSUUID) }
+    let endpoint = owner.endpoints.object(forKey: event.originatingView as NSUUID)
     let routed: Bool?
     if let endpoint, endpoint !== self, endpoint.ledger === owner {
       routed = endpoint.replayInView?(event, undo)
@@ -793,8 +725,6 @@ final class NativeEditorReplica {
     let applied = routed ?? apply(event)
     guard commit("historyFinish", ["token": token, "applied": applied], on: owner),
       applied else { return nil }
-    event.isClosed = true
-    owner.payloads[id] = event
     return event
   }
 
@@ -804,9 +734,7 @@ final class NativeEditorReplica {
     let shared = projection?.sharedLedger
     let before = shared?.projectedBody ?? current
     if canUndo || canRedo {
-      for map in Writing.positionMaps(from: before, to: body) {
-        mapThroughExternalEdit(map)
-      }
+      guard mapHistory(Writing.positionMaps(from: before, to: body)) else { return }
     }
     shared?.projectedBody = body
   }
@@ -816,16 +744,15 @@ final class NativeEditorReplica {
   /// undo continuity. Events whose operations overlap the external replacement
   /// are dropped rather than replayed at a corrupted range.
   func mapThroughExternalEdit(_ map: EditorPositionMap) {
-    closeGroup()
-    var dropped: [String] = []
-    for (id, event) in payloads {
-      if event.operations.contains(where: { $0.conflicts(with: map) }) {
-        dropped.append(id.uuidString)
-      } else {
-        payloads[id]?.map(through: map)
-      }
-    }
-    if !dropped.isEmpty { commit("historyDrop", ["ids": dropped]) }
+    _ = mapHistory([map])
+  }
+
+  private func mapHistory(_ maps: [EditorPositionMap]) -> Bool {
+    guard !maps.isEmpty, canUndo || canRedo else { return true }
+    guard !isReplaying else { return false }
+    return commit("historyMap", ["maps": maps.map {
+      ["start": $0.removed.location, "removed": $0.removed.length, "inserted": $0.insertedLength]
+    }])
   }
 
   /// Resets history when switching to a different document or performing a full reset.
@@ -835,19 +762,17 @@ final class NativeEditorReplica {
     }
     if projection?.sharedLedger == nil { clear() }
     explicitGroupDepth = 0
-    explicitGroupHasEvent = false
+    group = nil
   }
 
   func clear() {
     if !order.0.isEmpty || !order.1.isEmpty { guard commit("historyClear", [:]) else { return } }
     ledger.failure = nil
     ledger.endpoints.removeAllObjects()
+    ledger.recordedDocument = nil
     ledger.projectedBody = nil
-    payloads.removeAll()
-    order = ([], [])
-    ledger.bytes = 0
     explicitGroupDepth = 0
-    explicitGroupHasEvent = false
+    group = nil
   }
 
   private func enforceLimits() {
@@ -856,7 +781,7 @@ final class NativeEditorReplica {
     var dropped: [String] = []
     for id in order.0 {
       guard count > max(0, policy.maxDepth) || (count > 1 && bytes > policy.maxMemoryBytes) else { break }
-      bytes -= payloads[id]?.estimatedBytes ?? 0
+      bytes -= ledger.sizes[id] ?? 0
       count -= 1
       dropped.append(id.uuidString)
     }
@@ -899,7 +824,7 @@ final class NativeEditorReplica {
     onRedo?()
   }
 
-  // Grouping is owned by `EditorHistory`, never by `NSUndoManager`'s
+  // Grouping is owned by the replica session, never by `NSUndoManager`'s
   // per-event automatic grouping. Forwarding `beginUndoGrouping` here would
   // turn every typing event into an isolated undo step.
 

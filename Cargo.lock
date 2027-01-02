@@ -1429,6 +1429,7 @@ dependencies = [
  "haru-model",
  "loro",
  "proptest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
 ]

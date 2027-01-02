@@ -28,7 +28,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 mod native;
+mod native_history;
 pub use native::{DocumentStructure, NativeEdit, NodeLocation, PreparedEdit, StructuralChange};
+pub use native_history::{NativeMap, NativeRecord};
 
 pub const SYSTEM_ORIGIN: &str = "system:";
 pub const EDITOR_ORIGIN_PREFIX: &str = "editor:";
@@ -377,9 +379,7 @@ pub struct EditorSession {
     accepted_operations: HashSet<String>,
     native_history: bool,
     typing_group: Option<String>,
-    /// Stable opaque IDs for platform-native history payloads. Production
-    /// clients use this ledger as the ordering authority while keeping the
-    /// native payload bytes in their local cache.
+    native_events: std::collections::HashMap<String, native_history::Event>,
     history_ids: Vec<String>,
     redo_history_ids: Vec<String>,
     pending_replay: Option<PendingReplay>,
@@ -431,6 +431,7 @@ impl EditorSession {
             accepted_operations: HashSet::new(),
             native_history: false,
             typing_group: None,
+            native_events: Default::default(),
             history_ids: Vec::new(),
             redo_history_ids: Vec::new(),
             pending_replay: None,
@@ -472,8 +473,8 @@ impl EditorSession {
         &self.document_id
     }
 
-    /// Native text services keep attributed undo payloads. Their transaction IDs
-    /// already live in this session, so don't record a second Loro undo stack.
+    /// Native replay uses the ordered projection ledger. Exclude those same
+    /// writes from Loro undo so a gesture never runs two inverses.
     pub fn use_native_history(&mut self) {
         self.native_history = true;
         self.undo
@@ -561,7 +562,9 @@ impl EditorSession {
             }
             self.history_ids.push(tx_id);
         }
-        self.redo_history_ids.clear();
+        for id in self.redo_history_ids.drain(..) {
+            self.native_events.remove(&id);
+        }
         Ok(())
     }
 
@@ -616,6 +619,7 @@ impl EditorSession {
 
     fn move_history(&mut self, tx_id: &str, undo: bool) -> Result<String> {
         self.validate_replay(tx_id, undo)?;
+        self.close_native_group();
         if undo {
             let id = self.history_ids.pop().expect("validated history top");
             self.redo_history_ids.insert(0, id.clone());
@@ -636,11 +640,15 @@ impl EditorSession {
     }
 
     pub fn history_drop(&mut self, ids: &[String]) {
+        for id in ids {
+            self.native_events.remove(id);
+        }
         self.history_ids.retain(|id| !ids.contains(id));
         self.redo_history_ids.retain(|id| !ids.contains(id));
     }
 
     pub fn history_clear(&mut self) {
+        self.native_events.clear();
         self.history_ids.clear();
         self.redo_history_ids.clear();
     }

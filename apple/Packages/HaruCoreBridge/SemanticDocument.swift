@@ -123,7 +123,7 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
 
   /// Identity changes accompany the native text splice through undo and redo.
   /// Store only the changed IDs, even when a list renumbers many siblings.
-  enum IdentityChange {
+  enum IdentityChange: Codable {
     case move(left: Int, right: Int)
     case replace(removed: [String], inserted: [String])
 
