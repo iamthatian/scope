@@ -6,11 +6,23 @@ import AppKit
   let today = Date()
   let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
   let date = TaskDate(today, end: tomorrow)
-  let summary = date.summary(now: today)
+  let summary = date.label
   for (name, appearanceName, background, textColor) in [
     ("summary-light.png", NSAppearance.Name.aqua, NSColor.white, NSColor.secondaryLabelColor),
     ("summary-dark.png", NSAppearance.Name.darkAqua, NSColor.black, NSColor.secondaryLabelColor),
   ] {
+    let appearance = NSAppearance(named: appearanceName)
+    var resolvedTextColor = textColor
+    appearance?.performAsCurrentDrawingAppearance {
+      let foreground = textColor.usingColorSpace(.deviceRGB) ?? textColor
+      let surface = background.usingColorSpace(.deviceRGB) ?? background
+      let alpha = foreground.alphaComponent
+      resolvedTextColor = NSColor(
+        deviceRed: foreground.redComponent * alpha + surface.redComponent * (1 - alpha),
+        green: foreground.greenComponent * alpha + surface.greenComponent * (1 - alpha),
+        blue: foreground.blueComponent * alpha + surface.blueComponent * (1 - alpha),
+        alpha: 1)
+    }
     let rect = NSRect(x: 0, y: 0, width: 320, height: 76)
     let container = NSView(frame: rect)
     container.wantsLayer = true
@@ -22,8 +34,8 @@ import AppKit
     stack.translatesAutoresizingMaskIntoConstraints = false
     for _ in 0..<2 {
       let label = NSTextField(labelWithString: summary)
-      label.font = .systemFont(ofSize: 13)
-      label.textColor = textColor
+      label.font = NSFont.systemFont(ofSize: 13)
+      label.textColor = resolvedTextColor
       stack.addArrangedSubview(label)
     }
     container.addSubview(stack)
@@ -32,7 +44,7 @@ import AppKit
       stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
     ])
     let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
-    window.appearance = NSAppearance(named: appearanceName)
+    window.appearance = appearance
     window.contentView = container
     window.display()
     container.layoutSubtreeIfNeeded()

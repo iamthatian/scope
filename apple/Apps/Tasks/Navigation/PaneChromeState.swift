@@ -152,7 +152,7 @@ extension TaskList {
       showsHistoryScopes: history,
       showsDisplayAndFilter: collectionControls && !history,
       showsViewSearch: collectionControls && viewSearchActive,
-      showsFocus: collectionControls && sourceLibrary == nil && hasActiveFocus,
+      showsFocus: (collectionControls || detail) && sourceLibrary == nil && hasActiveFocus,
       showsTodayProgress: progress != nil,
       showsPaneToggle: !detail,
       showsHabitBack: habitDetail && selectedHabit != nil,

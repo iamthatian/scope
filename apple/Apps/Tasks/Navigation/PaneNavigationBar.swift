@@ -205,39 +205,7 @@ final class PaneNavigationBar: WindowDragArea {
           view: view, width: width, height: height, gap: gap, hideWhenNarrow: hideWhenNarrow))
     }
 
-    // Trailing actions are ordered right-to-left; the first entry is flush with
-    // the trailing edge.
-    if caps.showsTaskNavigation, let taskID = next.route.taskID {
-      let close = detailButton("detail.close", symbol: "xmark", label: "Close task") { bar in
-        bar.w.navigate(.returnToCollection)
-      }
-      addTrailing(close, width: 28, height: 28, gap: 2)
-      let nextButton = detailButton("detail.next", symbol: "chevron.down", label: "Next task") { bar in
-        bar.w.navigate(1)
-      }
-      addTrailing(nextButton, width: 28, height: 28, gap: 2)
-      let previous = detailButton("detail.previous", symbol: "chevron.up", label: "Previous task") { bar in
-        bar.w.navigate(-1)
-      }
-      addTrailing(previous, width: 28, height: 28, gap: 2)
-      usedDetail = ["detail.close", "detail.next", "detail.previous"]
-      _ = taskID
-    } else {
-      if next.hasSecondPane {
-        let closePane = button("closePane", "Close pane", "xmark", "") { bar, _ in
-          bar.owner.closePane(bar.w)
-        }
-        usedButtons.insert("closePane")
-        addTrailing(closePane, width: 28, height: 26, gap: 4)
-      } else {
-        let details = button(
-          "details",
-          next.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar",
-          "sidebar.right", "", active: next.accessoryVisible
-        ) { bar, _ in bar.w.accessoryVisible.toggle() }
-        usedButtons.insert("details")
-        addTrailing(details, width: 28, height: 26, gap: 4)
-      }
+    func addFocusControl() {
       if caps.showsFocus {
         let focus = button(
           "focus", "Manage focus session", owner.focusPausedAt == nil ? "timer" : "pause.circle",
@@ -262,6 +230,43 @@ final class PaneNavigationBar: WindowDragArea {
         clock = nil
         if popup?.contentViewController is ActiveFocusController { closePopover() }
       }
+    }
+
+    // Trailing actions are ordered right-to-left; the first entry is flush with
+    // the trailing edge.
+    if caps.showsTaskNavigation, let taskID = next.route.taskID {
+      let close = detailButton("detail.close", symbol: "xmark", label: "Close task") { bar in
+        bar.w.navigate(.returnToCollection)
+      }
+      addTrailing(close, width: 28, height: 28, gap: 2)
+      let nextButton = detailButton("detail.next", symbol: "chevron.down", label: "Next task") { bar in
+        bar.w.navigate(1)
+      }
+      addTrailing(nextButton, width: 28, height: 28, gap: 2)
+      let previous = detailButton("detail.previous", symbol: "chevron.up", label: "Previous task") { bar in
+        bar.w.navigate(-1)
+      }
+      addTrailing(previous, width: 28, height: 28, gap: 2)
+      usedDetail = ["detail.close", "detail.next", "detail.previous"]
+      _ = taskID
+      addFocusControl()
+    } else {
+      if next.hasSecondPane {
+        let closePane = button("closePane", "Close pane", "xmark", "") { bar, _ in
+          bar.owner.closePane(bar.w)
+        }
+        usedButtons.insert("closePane")
+        addTrailing(closePane, width: 28, height: 26, gap: 4)
+      } else {
+        let details = button(
+          "details",
+          next.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar",
+          "sidebar.right", "", active: next.accessoryVisible
+        ) { bar, _ in bar.w.accessoryVisible.toggle() }
+        usedButtons.insert("details")
+        addTrailing(details, width: 28, height: 26, gap: 4)
+      }
+      addFocusControl()
       if caps.showsViewSearch {
         let field = viewSearchField ?? HaruAppKitCollectionSearchField()
         if viewSearchField == nil {

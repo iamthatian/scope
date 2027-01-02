@@ -2,7 +2,6 @@ import AppKit
 import WebKit
 import CryptoKit
 import AVFoundation
-import SwiftUI
 
 @MainActor private final class WorkflowBoard: BoardOperations {
   let w: TaskList
@@ -215,7 +214,14 @@ import SwiftUI
     }
     check(w.plan.alerts[extra.id.uuidString] == [alert.addingTimeInterval(-3600), alert.addingTimeInterval(-300), alert], "Persisted alerts")
     func filterButtonSize() -> CGSize {
-      NSHostingView(rootView: TaskFilterButton(w: w, showFilterPopover: .constant(false))).fittingSize
+      let bar = PaneNavigationBar(w: w, owner: w)
+      bar.frame = CGRect(x: 0, y: 0, width: 700, height: WindowChrome.barHeight)
+      bar.apply(w.paneChromeState(for: w.resolvedPageRoute))
+      bar.layoutSubtreeIfNeeded()
+      guard let button = bar.subviews.compactMap({ $0 as? BoardButton }).first(where: {
+        $0.accessibilityLabel()?.hasPrefix("Filter") == true
+      }) else { preconditionFailure("Filter button missing from pane navigation bar") }
+      return button.frame.size
     }
     let inactiveSize = filterButtonSize()
     let ready = TaskRule(field: "status", value: "ready")
@@ -292,9 +298,9 @@ import SwiftUI
         && dependencyGraph.edges.first?.source == "Tasks/" + root.id.uuidString,
       "Typed dependency graph")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try await render(
-        HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
-        width: 840, height: 500, name: "dependencies")
+      try await renderNative(
+        HaruGraphView(w: w, projection: .dependencies, focus: waiting.id),
+        width: 840, height: 500, name: "dependencies", dark: nil)
     }
     check(w.restructure(w.item(root.id)!, "checklist"), "Convert")
     let children = w.visible.filter { $0.parentID == root.id.uuidString }
@@ -486,12 +492,11 @@ import SwiftUI
       preview.browse(group: p.id)
       preview.rightSidebarVisible = true
       preview.selected = root.id
-      try await render(Product(w: preview), width: 1120, height: 720, name: "task-document")
+      try await renderNative(Product(w: preview), width: 1120, height: 720, name: "task-document", dark: nil)
       var longTask = root
       longTask.comments = (1...20).map { TaskComment(body: "Comment " + String($0)) }
-      let detail = TaskDetailView(w: preview, row: longTask, headerPadding: 0, paneWidth: 1120)
-      let host = NSHostingView(rootView: detail.background(Paper()))
-      try await renderNative(host, width: 1120, height: 380, name: "task-scrolled", dark: false) { view in
+      let detail = TaskDetailView(w: preview, row: longTask)
+      try await renderNative(detail, width: 1120, height: 380, name: "task-scrolled", dark: false) { view in
         @MainActor func descendants(_ node: NSView) -> [NSView] {
           [node] + node.subviews.flatMap { descendants($0) }
         }
@@ -514,26 +519,26 @@ import SwiftUI
         precondition(document.contentView.bounds.minY > 200, "Task document scrolls")
         precondition(priority.convert(.zero as NSPoint, to: view) == origin, "Properties stay fixed")
       }
-      try await render(Product(w: preview), width: 710, height: 530, name: "task-narrow", dark: false)
+      try await renderNative(Product(w: preview), width: 710, height: 530, name: "task-narrow", dark: false)
       preview.selected = children[0].id
-      try await render(Product(w: preview), width: 1260, height: 720, name: "task-child", dark: true)
+      try await renderNative(Product(w: preview), width: 1260, height: 720, name: "task-child", dark: true)
       preview.showGraph(children[0].id)
-      try await render(Product(w: preview), width: 1260, height: 720, name: "task-connections", dark: false)
+      try await renderNative(Product(w: preview), width: 1260, height: 720, name: "task-connections", dark: false)
       preview.returnToGraphTask()
       preview.selected = nil
-      try await render(Product(w: preview), width: 1020, height: 680, name: "task-list")
+      try await renderNative(Product(w: preview), width: 1020, height: 680, name: "task-list", dark: nil)
       preview.layout = .board
-      try await render(Product(w: preview), width: 1240, height: 720, name: "board-card")
+      try await renderNative(Product(w: preview), width: 1240, height: 720, name: "board-card", dark: nil)
       for layout in [TaskLayout.matrix, .graph, .calendar, .timeline] {
         preview.layout = layout
-        try await render(Product(w: preview), width: 1100, height: 560,
-          name: "task-inspector-" + layout.rawValue.lowercased())
+        try await renderNative(Product(w: preview), width: 1100, height: 560,
+          name: "task-inspector-" + layout.rawValue.lowercased(), dark: nil)
       }
       preview.rightSidebarVisible = false
       preview.layout = .calendar
-      try await render(Product(w: preview), width: 1280, height: 720, name: "task-calendar")
+      try await renderNative(Product(w: preview), width: 1280, height: 720, name: "task-calendar", dark: nil)
       preview.selected = root.id
-      try await render(Product(w: preview), width: 1440, height: 760, name: "task-wide", dark: true)
+      try await renderNative(Product(w: preview), width: 1440, height: 760, name: "task-wide", dark: true)
     }
     w.filter.rule = TaskRule(
       op: "all",
@@ -609,7 +614,7 @@ import SwiftUI
         let row = Todo(title: title, taskDate: TaskDate(day(from), end: due ? nil : day(to)))
         return ScheduleMark(id: row.id.uuidString, title: title, start: day(from), last: day(to),
           kind: due ? .deadline : .work, task: row, group: list, heading: list,
-          tint: list == "Print" ? .indigo : .teal)
+          tint: list == "Print" ? NSColor.systemIndigo : NSColor.systemTeal)
       }
       let marks = [sample("Choose stock", -13, -9, "Print"), sample("Review proofs", -3, 2, "Print"),
         sample("Send to printer", 3, 3, "Print", due: true), sample("Pick up prints", 7, 7, "Print"),
@@ -618,22 +623,25 @@ import SwiftUI
         for zoom in ScheduleZoom.allCases {
           let canvas = ScheduleGrid(w: fresh, marks: marks, unscheduled: 3, open: { _ in }, initialZoom: zoom)
           for width: CGFloat in [425, 920] {
-            try await render(canvas, width: width, height: 360, name: "schedule-\(zoom.rawValue)-\(Int(width))-\(dark)", dark: dark)
+            try await renderNative(canvas, width: width, height: 360, name: "schedule-\(zoom.rawValue)-\(Int(width))-\(dark)", dark: dark)
           }
         }
-        try await render(TaskSidebarTasks(w: fresh, session: fresh.accessory.session(in: fresh)), width: 300, height: 500, name: "schedule-arrange-\(dark)", dark: dark)
-        try await render(ScheduleGrid(w: fresh, marks: [], unscheduled: 3, open: { _ in }),
+        try await renderNative(TaskSidebarTasks(w: fresh, session: fresh.accessory.session(in: fresh)), width: 300, height: 500, name: "schedule-arrange-\(dark)", dark: dark)
+        try await renderNative(ScheduleGrid(w: fresh, marks: [], unscheduled: 3, open: { _ in }),
           width: 620, height: 340, name: "schedule-empty-\(dark)", dark: dark)
       }
-      try await render(ProjectPortfolio(w: fresh), width: 750, height: 400, name: "portfolio")
+      try await renderNative(ProjectPortfolio(w: fresh), width: 750, height: 400, name: "portfolio", dark: nil)
       let filterPreview = TaskList()
       filterPreview.filter.starred = true
-      let popover = TaskFilterPopover(w: filterPreview)
-      let height = NSHostingView(rootView: popover).fittingSize.height
+      let filterController = TaskFiltersController(filterPreview) {}
+      let filterView = filterController.view
+      let height = filterView.bounds.height
       check(height <= 410, "All quick filter actions fit without scrolling")
-      try await render(popover, width: 310, height: height, name: "task-filter")
-      try await render(TaskReview(w: fresh, mode: .timeline, embeddedOpen: { _ in }),
-        width: 920, height: 540, name: "task-timeline")
+      try await renderNative(filterView, width: 310, height: height, name: "task-filter", dark: nil)
+      let timelineReview = TaskReview(w: fresh, mode: .timeline, embeddedOpen: { _ in })
+      let timelineView = timelineReview.view
+      try await renderNative(timelineView,
+        width: 920, height: 540, name: "task-timeline", dark: nil)
       try await renderBoard(fresh, width: 1050, height: 580, name: "board")
       let listProperties = fresh.listProperties
       fresh.listProperties = [.priority, .date, .estimate, .project, .subtasks]
@@ -655,12 +663,12 @@ import SwiftUI
       fresh.hiddenBoardColumnIDs = ["backlog", "review", "done", "started"]
       try await renderBoard(fresh, width: 940, height: 580, name: "board-hidden", dark: true)
       fresh.hiddenBoardColumnIDs = previousHidden
-      try await render(
-        ProjectOverview(w: fresh, project: fresh.currentProject!, plan: plan), width: 520,
-        height: 580, name: "project")
-      try await render(
-        SearchFilters(library: fresh, record: fresh.catalog.groups(.search)[0]), width: 520,
-        height: 630, name: "filters")
+      let overviewController = ProjectOverview(w: fresh, project: fresh.currentProject!, plan: plan)
+      try await renderNative(
+        overviewController.view, width: 520, height: 580, name: "project", dark: nil)
+      let filtersController = SearchFilters(library: fresh, record: fresh.catalog.groups(.search)[0])
+      try await renderNative(
+        filtersController.view, width: 520, height: 630, name: "filters", dark: nil)
     }
     let first = fresh.item(extra.id)!
     let second = fresh.item(waiting.id)!
@@ -769,12 +777,12 @@ import SwiftUI
     let network = try graph(c.id, flow: "horizontal", projection: .backlinks)
     check(network.nodes.count == 3 && network.edges.count == 2, "Bidirectional task backlinks")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try await render(
-        HaruGraphView(w: fresh, projection: .dependencies, focus: d.id).padding(),
-        width: 1020, height: 520, name: "graph")
-      try await render(
-        HaruGraphView(w: fresh, projection: .backlinks, focus: c.id).padding(),
-        width: 980, height: 500, name: "backlinks")
+      try await renderNative(
+        HaruGraphView(w: fresh, projection: .dependencies, focus: d.id),
+        width: 1020, height: 520, name: "graph", dark: nil)
+      try await renderNative(
+        HaruGraphView(w: fresh, projection: .backlinks, focus: c.id),
+        width: 980, height: 500, name: "backlinks", dark: nil)
     }
     try await automationTests(fresh)
     unifiedListSystemTests(fresh)
@@ -798,7 +806,9 @@ import SwiftUI
     let phases = try FocusPhase.plan(active)
     check(phases.count == 8 && phases[0].work && !phases[1].work, "Restore work and break intervals")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try await render(TaskReview(w: app, mode: .focus), width: 700, height: 590, name: "focus")
+      let focusReview = TaskReview(w: app, mode: .focus)
+      let focusView = focusReview.view
+      try await renderNative(focusView, width: 700, height: 590, name: "focus", dark: nil)
       matrix.frame.size = CGSize(width: 700, height: 590)
       matrix.update(BoardStyle())
       try await renderNative(matrix, width: 700, height: 590, name: "matrix", dark: nil)
@@ -1006,18 +1016,15 @@ import SwiftUI
     }
     let logs = HabitIndex(history, activityFor: record.id).activity
     check(logs.map(\.amount) == Array(1..<30), "Activity newest first, skipping empty and unrelated days")
-    let stack = NSStackView()
-    stack.orientation = .vertical
-    let cache = HabitActivityRows.Coordinator()
+    let activityRows = HabitActivityRowsView()
     func page(_ count: Int) {
-      HabitActivityRows(entries: logs.prefix(count), habit: record.habit)
-        .update(stack, locale: .current, cache: cache)
-      check(stack.arrangedSubviews.count == count, "Activity page size")
+      activityRows.update(entries: logs.prefix(count), habit: record.habit, locale: .current)
+      check(activityRows.arrangedSubviews.count == count, "Activity page size")
     }
     page(12)
-    let top = stack.arrangedSubviews.first
+    let top = activityRows.arrangedSubviews.first
     page(24)
-    check(stack.arrangedSubviews.first === top, "Retain previous page")
+    check(activityRows.arrangedSubviews.first === top, "Retain previous page")
     page(1)
     page(0)
     let first = HabitIndex(w.catalog).progress(record, on: start)!
@@ -1034,7 +1041,8 @@ import SwiftUI
     w.browse(.upcoming)
     check(w.habitRows(on: tomorrow, agenda: true).map { $0.record.name } == ["Read"], "Only fixed dates")
     w.browse(.habits)
-    try await render(HabitTracker(w: w, anchor: .constant(today), count: 7), width: 780, height: 320, name: "habits")
+    try await renderNative(HabitTracker(w: w, count: 7),
+      width: 780, height: 320, name: "habits", dark: nil)
     check(w.planHabit(record.id, on: tomorrow.addingTimeInterval(10 * 3600), timed: true), "Plan weekly goal")
     let scheduled = w.catalog.activeGroup(record.id)!
     check(HabitIndex(w.catalog).progress(scheduled, on: tomorrow, scheduledOnly: true)?.plannedMinute == 600, "One explicit time")
@@ -1054,10 +1062,15 @@ import SwiftUI
     check(w.setMeasuredAmount(record.id, amount: exercise.amount), "Restore measured minutes")
     w.openHabit(scheduled)
     check(w.prospectiveHabit?.id == record.id, "Focus target follows detail")
-    try await render(HStack(spacing: 0) {
-      HabitDetail(w: w, record: scheduled)
-      HabitInspector(w: w, record: scheduled).frame(width: 280).background(Paper(sidebar: true))
-    }, width: 980, height: 650, name: "habit-detail")
+    let habitDetail = HabitDetail(w: w, record: scheduled)
+    let habitInspector = HabitInspector(w: w, record: scheduled)
+    let habitInspectorView = habitInspector.view
+    let habitHost = NSView(frame: CGRect(x: 0, y: 0, width: 980, height: 650))
+    habitDetail.frame = CGRect(x: 0, y: 0, width: 700, height: 650)
+    habitInspectorView.frame = CGRect(x: 700, y: 0, width: 280, height: 650)
+    habitHost.addSubview(habitDetail)
+    habitHost.addSubview(habitInspectorView)
+    try await renderNative(habitHost, width: 980, height: 650, name: "habit-detail", dark: nil)
     w.browse(.habits)
     check(w.trashCollection(read.record), "Trash habit")
     check(w.trashedContainers.count == 1, "Shared Trash")
@@ -1569,10 +1582,10 @@ import SwiftUI
     let priorityBox = CGRect(x: 0, y: 0, width: 12, height: 12)
     let menuBox = priorityBox.insetBy(dx: -2, dy: -2)
     for glyph in TaskPriorityGlyph.allCases {
-      let ink = glyph.path(in: priorityBox).cgPath
+      let ink = glyph.path(in: priorityBox)
       let bounds = ink.boundingBoxOfPath
       precondition(priorityBox.contains(bounds) && abs(bounds.midX - 6) < 0.01 && abs(bounds.midY - 6) < 0.01)
-      precondition(ink == glyph.path(in: menuBox).cgPath, "Menu padding must not enlarge the priority glyph")
+      precondition(ink == glyph.path(in: menuBox), "Menu padding must not enlarge the priority glyph")
       func marked(_ x: CGFloat, _ y: CGFloat) -> Bool { ink.contains(CGPoint(x: x, y: y)) }
       switch glyph {
       case .high: precondition(marked(6, 2) && marked(6, 6.5) && !marked(6, 4))
@@ -2084,7 +2097,8 @@ import SwiftUI
 
     w.requestFocus()
     precondition(w.focusRequest == .start(taskID: taskB.id))
-    w.focusBinding(.startFromCollection(taskID: taskA.id)).wrappedValue = false
+    let staleRequest = TaskList.FocusPresentationRequest.startFromCollection(taskID: taskA.id)
+    if w.focusRequest == staleRequest { w.focusRequest = nil }
     precondition(w.focusRequest == .start(taskID: taskB.id), "Old anchor cannot dismiss a newer request")
     w.selected = taskA.id
     precondition(!w.startFocus(mode: .pomodoro, minutes: 25, target: UUID()), "Reject missing target")
@@ -2398,20 +2412,14 @@ import SwiftUI
     let board = BoardRoot(w: w, open: { _ in })
     board.setFrameSize(CGSize(width: width, height: height))
     board.update(open: { _ in }, active: true,
-      style: BoardStyle(dark: dark, paper: boardColor(HaruColors.surfaceBase)))
+      style: BoardStyle(dark: dark, paper: HaruColors.surfaceBase))
     try await renderNative(board, width: width, height: height, name: name, dark: dark)
-  }
-
-  @MainActor static func render<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String, dark: Bool? = nil)
-    async throws
-  {
-    let host = NSHostingView(rootView: view.background(Paper()).tint(Kind.tasks.tint))
-    try await renderNative(host, width: width, height: height, name: name, dark: dark)
   }
 
   @MainActor static func renderNative(_ host: NSView, width: CGFloat, height: CGFloat, name: String,
     dark: Bool?, beforeCapture: ((NSView) -> Void)? = nil) async throws {
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
+    host.frame = rect
     let window = NSWindow(
       contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
     if let dark { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
@@ -2461,34 +2469,30 @@ import SwiftUI
 }
 
 @MainActor private func checkDescriptionHeight(_ library: TaskList) {
-  let emptyOwner = EditorOwner()
-  let emptyHost = NSHostingView(
-    rootView: WritingView(
-      view: emptyOwner.view, bodyText: .constant(""), focus: false, fitsContent: true,
-      library: library, record: UUID(), presenter: emptyOwner.presenter
-    ).frame(width: 480))
-  let emptyHeight = emptyHost.fittingSize.height
-  emptyHost.rootView = WritingView(
-    view: emptyOwner.view, bodyText: .constant("lskjdsd"), focus: false, fitsContent: true,
-    library: library, record: UUID(), presenter: emptyOwner.presenter
-  ).frame(width: 480)
-  let singleLineHeight = emptyHost.fittingSize.height
+  func height(_ text: String, width: CGFloat) -> (EditorOwner, WritingView, CGFloat) {
+    let owner = EditorOwner()
+    let editor = WritingView(
+      view: owner.view, bodyText: text, focus: false, fitsContent: true,
+      library: library, record: UUID(), presenter: owner.presenter)
+    editor.frame = NSRect(x: 0, y: 0, width: width, height: 100)
+    editor.layoutSubtreeIfNeeded()
+    return (owner, editor, editor.measure(width: width)?.height ?? editor.intrinsicContentSize.height)
+  }
+  let (emptyOwner, emptyEditor, emptyHeight) = height("", width: 480)
+  let (singleOwner, singleEditor, singleLineHeight) = height("lskjdsd", width: 480)
   precondition(
     emptyHeight == singleLineHeight,
     "Typing the first line must not shift the description height (\(emptyHeight) vs \(singleLineHeight))"
   )
+  withExtendedLifetime((emptyOwner, emptyEditor, singleOwner, singleEditor)) {}
 
-  let owner = EditorOwner()
   let text = String(repeating: "A long task description with **formatted text**. ", count: 120)
-  let editor = WritingView(
-    view: owner.view, bodyText: .constant(text), focus: false, fitsContent: true,
-    library: library, record: UUID(), presenter: owner.presenter)
-  let host = NSHostingView(rootView: editor.frame(width: 640))
-  let wide = host.fittingSize.height
+  let (owner, editor, wide) = height(text, width: 640)
   precondition(wide > 28 * 24, "Long descriptions must grow beyond the old height limit")
   precondition(owner.view.enclosingScrollView?.hasVerticalScroller == false)
-  host.rootView = editor.frame(width: 320)
-  precondition(host.fittingSize.height > wide, "Description must grow as lines wrap")
+  let (narrowOwner, narrowEditor, narrow) = height(text, width: 320)
+  withExtendedLifetime((owner, editor, narrowOwner, narrowEditor)) {}
+  precondition(narrow > wide, "Description must grow as lines wrap (\(narrow) vs \(wide))")
 }
 
 @MainActor private func benchmarkPaste(_ editor: ListTextView, _ window: NSWindow,
