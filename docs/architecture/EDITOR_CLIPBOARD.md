@@ -2,7 +2,13 @@
 
 Proposed V3 migration for [the master plan](EDITOR_REFACTOR_PLAN.md), based on the supplied remediation guide §§11–14 and source at `c85e72c`. Preserve existing interoperability during cutover. The tests below are release criteria.
 
-## Current limits
+## Implementation update
+
+The [Rust slice engine](../../crates/haru-model/src/editor_v3/slice.rs) now distinguishes empty, unsupported and invalid selections. It validates destinations and resources before returning a fitted replacement. The [native adapter](../../apple/Packages/HaruDocument/EditorProjection.swift) uses a resource-free V3 envelope for supported text, headings, lists, blockquotes and the five canonical callouts. [Round-trip tests](../../tests/editor/StructuralClipboardTests.swift) check Unicode, inline marks, fresh block identities and rejection of lossy quote projections. The two hosts retain V2 and portable formats. The adapter previews the fit, verifies that native projection is lossless, and commits through the same live replica used for structural edits. The native comparison checks copy, paste, one revision advance, undo and redo.
+
+The native route currently limits the source and destination to under 32,768 UTF-16 units and the encoded envelope to 1 MiB. Media and tables still require their established native importers. An empty AppKit destination can use the local whole-document optimization. These limits leave the resource transfer and large-copy checks below open.
+
+## Original limits before implementation
 
 - [DocumentSlice.extract](../../crates/haru-model/src/editor_v3/slice.rs#L19) handles All and object selections. Same-node partial text becomes a paragraph. Multi-node lookup searches root children, converts text edges into paragraphs and uses (1, 1) openness. Cells and boundaries fall through to empty. An empty boundary copy can be legitimate. Insertion at that boundary still needs a defined target.
 - [paste_into](../../crates/haru-model/src/editor_v3/slice.rs#L110) has a narrow inline replacement case. The general branch inserts rekeyed root clones after the target or at document end. It does not generally replace the selected content. Switching codecs alone would preserve this defect.

@@ -10,7 +10,7 @@ This is an investigation and a proposed behavior specification. **Measured** ref
 
 **How to read the findings.** A finding ID identifies a comparison or investigation. Only the specific failing case is a repair candidate. Preserve passing controls during refactoring. Policy differences require a product decision, and unverified risks require reproduction before scheduling a fix.
 
-See the [implementation plan](EDITOR_REFACTOR_PLAN.md) and [18 paired command results](EDITOR_REFACTOR_PLAN.md#comparative-regression-results) for the pinned Tiptap comparison.
+See the [implementation status](EDITOR_REFACTOR_PLAN.md#implementation-status) for the current native tests and [27 paired command cases](../../tests/editor/comparison/README.md). The [original 18-case comparison](EDITOR_REFACTOR_PLAN.md#comparative-regression-results) and findings below describe the baseline before the refactor.
 
 ## Keyboard behavior at a glance
 

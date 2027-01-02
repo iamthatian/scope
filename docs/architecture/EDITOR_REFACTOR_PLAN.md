@@ -6,7 +6,7 @@ Implementation baseline `a861ca5` · Original audit `c85e72c` · [Behavior audit
 
 [Delivery sequence](#delivery-sequence) · [State and commands](#state-and-commands) · [Geometry and rendering](#geometry-and-rendering) · [Feature migrations](#feature-migrations) · [Retirement](#retirement-and-rollout) · [Acceptance checks](#acceptance-by-finding) · [Comparison results](#comparative-regression-results)
 
-This is a proposed implementation plan. Names in backticks for new components describe responsibilities. Linked files are current entry points. The existing comparison suite measures a subset of behaviors. None of the architectural migrations below is marked complete.
+The implementation status below takes precedence over the original baseline descriptions. Proposed component names describe responsibilities. Passing individual probes does not close an entire migration gate.
 
 The [selection ownership contracts](EDITOR_SELECTION.md#architecture-and-ownership) define the native, semantic, presentation and interaction boundaries. The [native selection migration](EDITOR_SELECTION.md) covers phases 0–4, including TextKit painting, selection tracking, media controls, mixed formatting and platform acceptance checks.
 
@@ -15,6 +15,72 @@ The [native attachment runtime](EDITOR_ATTACHMENTS.md) and [transaction and exte
 The [structural clipboard plan](EDITOR_CLIPBOARD.md) covers extraction, replacement, format selection, transfer and deferred imports. The [V3 migration gates](#v3-migration-gates) below reconcile the complete remediation guide with the existing five phases.
 
 ## Implementation status
+
+### Validation record
+
+Native validation used isolated source snapshots, generated bindings and release FFI libraries. The `8383b60` pass covered composition, table focus and stale replay. The `9b977a6` follow-up covered a second keystroke before a conflict refresh and two different snapshots sharing an optimistic revision. The layout and source-ID changes are in `31048e2`. Concurrent uncommitted Tasks UI work was excluded. Production type checks covered all six product and platform combinations. Interaction tests used the Tasks harness. Simulator tests exercised UIKit. These runs did not drive physical input devices or connect to a CloudKit account.
+
+| Probe | Result | Scope |
+| --- | --- | --- |
+| Rust model, core and replica | 334 passed | `cargo test --offline --locked -p haru-model -p haru-core -p haru-replica` |
+| Production type checks | 6 / 6 passed | Notes, Tasks and Journal for macOS and iOS. |
+| Native regression suites | Passed | [AppKit lists](../../tests/editor/Lists.swift), [native surfaces](../../tests/ux/EditorSurfaces.swift), [clipboard](../../tests/editor/StructuralClipboardTests.swift) and [registry](../../tests/editor/ExtensionRegistryTests.swift). |
+| AppKit against Tiptap | 24 / 27 equal | All 16 list cases equal. A25, code2 and code3 differ. Formatting values, native pixels, IME and replica state are outside the comparison. |
+| Release quick benchmark | 116 / 116 passed | The test includes a deliberate SQLite write failure. Resolving the deletion boundary before replay eliminated the TextKit invalidation diagnostic in the 27-event undo/redo test. |
+| Simulator cold first paste | 8 / 8 successful | Two launches each for baseline, warm, on-demand and immediate rendering. |
+| Standalone native caret | 12 / 12 passed on repeat | The interpreter lost focus. The first bundled run missed the first TextKit 1 Return. TextKit 2 passed both focused runs. This is an AppKit control, not a shipping-host performance measurement. |
+
+The [two-peer headless test](../../crates/haru-replica/tests/headless.rs) mirrors the native bridge fixture. It checks a rejected compound operation, table-cell identity, search, transfer, drawing and entity references, peer convergence and undo/redo with concurrent prose. This exercises the semantic Loro path. It cannot establish that native attributed replay or CloudKit has the same behavior.
+
+### Full-window measurements
+
+The optimized Tasks fixture uses 1,500 background tasks and 84,608 bytes of mixed Markdown, tables and media. Run [bench-editor.sh](../../scripts/bench-editor.sh) with `--strict --quick --task-window --rich-blocks --large-library` and one of `--return-audit`, `--scroll-audit`, `--edit-audit` or `--middle-audit`. The two-second middle scenario exercises marked Hangul above an image. Only longer alternating cycles cover the direct typing phase. Keep content and position checks separate from frame pacing.
+
+The initial four marked-input runs each showed 4,644 pt of viewport drift. The first marked character caused TextKit to reveal an estimated off-screen fragment before committing the edit. Laying out the prefix only when a measured document reports an unusually distant insertion point restored stable scrolling in the isolated comparison. Merely deferring the reveal until commit did not fix the jump.
+
+Repeated document measurement also followed duplicate layout invalidations on formatted commands and the final line marker. A layout change now counts once when its affected range already includes the final line. Semantic conversion caches source IDs by root and checks grouping at the edges of the edit. The cache is excluded from equality and serialization.
+
+**Results for `31048e2`.** The 12 Return actions preserved the content with no late reveal. All four scrolling runs passed. The four editing runs and four marked-input runs preserved their content and recorded zero typing drift, but missed the timing limits. The frame budgets are 16.67 ms at 60 Hz and 8.33 ms at 120 Hz, with at most 1% missed ticks. These are single-machine quick measurements. They do not certify sustained device performance.
+
+| Scenario | Hz | pt/s | p99 work (ms) | Missed ticks | Full height passes | Strict |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| scroll | 60 | 2,400 | 3.67 | 0 | 0 | Pass |
+| scroll | 60 | 36,000 | 3.80 | 0 | 0 | Pass |
+| scroll | 120 | 2,400 | 3.31 | 0 | 0 | Pass |
+| scroll | 120 | 36,000 | 2.82 | 0 | 0 | Pass |
+| edit | 60 | 2,400 | 17.65 | 11 | 1 | Fail |
+| edit | 60 | 36,000 | 17.69 | 11 | 1 | Fail |
+| edit | 120 | 2,400 | 16.47 | 35 | 1 | Fail |
+| edit | 120 | 36,000 | 16.02 | 35 | 1 | Fail |
+| middle | 60 | 2,400 | 17.21 | 3 | 0 | Fail |
+| middle | 60 | 36,000 | 16.87 | 3 | 0 | Fail |
+| middle | 120 | 2,400 | 16.66 | 23 | 0 | Fail |
+| middle | 120 | 36,000 | 17.53 | 40 | 0 | Fail |
+
+The first 60 Hz edit run went from 11 full measurements and 116.44 ms p99 work before the layout and projection changes to one full measurement and 17.65 ms. The initial run overlapped compilation, so the timing delta is directional. The remaining paste spike reached 85.20 ms in the final run. Middle-document marked input still missed frames without a full height pass. Profile publication and rendering separately before attributing that latency to layout.
+
+### Native interaction follow-up
+
+- **Lists and movement.** `fe255fe` covers selected Cut and Delete, rich clipboard data, fresh or retained item IDs, 9→10 and explicit restarts, subtree moves, and soft breaks. A view-only terminator is excluded from the result. The [native comparison](../../tests/editor/comparison/Native.swift) asserts document text, formatting, caret and replay. Nested siblings move within their parent. Adjacent cards with different identities remain separate.
+- **Layout and folds.** The [AppKit geometry adapter](../../apple/Packages/HaruEditor/EditorGeometry.swift) supplies hit positions and selection segments. Both platforms bound drag candidates to the viewport and expand partial cards to structural boundaries. Find reveals the containing fold. Edits elsewhere map collapsed ranges, while edits within a fold reveal the affected section. Physical dragging, real display-scale changes and outline synchronization still need verification.
+- **Tables.** A wrapped cell uses visual rows for vertical movement and UTF-16 positions for caret placement. Plain multiline text remains inside an active cell. Explicit TSV and tabbed text target the grid. Escape returns to the grid and table undo routes through the document. UIKit does not host the AppKit table cell editor.
+- **Selection.** A second window rebuilding after one structural command maps its own anchor and head through the accepted transforms. A missing intermediate map invalidates the old endpoints. A refreshed table must resolve its own cell selection.
+- **Composition.** AppKit and UIKit begin and settle one marked edit through the per-view coordinator. A change to the source revision, body, blocks, typed data or embeds refuses the stale publication. The library retains the conflict under the original record in memory and requests a fresh projection. Follow-up typing stays on the rejected version until the host installs the current model. The [document notice](../../apple/Packages/HaruSharedUI/LibraryRecoveryView.swift) offers **Review drafts** for selectable text in the current session. It does not merge, save across restarts or recover missing records.
+- **Ownership.** `publishedGeneration` guards coalesced echoes. A delayed write failure respects both the last accepted revision and durable acknowledgement. Grouped replay verifies the original UTF-16 text in a scratch window before applying a change. AppKit and UIKit share Markdown shortcut import and code rendering configuration. Unused `unwrapQuote` and `codeReturn` helpers are retired. Test-only semantic drop resolution does not establish production semantic drag support.
+
+### Second implementation pass
+
+The Rust changes through `d9623de` passed 334 tests across haru-model, haru-core and haru-replica, including integration tests. The [expanded comparison](../../tests/editor/comparison/README.md) in `8ebd449` matches **24 of 27** Tiptap snapshots, including all 16 list cases. All 27 match their independently reviewed expectations. L01, L03, L04, L05 and L07 agree on splitting, lifting, renumbering and joining. P01, P03 and P04 retain receiving marks. A26 restores the literal shortcut on immediate Backspace. The remaining differences are A25 (collapsed caret after linking) and code2/code3 (exit on the second Return). The original measurements below remain the historical baseline.
+
+| Gates | Implemented | Remaining evidence or limitation |
+| --- | --- | --- |
+| 0–1 | Persistent session dispatch stages replica changes, validates operation and revision IDs, returns ordered position maps and structural changes, and rejects stale or repeated operations. A headless native fixture edits a table and inserts drawing and entity references, with a failing final step as a rollback control. | Ordinary typing, native formatting and host acknowledgement still use the compatibility projection. |
+| 2–4 | Explicit paragraph permutations preserve duplicate identities. Native list changes track split/join IDs. A12–A14 exercise mark-only echoes, exact UTF-16 and disjoint changes. A refused save keeps a library-local draft scoped to the original revision. Record handoff finishes composition before rebinding callbacks. | Swift still stores native inverse payloads. The Rust semantic history helper is separate. The native diff uses bounded lookahead and can conservatively invalidate overlapping history. Pending drafts are in memory. Live peer conflicts, restart recovery and real IME input require further tests. |
+| 5–7 | Shared attachment sizing and AppKit reflow, per-view selection membership, structural-preview isolation, mixed text formatting, native line anchors and focus-aware selection rendering are active. | Real pointer tracking, accessibility, appearance and high-refresh timing need device evidence. Native ranges alone cannot reconstruct every backward selection. |
+| 8–9 | Rust validates nested extraction and replacement, resource manifests, URLs and destination policy. Both hosts offer a versioned V3 flavor alongside existing representations for eligible paragraphs, headings, lists, blockquotes and standard callouts. | Native slice export is limited to documents below 32,768 UTF-16 units and envelopes up to 1 MiB. Resource-bearing content, unrepresentable fits and other block types retain compatibility handling. |
+| 10–12 | The session registry drives built-in input rules in the shared formatter. The test exercises UniFFI and Rust without mounting renderers. | The CLI and MCP expose no general editorV3 command. General renderer and codec lifecycle, end-to-end sync and retirement of the native fallback require further work. |
+
+### First implementation pass (historical)
 
 The first implementation pass covers stale Find operations (A07–A08), read-only table mutation (A23), literal links (A25) and history replay preflight. [EditorGeometry](../../apple/Packages/HaruEditor/EditorGeometry.swift) extracts the existing AppKit caret, block and first-line queries. The current move-handle fallback remains in the view pending visible-line measurements. The selection renderer, persistent transaction cutover, structural clipboard and later gates remain open.
 
@@ -51,7 +117,7 @@ The supplied guide refers to `c85e72c`. The implementation starts from `a861ca5`
 
 **What runs today.** [Workspace sessionOpen and sessionDispatch](../../crates/haru-core/src/workspace.rs#L538) enable native history and call [dispatch_native](../../crates/haru-replica/src/editor_session.rs#L478). [use_native_history](../../crates/haru-replica/src/editor_session.rs#L445) excludes editor-origin operations from Loro undo. Rust tracks ordered IDs while [Swift](../../apple/Packages/HaruDocument/EditorHistory.swift#L517) groups events, holds native payloads and routes replay. This is a coordinated transitional system. Counting three independent active undo stacks would misdiagnose it.
 
-**Separate path.** [apply_engine_transaction](../../crates/haru-replica/src/editor_session.rs#L606) currently reduces text bookmarks to one node and one affinity, substitutes a first-node caret for other combinations, coarsens origin, intent and grouping and constructs ReplaceDocument. The native bridge above does not invoke this helper. Fixing only that helper cannot migrate native history. Consolidate the contracts and test the actual bridge.
+**Original separate path.** [apply_engine_transaction](../../crates/haru-replica/src/editor_session.rs#L606) originally reduced text bookmarks to one node and one affinity, substituted a first-node caret for other combinations, coarsened origin, intent and grouping and constructed ReplaceDocument. The Rust helper now retains full selections and supports typing groups. The native bridge above does not invoke this helper. Fixing only that helper cannot migrate native history. Consolidate the contracts and test the actual bridge.
 
 **Commit boundary.** EditorTransaction.swift captures native input and composition. EditorSession.swift resolves intent and semantic selection. Commands produce typed steps validated in Rust. Apply once through the persistent replica session with operation ID, expected session and document revisions, origin, intent, group and history policy. Reject stale input or explicitly rebase and revalidate. Return the accepted revisions, mapped selection, changed and removed IDs, structural changes and ordered maps. [TransactionResult](../../crates/haru-model/src/editor_v3/transaction.rs#L300) includes a position map that the current sessionDispatch response omits. Extend the bridge and consume it incrementally. Project compact typing deltas after composition without rebuilding the document on each keystroke. Keep durable save acknowledgement separate.
 

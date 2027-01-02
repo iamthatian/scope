@@ -24,6 +24,8 @@ Editing history is owned by `EditorHistory` (`apple/Packages/HaruDocument/Editor
 - **Limits.** Defaults: 500 ms grouping interval, 100 events, 32 MiB per active document. `referencedEmbedIDs` exposes attachments referenced by undo/redo history so attachment garbage collection retains recoverable assets.
 - **Rust session.** `crates/haru-replica/src/editor_session.rs` provides the persistent Loro-backed `EditorSession` (`apply`, `undo`, `redo`, `import_remote`) with stable peer identity, `editor:<intent>` origins, excluded `field:` / `system:` prefixes, session-controlled grouping, selection bookmarks mapped across remote edits, and selective undo that never reverts another peer's edits.
 
+The native bridge uses a separate replay contract within the persistent session. Rust owns the ordered IDs. Swift retains the attributed operations, groups and bookmarks. `historyPrepare` reserves the current ID while the responder preflights and applies the event. `historyFinish` moves it only on acceptance. A rejected replay releases the reservation without moving either stack. Do not run the Rust semantic inverse alongside the native inverse. See [migration status](EDITOR_REFACTOR_PLAN.md#implementation-status).
+
 Use UTF-16 coordinates at platform boundaries. `EditorPositionMap` maps positions across one replacement. Apply a batch of disjoint replacements from the end toward the beginning, mapping the selection after each step. Commands that place the caret explicitly supply the final selection. A remote insertion at the caret keeps the caret before the inserted text.
 
 ## Publication and derived state

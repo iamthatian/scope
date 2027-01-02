@@ -2,6 +2,8 @@
 
 Proposed work at `c85e72c` for the [master plan](EDITOR_REFACTOR_PLAN.md). The supplied Proton comparison informs native hosting. The ProseMirror and Tiptap comparison informs command and extension boundaries. Keep TextKit 2, Rust V3, Loro and existing specialized renderers. These are source findings and planned tests.
 
+**Implementation update.** [ReplayStep.prepare](../../apple/Packages/HaruDocument/EditorHistory.swift) now checks placement identity, uniqueness and prior attachment state for the entire group before mutation. AppKit table and image replay use the prepared targets. UIKit refuses a table replay when it cannot establish identity. See the [current verification record](EDITOR_REFACTOR_PLAN.md#implementation-status). The following analysis describes the original baseline.
+
 ## Phase 0 · Protect replay
 
 [Projection reconciliation](../../apple/Packages/HaruDocument/EditorProjection.swift#L427) accepts offset and embed ID pairs. [AppKit table replay](../../apple/Packages/HaruEditor/ListTextView.swift#L716) can return another table at a fallback offset, including after reconstruction. [AppKit resize replay](../../apple/Packages/HaruEditor/ListTextView.swift#L737) takes the first embed ID match and can fall back to any embed at the old offset. [UIKit replay](../../apple/Packages/HaruSharedUI/MobileWriting.swift#L1318) takes the first match and its batch branch reports success if any operation succeeds. Verify whether production paths admit duplicate embed IDs and which prior history checks reject stale targets. These helpers alone do not prove a user-visible overwrite.
