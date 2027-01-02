@@ -211,6 +211,16 @@ import SwiftUI
     }
   #endif
 
+  private lazy var formatMenu = WritingCommands.makeMenuItem()
+
+  func applicationWillUpdate(_ notification: Notification) {
+    // Scene changes can replace the main menu while the app is running.
+    guard let menu = NSApp.mainMenu, formatMenu.menu !== menu else { return }
+    formatMenu.menu?.removeItem(formatMenu)
+    let index = menu.indexOfItem(withTitle: "Edit")
+    menu.insertItem(formatMenu, at: index < 0 ? menu.numberOfItems : index + 1)
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     applyHaruAppearance(UserDefaults.standard.string(forKey: "HaruAppearance") ?? "system")
     #if TASKS
@@ -270,6 +280,14 @@ import SwiftUI
   }
 }
 
+#if HARU_APP_GROUPS && !HARU_LIVE_TEST
+  @main enum SignedHaru {
+    @MainActor static func main() {
+      if !LibraryCheck.handleCommand() { Application.main() }
+    }
+  }
+#endif
+
 #if !HARU_LIVE_TEST && !HARU_APP_GROUPS && !HARU_BENCH
   @main
 #endif
@@ -322,7 +340,6 @@ struct Application: App {
   var body: some Scene {
     primaryScene.commands {
       WorkspaceCommands(availability: commands) { commandsEnabled in
-        if !privacy.locked && commandsEnabled { WritingCommands() }
         CommandGroup(replacing: .newItem) {
           if !privacy.locked && commandsEnabled {
             Button("New " + Product.kind.singular.capitalized) {
@@ -632,7 +649,7 @@ struct ItemActions: View {
     } else {
       #if !JOURNAL
         Button {
-          w.binding(row, \.pinned).wrappedValue.toggle()
+          w.update(row.id) { $0.pinned.toggle() }
         } label: {
           Image(systemName: row.pinned ? "pin.fill" : "pin")
         }.haruTooltip(row.pinned ? "Unpin" : "Pin to top").accessibilityLabel(row.pinned ? "Unpin" : "Pin")
@@ -653,7 +670,7 @@ struct Organize: View {
     OrganizationMenu(
       kind: w.kind, catalog: w.catalog,
       collection: Binding(get: { w.item(row.id)?.collectionID }, set: { w.assign(row, to: $0) }),
-      tags: w.tags(for: row), managing: $w.managing
+      tags: Binding(get: { w.item(row.id)?.tagIDs }, set: { w.setTags($0, for: row.id) }), managing: $w.managing
     )
     .disabled(row.trashed)
   }

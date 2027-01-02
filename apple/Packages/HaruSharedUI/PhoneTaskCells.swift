@@ -1,13 +1,14 @@
 #if TASKS && os(iOS)
-import SwiftUI
 import UIKit
 
 /// Share identity and reuse across task collections. Each layout owns its geometry.
 @MainActor final class PhoneTaskCells<Item: Hashable & Sendable> {
   private var data: UICollectionViewDiffableDataSource<Int, Item>!
   private var sections = [[Item]]()
-  private var content: ((Item) -> AnyView)?
-  private var environment = EnvironmentValues()
+  typealias Content = (Item, UIView?) -> UIView
+  private var content: Content?
+
+  func item(at path: IndexPath) -> Item? { data.itemIdentifier(for: path) }
 
   func install(in view: UICollectionView) {
     view.backgroundColor = .clear
@@ -22,21 +23,25 @@ import UIKit
     }
   }
 
-  private func configure(_ cell: UICollectionViewCell, _ item: Item) {
+  private func configure(_ cell: Cell, _ item: Item) {
     guard let content else { return }
-    let root = content(item).id(item).environment(\.self, environment)
-    cell.contentConfiguration = UIHostingConfiguration { root }.margins(.all, 0).minSize(height: 0)
+    let view = content(item, cell.row)
+    if view !== cell.row {
+      cell.row?.removeFromSuperview()
+      cell.contentView.addSubview(view)
+      cell.row = view
+    }
+    cell.setNeedsLayout()
   }
 
-  func update(_ view: UICollectionView, sections next: [[Item]], environment: EnvironmentValues,
-              content: @escaping (Item) -> AnyView) {
+  func update(_ view: UICollectionView, sections next: [[Item]], content: @escaping Content) {
     self.content = content
-    self.environment = environment
     if next == sections {
       for cell in view.visibleCells {
-        guard let path = view.indexPath(for: cell), let item = data.itemIdentifier(for: path) else { continue }
+        guard let cell = cell as? Cell, let path = view.indexPath(for: cell), let item = data.itemIdentifier(for: path) else { continue }
         configure(cell, item)
       }
+      view.collectionViewLayout.invalidateLayout()
       return
     }
     sections = next
@@ -52,38 +57,81 @@ import UIKit
 }
 
 private final class Cell: UICollectionViewCell {
+  weak var row: UIView?
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    row?.frame = contentView.bounds
+  }
+
   override func preferredLayoutAttributesFitting(_ attributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
     let result = attributes.copy() as! UICollectionViewLayoutAttributes
-    let fit = contentView.systemLayoutSizeFitting(
-      CGSize(width: attributes.size.width, height: UIView.layoutFittingCompressedSize.height),
-      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
-    result.size.height = max(1, ceil(fit.height))
+    let proposal = CGSize(width: attributes.size.width, height: .greatestFiniteMagnitude)
+    result.size.height = max(1, ceil(row?.sizeThatFits(proposal).height ?? 0))
     return result
   }
 }
 
-struct PhoneBoardRows: UIViewRepresentable {
-  enum Item: Hashable, Sendable { case lane(String), task(UUID), gap, empty }
-  let items: [Item]
-  let content: (Item) -> AnyView
-
-  func makeCoordinator() -> PhoneTaskCells<Item> { PhoneTaskCells() }
-
-  func makeUIView(context: Context) -> UICollectionView {
-    let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(90))
-    let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [NSCollectionLayoutItem(layoutSize: size)])
-    let section = NSCollectionLayoutSection(group: group)
-    section.interGroupSpacing = 9
-    let layout = UICollectionViewCompositionalLayout(section: section)
-    let view = UICollectionView(frame: .zero, collectionViewLayout: layout)
-    context.coordinator.install(in: view)
-    view.showsVerticalScrollIndicator = false
-    view.isDirectionalLockEnabled = true
-    return view
+final class PhoneTaskGap: UIView {
+  var height: CGFloat = 56
+  override func sizeThatFits(_ size: CGSize) -> CGSize { CGSize(width: size.width, height: height) }
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    isUserInteractionEnabled = false
+    accessibilityElementsHidden = true
+    layer.cornerRadius = 10
+    backgroundColor = .tertiarySystemFill
+    layer.borderWidth = 1
+    layer.borderColor = UIColor.separator.cgColor
   }
+  required init?(coder: NSCoder) { nil }
+}
 
-  func updateUIView(_ view: UICollectionView, context: Context) {
-    context.coordinator.update(view, sections: [items], environment: context.environment, content: content)
+final class PhoneTaskHeader: UIView {
+  let icon = UIImageView(), title = UILabel(), count = UILabel(), subtitle = UILabel(), empty = UILabel()
+  let options = UIButton(type: .system), add = UIButton(type: .system)
+  var addAction: (() -> Void)?
+  private let stack = UIStackView()
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    let line = UIStackView(arrangedSubviews: [icon, title, count, UIView(), options, add])
+    line.spacing = 6
+    line.alignment = .center
+    title.numberOfLines = 2
+    title.font = .preferredFont(forTextStyle: .headline)
+    title.accessibilityTraits.insert(.header)
+    count.font = .preferredFont(forTextStyle: .callout)
+    subtitle.numberOfLines = 0
+    subtitle.font = .preferredFont(forTextStyle: .caption1)
+    for label in [count, subtitle, empty] {
+      label.textColor = .secondaryLabel
+      label.setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    empty.text = String(localized: "No tasks")
+    options.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+    options.accessibilityLabel = String(localized: "Column options")
+    options.showsMenuAsPrimaryAction = true
+    add.setImage(UIImage(systemName: "plus"), for: .normal)
+    add.addAction(UIAction { [weak self] _ in self?.addAction?() }, for: .touchUpInside)
+    for button in [add, options] {
+      button.setContentCompressionResistancePriority(.required, for: .horizontal)
+      let width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 30)
+      width.priority = .defaultHigh
+      width.isActive = true
+      button.heightAnchor.constraint(equalToConstant: 32).isActive = true
+    }
+    stack.axis = .vertical
+    stack.spacing = 8
+    [line, subtitle, empty].forEach(stack.addArrangedSubview)
+    addSubview(stack)
+    for view in [subtitle, empty, icon, options, add] { view.isHidden = true }
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layoutSubviews() { super.layoutSubviews(); stack.frame = bounds }
+  override func sizeThatFits(_ size: CGSize) -> CGSize {
+    stack.systemLayoutSizeFitting(CGSize(width: size.width, height: 0),
+      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
   }
 }
 #endif

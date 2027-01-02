@@ -2,46 +2,9 @@
   import SwiftUI
   import UIKit
 
-  /// One host for the entire row. Only an open editor needs a SwiftUI presenter.
-  struct PhonePropertyStrip: View {
+  @MainActor struct PhonePropertyStrip {
     let source: TaskInlineProperties
-    @Binding var expanded: Bool
-    @SwiftUI.State private var active: TaskLinePriority?
-    @SwiftUI.State private var anchor = CGRect.zero
-
-    var body: some View {
-      let chips = source.propertyChips(showEmpty: expanded, properties: source.properties)
-      Controls(items: descriptors(chips), active: active) { key, frame in
-        if key == .add {
-          expanded.toggle()
-        } else {
-          anchor = frame
-          active = key
-        }
-      }
-      .overlay(alignment: .topLeading) {
-        if let active, let chip = chips.first(where: { $0.id == active }) {
-          Editor(chip: chip, active: $active)
-            .frame(width: anchor.width, height: anchor.height)
-            .offset(x: anchor.minX, y: anchor.minY)
-            .id(chip.id)
-        }
-      }
-    }
-
-    private struct Editor: View {
-      let chip: PropertyControl
-      @Binding var active: TaskLinePriority?
-      @SwiftUI.State private var shown = false
-      @SwiftUI.State private var id = UUID().uuidString
-      var body: some View {
-        Color.clear
-          .haruAnchoredPopover(id: id, isPresented: $shown) { chip.content($shown) }
-          .onAppear { shown = true }
-          .onChange(of: shown) { if !shown && active == chip.id { active = nil } }
-          .allowsHitTesting(false)
-      }
-    }
+    let expanded: Bool
 
     fileprivate struct Item: Hashable {
       let key: TaskLinePriority
@@ -117,51 +80,30 @@
       return items
     }
 
-    /// Reuse these controls directly in native cells without a SwiftUI host.
     static func configure(_ strip: Strip, source: TaskInlineProperties, expanded: Bool,
-      active: TaskLinePriority?, environment: EnvironmentValues,
+      active: TaskLinePriority?, enabled: Bool, tooltip: TooltipCoordinator?,
       action: @escaping (TaskLinePriority, CGRect) -> Void
     ) -> [PropertyControl] {
       let chips = source.propertyChips(showEmpty: expanded, properties: source.properties)
-      let model = PhonePropertyStrip(source: source, expanded: .constant(expanded))
-      Controls(items: model.descriptors(chips), active: active, action: action)
-        .configure(strip, environment: environment)
-      return chips
-    }
-
-    private struct Controls: UIViewRepresentable {
-      let items: [Item]
-      let active: TaskLinePriority?
-      let action: (TaskLinePriority, CGRect) -> Void
-      func makeUIView(context: Context) -> Strip { Strip() }
-      func updateUIView(_ strip: Strip, context: Context) {
-        configure(strip, environment: context.environment)
-      }
-
-      func configure(_ strip: Strip, environment env: EnvironmentValues) {
-        strip.action = action
-        strip.tooltip = env.haruTooltipCoordinator
-        strip.isUserInteractionEnabled = env.isEnabled
-        strip.alpha = env.isEnabled ? 1 : 0.55
-        strip.semanticContentAttribute =
-          env.layoutDirection == .rightToLeft ? .forceRightToLeft : .forceLeftToRight
-        while strip.buttons.count > items.count { strip.buttons.removeLast().removeFromSuperview() }
-        for (index, item) in items.enumerated() {
-          if index == strip.buttons.count {
-            let button = Chip(frame: .zero)
-            strip.buttons.append(button)
-            strip.addSubview(button)
-          }
-          let button = strip.buttons[index]
-          button.apply(item, traits: strip.traitCollection)
-          button.isEnabled = env.isEnabled && !item.caption
-          button.isSelected = item.key == active
+      let items = PhonePropertyStrip(source: source, expanded: expanded).descriptors(chips)
+      strip.action = action
+      strip.tooltip = tooltip
+      strip.isUserInteractionEnabled = enabled
+      strip.alpha = enabled ? 1 : 0.55
+      while strip.buttons.count > items.count { strip.buttons.removeLast().removeFromSuperview() }
+      for (index, item) in items.enumerated() {
+        if index == strip.buttons.count {
+          let button = Chip(frame: .zero)
+          strip.buttons.append(button)
+          strip.addSubview(button)
         }
-        strip.setNeedsLayout()
+        let button = strip.buttons[index]
+        button.apply(item, traits: strip.traitCollection)
+        button.isEnabled = enabled && !item.caption
+        button.isSelected = item.key == active
       }
-      func sizeThatFits(_ proposal: ProposedViewSize, uiView: Strip, context: Context) -> CGSize? {
-        uiView.arrange(proposal.width ?? .infinity, place: false)
-      }
+      strip.setNeedsLayout()
+      return chips
     }
 
     final class Strip: UIView {
@@ -379,6 +321,366 @@
             with: area, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil)
         }
       }
+    }
+  }
+
+  /// The visible cell owns dismissal. Resolve the task again at commit time so
+  /// edits from another window cannot be overwritten by an old row snapshot.
+  @MainActor final class PhoneTaskPropertyEditor: NSObject, UIPopoverPresentationControllerDelegate {
+    private weak var panel: UINavigationController?
+    private var closed: (() -> Void)?
+
+    func show(_ key: TaskLinePriority, library: TaskList, row: Todo, from anchor: UIView, rect: CGRect,
+              onDismiss: @escaping () -> Void) {
+      dismiss()
+      var next: UIResponder? = anchor
+      while let responder = next, !(responder is UIViewController) { next = responder.next }
+      guard let parent = next as? UIViewController, anchor.window != nil,
+            parent.presentedViewController == nil else { onDismiss(); return }
+      let body: UIViewController
+      if key == .date {
+        body = PhoneScheduleEditor(library: library, row: row) { [weak self] in self?.dismiss() }
+      } else {
+        body = PhoneTaskChoices(key, library: library, row: row) { [weak self] in self?.dismiss() }
+      }
+      let navigation = UINavigationController(rootViewController: body)
+      navigation.modalPresentationStyle = .popover
+      navigation.preferredContentSize = CGSize(width: 340, height: key == .date ? 490 : 420)
+      navigation.popoverPresentationController?.sourceView = anchor
+      navigation.popoverPresentationController?.sourceRect = rect
+      navigation.popoverPresentationController?.delegate = self
+      navigation.presentationController?.delegate = self
+      navigation.popoverPresentationController?.adaptiveSheetPresentationController.detents = [.medium(), .large()]
+      body.navigationItem.leftBarButtonItem = UIBarButtonItem(
+        systemItem: .close, primaryAction: UIAction { [weak self] _ in self?.dismiss() })
+      panel = navigation
+      closed = onDismiss
+      parent.present(navigation, animated: true)
+    }
+
+    func dismiss() {
+      let current = panel
+      panel = nil
+      let notify = closed
+      closed = nil
+      current?.dismiss(animated: false)
+      notify?()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+      if presentationController.presentedViewController === panel { dismiss() }
+    }
+  }
+
+  private final class PhoneTaskChoices: UITableViewController, UISearchBarDelegate {
+    private struct Choice {
+      let title: String
+      var symbol: String?
+      var tint: UIColor?
+      var selected = false
+      let choose: () -> Void
+    }
+
+    private let key: TaskLinePriority
+    private let w: TaskList
+    private let id: UUID
+    private var choices = [Choice]()
+    private let search = UISearchBar()
+    private var creating: String?
+
+    private let close: () -> Void
+
+    init(_ key: TaskLinePriority, library: TaskList, row: Todo, close: @escaping () -> Void) {
+      self.close = close
+      self.key = key
+      w = library
+      id = row.id
+      super.init(style: .plain)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      tableView.keyboardDismissMode = .onDrag
+      if key == .priority { tableView.accessibilityIdentifier = "haru.priority.choices" }
+      tableView.register(UITableViewCell.self, forCellReuseIdentifier: "option")
+      if key == .project || key == .labels {
+        search.delegate = self
+        search.placeholder = key == .project ? String(localized: "Search projects…") : String(localized: "Search or create label…")
+        search.sizeToFit()
+        tableView.tableHeaderView = search
+      }
+      reload()
+    }
+
+
+    private func reload() {
+      guard let row = w.item(id) else { close(); return }
+      let query = (search.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      choices.removeAll(keepingCapacity: true)
+      switch key {
+      case .priority:
+        title = TaskPropertyKey.priority.title
+        for level in [3, 2, 1, 0] {
+          let glyph = TaskPriorityGlyph(priority: level)
+          choices.append(Choice(title: glyph.title, symbol: level == 0 ? "flag.slash" : "flag.fill",
+            tint: UIColor(glyph.color), selected: (row.priority ?? 0) == level) { [weak self] in
+            self?.commit { w, current in w.change([current], "priority", level == 0 ? nil : .number(level)) }
+          })
+        }
+      case .estimate:
+        title = TaskPropertyKey.estimate.title
+        for minutes in [10, 15, 25, 30, 45, 60, 90, 120] {
+          choices.append(Choice(title: formatTaskDuration(minutes), selected: row.estimate == minutes) { [weak self] in
+            self?.commit { w, current in w.update(current.id) { $0.estimate = minutes } }
+          })
+        }
+        if row.estimate != nil {
+          choices.append(Choice(title: String(localized: "Clear estimate")) { [weak self] in
+            self?.commit { w, current in w.update(current.id) { $0.estimate = nil } }
+          })
+        }
+      case .effort:
+        title = TaskPropertyKey.effort.title
+        let scale = w.effectiveScale(for: row) == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
+        for points in [0] + scale {
+          choices.append(Choice(title: points == 0 ? String(localized: "Clear effort") : "\(points) pt",
+            selected: (row.effort ?? 0) == points) { [weak self] in
+            self?.commit { w, current in w.update(current.id) { $0.effort = points == 0 ? nil : points } }
+          })
+        }
+      case .milestone:
+        title = TaskPropertyKey.milestone.title
+        let options = [("", String(localized: "No milestone"))] + (w.project(row)?.milestones ?? []).map { ($0.id, $0.name) }
+        for (id, name) in options {
+          choices.append(Choice(title: name, selected: (row.milestoneID ?? "") == id) { [weak self] in
+            self?.commit { w, current in w.change([current], "milestone", id.isEmpty ? nil : .project(id)) }
+          })
+        }
+      case .project:
+        title = TaskPropertyKey.project.title
+        for option in w.destinationOptions() where query.isEmpty ||
+          ([option.title] + option.keywords).contains(where: { $0.localizedCaseInsensitiveContains(query) }) {
+          let target = option.id == "__inbox__" ? nil : option.id
+          choices.append(Choice(title: option.parentID == nil ? option.title : w.catalog.label(option.id),
+            symbol: option.systemImage, tint: option.color.map { UIColor($0) }, selected: target == row.collectionID) { [weak self] in
+            self?.commit { w, current in if target != current.collectionID { w.assign(current, to: target) } }
+          })
+        }
+      case .labels:
+        title = TaskPropertyKey.labels.title
+        if let creating {
+          title = String(localized: "Choose color")
+          choices.append(Choice(title: creating, symbol: "chevron.left") { [weak self] in
+            self?.creating = nil
+            self?.reload()
+          })
+          for color in TagColor.quick {
+            choices.append(Choice(title: color.label, symbol: "circle.fill", tint: UIColor(color.swiftUIColor)) { [weak self] in
+              self?.create(creating, color: color)
+            })
+          }
+        } else {
+          let labels = w.catalog.labels()
+          for tag in labels where query.isEmpty || tag.name.localizedCaseInsensitiveContains(query)
+            || w.catalog.label(tag.id).localizedCaseInsensitiveContains(query) {
+            choices.append(Choice(title: w.catalog.label(tag.id), symbol: tag.color == nil ? "tag" : "circle.fill",
+              tint: TagColor.resolved(tag.color).map { UIColor($0) }, selected: row.tagIDs?.contains(tag.id) == true) { [weak self] in
+              self?.toggle(tag)
+            })
+          }
+          if !query.isEmpty && !labels.contains(where: { $0.name.localizedCaseInsensitiveCompare(query) == .orderedSame }) {
+            choices.append(Choice(title: String(localized: "Create “\(query)”"), symbol: "plus") { [weak self] in
+              self?.search.resignFirstResponder()
+              self?.creating = query
+              self?.reload()
+            })
+          }
+          choices.append(Choice(title: String(localized: "Manage labels…"), symbol: "gearshape") { [weak self] in
+            guard let self else { return }
+            close()
+            w.managingLabels = true
+          })
+        }
+      default: break
+      }
+      tableView.reloadData()
+    }
+
+    private func commit(_ change: (TaskList, Todo) -> Void) {
+      if let row = w.item(id), !row.trashed, !Privacy.shared.locked { change(w, row) }
+      close()
+    }
+
+    private func create(_ name: String, color: TagColor) {
+      guard !Privacy.shared.locked, let tag = w.createTag(LabelCreationRequest(name: name, colorID: color.rawValue)) else {
+        navigationItem.prompt = w.error ?? String(localized: "Couldn’t assign this label.")
+        return
+      }
+      creating = nil
+      search.text = ""
+      if w.item(id)?.tagIDs?.contains(tag.id) == true { reload() } else { toggle(tag) }
+    }
+
+    private func toggle(_ tag: CollectionRecord) {
+      guard let row = w.item(id), !row.trashed, !Privacy.shared.locked else { close(); return }
+      let applied = row.tagIDs?.contains(tag.id) == true
+      navigationItem.prompt = w.organize([row], applied ? "untag" : "tag", name: tag.id)
+        ? nil : w.error ?? String(localized: "Couldn’t assign this label.")
+      reload()
+    }
+
+    func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+      creating = nil
+      navigationItem.prompt = nil
+      reload()
+    }
+
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+      let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !query.isEmpty else { return }
+      if let match = choices.first(where: { $0.title.localizedCaseInsensitiveCompare(query) == .orderedSame })
+        ?? choices.first(where: { $0.symbol == "plus" }) ?? choices.first { match.choose() }
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { choices.count }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+      let cell = tableView.dequeueReusableCell(withIdentifier: "option", for: indexPath)
+      let option = choices[indexPath.row]
+      var content = cell.defaultContentConfiguration()
+      content.text = option.title
+      content.image = option.symbol.flatMap { UIImage(systemName: $0) }
+      content.imageProperties.tintColor = option.tint
+      cell.accessoryType = option.selected ? .checkmark : .none
+      cell.contentConfiguration = content
+      return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+      tableView.deselectRow(at: indexPath, animated: true)
+      choices[indexPath.row].choose()
+    }
+  }
+  private final class PhoneScheduleEditor: UIViewController {
+    private let w: TaskList
+    private let id: UUID
+    private let close: () -> Void
+    private var draft: TaskDateDraft
+    private let range = UISegmentedControl(items: [String(localized: "Date"), String(localized: "Range")])
+    private let timed = UISwitch()
+    private let first = UIDatePicker()
+    private let last = UIDatePicker()
+    private let query = UITextField()
+    private let preview = UILabel()
+
+    init(library: TaskList, row: Todo, close: @escaping () -> Void) {
+      self.close = close
+      w = library
+      id = row.id
+      draft = TaskDateDraft(row.taskDate)
+      super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      view.backgroundColor = .systemBackground
+      title = TaskPropertyKey.date.title
+      navigationItem.rightBarButtonItem = UIBarButtonItem(title: String(localized: "Apply"),
+        primaryAction: UIAction { [weak self] _ in self?.apply() })
+      range.selectedSegmentIndex = draft.range ? 1 : 0
+      timed.isOn = draft.timed
+      let label = UILabel()
+      label.text = String(localized: "Include time")
+      label.numberOfLines = 0
+      timed.accessibilityLabel = label.text
+      let includeTime = UIStackView(arrangedSubviews: [label, timed])
+      includeTime.alignment = .center
+      for (picker, name, value) in [(first, String(localized: "From"), draft.first),
+                                    (last, String(localized: "To"), draft.last)] {
+        picker.accessibilityLabel = name
+        picker.preferredDatePickerStyle = .compact
+        picker.date = value
+      }
+      for control in [range, timed, first, last] as [UIControl] {
+        control.addTarget(self, action: #selector(changed), for: .valueChanged)
+      }
+      query.placeholder = String(localized: "Enter a date")
+      query.borderStyle = .roundedRect
+      query.returnKeyType = .done
+      query.addTarget(self, action: #selector(apply), for: .editingDidEndOnExit)
+      query.addTarget(self, action: #selector(refresh), for: .editingChanged)
+      preview.numberOfLines = 0
+      preview.font = .preferredFont(forTextStyle: .callout)
+      preview.adjustsFontForContentSizeCategory = true
+      let clear = UIButton(type: .system)
+      clear.setTitle(String(localized: "Clear"), for: .normal)
+      clear.addAction(UIAction { [weak self] _ in self?.commit(nil) }, for: .touchUpInside)
+      let stack = UIStackView(arrangedSubviews: [range, query, includeTime, first, last, preview, clear])
+      stack.axis = .vertical
+      stack.spacing = 14
+      let scroll = UIScrollView()
+      scroll.translatesAutoresizingMaskIntoConstraints = false
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(scroll)
+      scroll.addSubview(stack)
+      let content = scroll.contentLayoutGuide
+      NSLayoutConstraint.activate([
+        scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+        scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+        scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+        stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+        stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+        stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+        stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+        stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
+      ])
+      changed()
+    }
+
+    @objc private func changed() {
+      query.text = nil
+      draft.range = range.selectedSegmentIndex == 1
+      draft.timed = timed.isOn
+      first.datePickerMode = draft.timed ? .dateAndTime : .date
+      last.datePickerMode = first.datePickerMode
+      last.isHidden = !draft.range
+      draft.first = first.date
+      draft.last = last.date
+      refresh()
+    }
+
+    private var value: TaskDate? {
+      let text = query.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard !text.isEmpty else {
+        if draft.range && draft.last < draft.first && !Calendar.current.isDate(draft.first, inSameDayAs: draft.last) { return nil }
+        return draft.value
+      }
+      if let date = InputPlan.read(text, .tasks, "capture", [])?.fields.taskDate { return date }
+      guard let parsed = HaruDateInputParser.parseDetailed(text, reference: .now, calendar: .current) else { return nil }
+      return TaskDate(parsed.date, timed: parsed.hasTime)
+    }
+
+    @objc private func refresh() {
+      let date = value
+      preview.text = date?.label ?? ((query.text ?? "").isEmpty
+        ? String(localized: "End must follow start") : String(localized: "Could not interpret date."))
+      preview.textColor = date == nil ? .systemRed : .secondaryLabel
+      navigationItem.rightBarButtonItem?.isEnabled = date != nil
+    }
+
+    @objc private func apply() {
+      if let value { commit(value) }
+    }
+
+    private func commit(_ date: TaskDate?) {
+      guard let row = w.item(id), !row.trashed, !Privacy.shared.locked else { close(); return }
+      if w.change([row], "schedule", date.map(TaskValue.taskDate)) { close() }
+      else { navigationItem.prompt = w.error }
     }
   }
 #endif

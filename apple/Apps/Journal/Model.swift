@@ -392,12 +392,14 @@ enum JournalViewMode: String, CaseIterable, Identifiable {
     return true
   }
 
-  // MARK: - Metadata updates (immediate persistence & undo via Library.binding)
+  // MARK: - Metadata updates (immediate persistence & undo via Library.update)
 
   func setMoods(_ observations: [MoodObservation], for row: Entry) {
     let cleaned = observations.filter { !$0.mood.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    binding(row, \.moods).wrappedValue = cleaned.isEmpty ? nil : cleaned
-    binding(row, \.mood).wrappedValue = cleaned.first?.mood
+    update(row.id) {
+      $0.moods = cleaned.isEmpty ? nil : cleaned
+      $0.mood = cleaned.first?.mood
+    }
   }
 
   func setActivities(_ activities: [String], for row: Entry) {
@@ -410,22 +412,18 @@ enum JournalViewMode: String, CaseIterable, Identifiable {
         unique.append(trimmed)
       }
     }
-    binding(row, \.activities).wrappedValue = unique.isEmpty ? nil : unique
+    update(row.id) { $0.activities = unique.isEmpty ? nil : unique }
   }
 
   func setPlaces(_ places: [PlaceEntry], for row: Entry) {
     let cleaned = places.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    binding(row, \.places).wrappedValue = cleaned.isEmpty ? nil : cleaned
-    if let first = cleaned.first {
-      if let lat = first.latitude, let lon = first.longitude, first.hasCoordinate {
-        binding(row, \.place).wrappedValue =
-          first.name + " @ "
+    update(row.id) {
+      $0.places = cleaned.isEmpty ? nil : cleaned
+      $0.place = cleaned.first.map { first in
+        guard let lat = first.latitude, let lon = first.longitude, first.hasCoordinate else { return first.name }
+        return first.name + " @ "
           + String(format: "%.5f,%.5f", locale: Locale(identifier: "en_US_POSIX"), lat, lon)
-      } else {
-        binding(row, \.place).wrappedValue = first.name
       }
-    } else {
-      binding(row, \.place).wrappedValue = nil
     }
   }
 

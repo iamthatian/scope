@@ -98,7 +98,7 @@ import PDFKit
         selection: NSRange(location: row.body.utf16.count, length: 0), label: anchor)!
       precondition(edit.anchor == anchor)
       let moved = "Above\n" + edit.body
-      library.binding(row, \.body).wrappedValue = moved
+      library.replacePlainText(moved, for: row.id)
       let other = AppModel()
       let link = URL(string: row.referenceText + "#" + anchor)!
       let reopened = other.resolve(link)!
@@ -106,7 +106,7 @@ import PDFKit
       let selection = other.requestedBlock(row.id, in: reopened.body)!
       precondition((moved as NSString).substring(with: selection).hasSuffix("한글 🌱"))
       precondition(other.requestedBlock(row.id, in: reopened.body) == nil)
-      other.binding(reopened, \.body).wrappedValue = moved + "\n" + moved
+      other.replacePlainText(moved + "\n" + moved, for: reopened.id)
       precondition(AppModel().resolve(link) == nil)
       print("PASS", library.kind, "paragraph navigation after reopen, move and duplication")
       return
@@ -172,9 +172,9 @@ import PDFKit
       library.resumeDay()
       let page = library.item(library.selected)!
       precondition(library.items.isEmpty && library.focusBody == page.id)
-      library.binding(page, \.favorite).wrappedValue = true
+      library.update(page.id) { $0.favorite = true }
       precondition(AppModel().items.isEmpty)
-      library.binding(page, \.body).wrappedValue = "첫 기록"
+      library.replacePlainText("첫 기록", for: page.id)
       precondition(AppModel().items.first?.favorite == true)
       precondition(AppModel().items.count == 1)
       let today = library.day
@@ -186,18 +186,18 @@ import PDFKit
       precondition(AppModel().items.count == 1)
       library.jump(earlier)
       let old = library.item(library.selected)!
-      library.binding(old, \.body).wrappedValue = "Old entry"
+      library.replacePlainText("Old entry", for: old.id)
       library.jump(today)
       library.history = true
       library.browse()
       library.choose(old.id, in: library.visible)
       library.create()
       precondition(library.item(library.selected)!.date == earlier && AppModel().items.count == 2)
-      library.binding(library.item(old.id)!, \.date).wrappedValue = today
+      library.update(old.id) { $0.date = today }
       library.jump(today)
       library.create()
       let next = library.item(library.selected)!
-      library.binding(next, \.body).wrappedValue = "Another entry"
+      library.replacePlainText("Another entry", for: next.id)
       let reflection = URL(string: "haru-journal://reflect/project")!
       let savedCount = AppModel().items.count
       library.receive(reflection)
@@ -220,9 +220,9 @@ import PDFKit
         library.create()
         precondition(library.focusBody == library.selected && AppModel().items.count == i)
         let draft = library.item(library.selected)!
-        library.binding(draft, \.pinned).wrappedValue = i == 0
+        library.update(draft.id) { $0.pinned = i == 0 }
         precondition(AppModel().items.count == i)
-        library.binding(draft, \.body).wrappedValue = "Note \(i)"
+        library.replacePlainText("Note \(i)", for: draft.id)
         precondition(library.item(draft.id)?.pinned == (i == 0))
       }
       library.splitID = library.items[0].id
@@ -278,7 +278,7 @@ import PDFKit
       library.reverseChange(redo: true)
       precondition(library.items.allSatisfy { $0.tagIDs?.contains(tag.id) == true })
       let tagged = library.items[0]
-      library.tags(for: tagged).wrappedValue = nil
+      library.setTags(nil, for: tagged.id)
       precondition(library.item(tagged.id)?.tagIDs?.isEmpty != false)
       library.reverseChange()
       precondition(library.item(tagged.id)?.tagIDs == [tag.id])
@@ -294,7 +294,7 @@ import PDFKit
       let data = photo as Data
       precondition(ImagePreview.originalTime(data) == time)
       let uri = try library.stageFile(data, for: tagged.id)
-      library.binding(tagged, \.body).wrappedValue = "[Photo.jpg](" + uri + ")"
+      library.replacePlainText("[Photo.jpg](" + uri + ")", for: tagged.id)
       let restored = try AppModel().file(String(uri.dropFirst("haru-file:".count)), for: tagged.id)
       precondition(restored == data && ImagePreview.originalTime(restored) == time)
       print("PASS original photo bytes and EXIF capture time after reopen")
@@ -315,9 +315,9 @@ import PDFKit
       precondition(AppModel().item(source.id)?.links == source.links && library.error == nil)
       let edited = library.item(source.id)!
       #if JOURNAL
-      library.binding(edited, \.favorite).wrappedValue = edited.favorite != true
+      library.update(edited.id) { $0.favorite = edited.favorite != true }
       #else
-      library.binding(edited, \.pinned).wrappedValue = !edited.pinned
+      library.update(edited.id) { $0.pinned = !edited.pinned }
       #endif
       precondition(library.actionName == "edit details")
       library.reverseChange()
@@ -386,8 +386,7 @@ import PDFKit
           bytesPerRow: 0, bitsPerPixel: 0)!.representation(using: .png, properties: [:])!
         let picture = try library.stageFile(png, for: row.id)
         let target = try library.stageFile(Data([0, 1, 255]), for: row.id)
-        library.binding(row, \.body).wrappedValue +=
-          "\n[파일.pdf](" + target + ")\n[하루.png](" + picture + ")"
+        library.replacePlainText((library.item(row.id) ?? row).body + "\n[파일.pdf](" + target + ")\n[하루.png](" + picture + ")", for: row.id)
         precondition(library.error == nil)
         #if !TASKS
           let decoder = JSONDecoder()
@@ -565,7 +564,7 @@ import PDFKit
           library.filter = SearchFilter()
           library.browse(.today)
           let reminder = Date().addingTimeInterval(3600)
-          library.binding(added, \.reminder).wrappedValue = reminder
+          library.update(added.id) { $0.reminder = reminder }
           precondition(library.plan.reminders[added.id.uuidString] == reminder)
           precondition(library.change([library.item(added.id)!], "cancel"))
           precondition(library.plan.reminders[added.id.uuidString] == nil)
@@ -593,7 +592,7 @@ import PDFKit
         #else
           library.history = true
           precondition(library.visible.first?.id == row.id)
-          library.binding(row, \.title).wrappedValue = "Evening Walk"
+          library.update(row.id) { $0.title = "Evening Walk" }
           library.setMoods(
             [MoodObservation(mood: "Calm"), MoodObservation(mood: "Grateful")],
             for: library.item(row.id)!)
@@ -627,7 +626,7 @@ import PDFKit
         precondition(library.saveGroup(group))
         let row = library.items.first!
         library.assign(row, to: group.id)
-        library.binding(row, \.tagIDs).wrappedValue = [nested.id]
+        library.update(row.id) { $0.tagIDs = [nested.id] }
         group.revision = 1
         group.name = "Renamed"
         precondition(library.saveGroup(group))
@@ -636,12 +635,12 @@ import PDFKit
           let parent = library.items.last!
           library.save(Todo(title: "Child", parentID: parent.id.uuidString))
           let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
-          library.binding(parent, \.date).wrappedValue = tomorrow
-          library.binding(parent, \.planned).wrappedValue = Date()
-          library.binding(parent, \.duration).wrappedValue = 25
+          library.update(parent.id) { $0.date = tomorrow }
+          library.update(parent.id) { $0.planned = Date() }
+          library.update(parent.id) { $0.duration = 25 }
           library.browse(.today)
           precondition(library.visible.first?.id == parent.id)
-          library.binding(parent, \.start).wrappedValue = tomorrow
+          library.update(parent.id) { $0.start = tomorrow }
           precondition(library.visible.isEmpty)
         #endif
       }
@@ -674,7 +673,9 @@ import PDFKit
         let editor = NativeTextSystem.makeEditor()
         editor.baseFont = .systemFont(ofSize: 16)
         editor.isRichText = false
-        let coordinator = WritingView.Coordinator(library.binding(row, \.body))
+        let coordinator = WritingView.Coordinator(.init(
+          get: { (library.item(row.id) ?? row).body },
+          set: { library.replacePlainText($0, for: row.id) }))
         editor.delegate = coordinator
         func type(_ text: String) {
           editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -711,7 +712,7 @@ import PDFKit
       if mode == "seed" {
         library.create()
         let note = library.item(library.selected)!
-        library.binding(note, \.body).wrappedValue = "한글 메모"
+        library.replacePlainText("한글 메모", for: note.id)
         try TaskAccess.derive("Ship build", from: note.ref)
       } else {
         library.query = "한글"
@@ -740,7 +741,7 @@ import PDFKit
       if mode == "write" {
         library.create()
         let entry = library.item(library.selected)!
-        library.binding(entry, \.body).wrappedValue = "PRIVATE_JOURNAL_BODY"
+        library.replacePlainText("PRIVATE_JOURNAL_BODY", for: entry.id)
         library.trash(library.item(entry.id)!)
         precondition(library.visible.isEmpty)
         library.history = true

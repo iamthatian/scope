@@ -482,6 +482,7 @@ struct EntityEmbedCard: View {
   }
 }
 
+#if os(iOS)
 struct EntityEmbedPicker: View {
   let source: EntityRef
   let initialKind: Kind
@@ -492,7 +493,6 @@ struct EntityEmbedPicker: View {
   @ObservedObject private var store = EntityEmbedStore.shared
   @State private var domain: Kind
   @State private var query: String
-  @State private var selectedIndex = 0
   @FocusState private var focused: Bool
 
   init(
@@ -570,7 +570,6 @@ struct EntityEmbedPicker: View {
           let active = domain == kind
           Button {
             domain = kind
-            selectedIndex = 0
           } label: {
             Label(kind.rawValue, systemImage: kind.symbol)
               .font(.caption.weight(active ? .semibold : .regular))
@@ -611,7 +610,7 @@ struct EntityEmbedPicker: View {
         )
         .textFieldStyle(.plain)
         .focused($focused)
-        .onSubmit { commit(selectedIndex) }
+        .onSubmit { commit(0) }
         if !query.isEmpty {
           Button {
             query = ""
@@ -678,46 +677,25 @@ struct EntityEmbedPicker: View {
         .frame(maxWidth: .infinity, minHeight: 120)
         .padding(16)
       } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(spacing: 2) {
-              ForEach(choices.indices, id: \.self) { index in
-                let choice = choices[index]
-                let isSelected = index == selectedIndex
-                Button {
-                  commitChoice(choice)
-                } label: {
-                  row(for: choice, selected: isSelected)
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(String(localized: "Insert embed"))
-                .id(index)
+        ScrollView {
+          LazyVStack(spacing: 2) {
+            ForEach(choices.indices, id: \.self) { index in
+              let choice = choices[index]
+              let isSelected = index == 0
+              Button {
+                commitChoice(choice)
+              } label: {
+                row(for: choice, selected: isSelected)
               }
+              .buttonStyle(.plain)
+              .haruTooltip(String(localized: "Insert embed"))
+              .id(index)
             }
-            .padding(6)
           }
-          .onChange(of: selectedIndex) {
-            proxy.scrollTo(selectedIndex)
-          }
+          .padding(6)
         }
       }
     }
-    #if os(macOS)
-      .frame(width: 340, height: 310)
-      .onKeyPress(.downArrow) {
-        move(1)
-        return .handled
-      }
-      .onKeyPress(.upArrow) {
-        move(-1)
-        return .handled
-      }
-      .onKeyPress(.escape) {
-        onCancel()
-        return .handled
-      }
-    #endif
-    .onChange(of: query) { selectedIndex = 0 }
     .onAppear { focused = true }
   }
 
@@ -763,12 +741,6 @@ struct EntityEmbedPicker: View {
     .background(domain.tint.opacity(selected ? 0.16 : 0), in: .rect(cornerRadius: 7))
   }
 
-  private func move(_ delta: Int) {
-    let count = choices.count
-    guard count > 0 else { return }
-    selectedIndex = (selectedIndex + delta + count) % count
-  }
-
   private func commit(_ index: Int) {
     let current = choices
     if current.indices.contains(index) {
@@ -787,3 +759,4 @@ struct EntityEmbedPicker: View {
     }
   }
 }
+#endif

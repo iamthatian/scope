@@ -96,13 +96,11 @@ import SwiftUI
     isolated()
     model.composer.isPresented = false
     until("composer unmounted") { !policy.blocked }
-    // Exercise the same MediaOverlay anchor installed by the document.
+    // Exercise the native window presentation used by the document.
     let image = ImageViewerRequest(recordID: nil, rowID: UUID(), key: "test", name: "Image", data: Data())
-    let presentation = NSHostingView(rootView: Color.clear.imagePresentation(.constant(image), fullWindow: true) { _ in
-      Color.black
-    })
-    presentation.frame = desktop.bounds
-    desktop.addSubview(presentation)
+    var keys = 0
+    let presentation = ImagePresentation()
+    presentation.show(image, actions: ViewerActions(close: { keys += 1 }), in: window)
     until("viewer") { policy.modalRoot is ViewerHost }
     let viewer = policy.modalRoot as! ViewerHost
     isolated()
@@ -115,32 +113,21 @@ import SwiftUI
         windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
         isARepeat: repeated, keyCode: 53)!
     }
-    final class Count: @unchecked Sendable { var value = 0 }
-    let keys = Count()
-    let observer = NotificationCenter.default.addObserver(forName: ViewerHost.key, object: nil, queue: .main) { _ in
-      keys.value += 1
-    }
-    defer { NotificationCenter.default.removeObserver(observer) }
-    let crop = NSHostingView(rootView: Color.clear.imagePresentation(.constant(image)) { _ in Color.gray })
-    crop.frame = viewer.bounds
-    viewer.addSubview(crop)
+    var cropKeys = 0
+    let crop = ImagePresentation()
+    crop.show(image, actions: ViewerActions(apply: { _, _, _ in }, close: { cropKeys += 1 }), in: window)
     until("nested image editor") { policy.modalRoot?.window is ViewerPanel }
     let panel = policy.modalRoot!.window as! ViewerPanel
-    let cropKeys = Count()
-    let cropObserver = NotificationCenter.default.addObserver(forName: ViewerPanel.escape, object: nil, queue: .main) { _ in
-      cropKeys.value += 1
-    }
-    defer { NotificationCenter.default.removeObserver(cropObserver) }
     precondition(!policy.permits(.keyboardCommand, viewer))
     panel.sendEvent(escape(repeated: false))
     panel.sendEvent(escape(repeated: true))
-    precondition(cropKeys.value == 1 && keys.value == 0 && cancellations == 0)
-    crop.removeFromSuperview()
+    precondition(cropKeys == 1 && keys == 0 && cancellations == 0)
+    crop.close()
     until("viewer restored") { policy.modalRoot === viewer }
     precondition(window.makeFirstResponder(viewer))
     window.sendEvent(escape(repeated: false))
-    precondition(keys.value == 1 && cancellations == 0, "viewer must own Escape")
-    presentation.removeFromSuperview()
+    precondition(keys == 1 && cancellations == 0, "viewer must own Escape")
+    presentation.close()
     until("viewer unmounted") { !policy.blocked }
     window.sendEvent(escape(repeated: true))
     precondition(cancellations == 0)
@@ -150,6 +137,53 @@ import SwiftUI
     peers.close(first)
     precondition(peers.activePeer == replacement)
     peers.close(replacement)
+    // Exercise the actual AppKit controls without presenting a second desktop.
+    func descendants(_ view: NSView) -> [NSView] {
+      [view] + view.subviews.flatMap(descendants)
+    }
+    func click(_ title: String, in controller: NSViewController) {
+      let buttons = descendants(controller.view).compactMap { $0 as? NSButton }
+      guard let button = buttons.first(where: { $0.title == title && !$0.isHiddenOrHasHiddenAncestor }) else {
+        preconditionFailure("Missing control: " + title)
+      }
+      precondition(button.isEnabled && button.sendAction(button.action, to: button.target), title)
+    }
+
+    model.browse(.all)
+    model.clearFilterCriteria()
+    var closed = false
+    let filters = TaskFiltersController(model) { closed = true }
+    let search = descendants(filters.view).compactMap { $0 as? BoardSearchField }.first!
+    search.field.stringValue = "prior"
+    search.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.field))
+    precondition(search.field.sendAction(search.field.action, to: search.field.target))
+    precondition(search.field.stringValue.isEmpty && search.placeholder == "Search values")
+    click("High", in: filters)
+    click("Low", in: filters)
+    precondition(Set(model.selectedValues("priority").map(\.value)) == ["1", "3"])
+    filters.cancelOperation(nil)
+    precondition(!closed && search.placeholder == "Add filter")
+    click("Pinned", in: filters)
+    precondition(model.filter.starred && model.filterConditions.count == 2)
+    click("Clear all", in: filters)
+    precondition(!model.hasActiveFilter)
+    filters.cancelOperation(nil)
+    precondition(closed)
+
+    let now = Date()
+    model.standaloneFocusHistory = [.init(start: now.addingTimeInterval(-300), end: now.addingTimeInterval(-120))]
+    model.standaloneFocus = .init(start: now.addingTimeInterval(-75), mode: .stopwatch, minutes: nil)
+    let focus = ActiveFocusController(model)
+    click("Pause", in: focus)
+    precondition(model.focusPausedAt != nil)
+    click("Resume", in: focus)
+    precondition(model.focusPausedAt == nil)
+    click("Session history", in: focus)
+    let history = descendants(focus.view).compactMap { ($0 as? NSTextField)?.stringValue }
+    precondition(history.contains("Independent session") && history.contains("3m"))
+    click("Finish session", in: focus)
+    precondition(!model.hasActiveFocus && model.standaloneFocusHistory.count == 2)
+    print("PASS toolbar filters and active focus")
     print("PASS NativeInteraction")
   }
 }

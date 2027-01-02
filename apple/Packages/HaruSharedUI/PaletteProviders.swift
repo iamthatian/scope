@@ -148,7 +148,7 @@ private func openAppSettings(_ library: AppModel) {
               keywords: ["Pin", "Unpin"],
               isContextual: true,
               action: .execute { [w] in
-                w.binding(note, \.pinned).wrappedValue.toggle()
+                w.update(note.id) { $0.pinned.toggle() }
               }
             )
           )
@@ -1441,7 +1441,7 @@ private func openAppSettings(_ library: AppModel) {
               isContextual: true,
               action: .execute { [w] in
                 let next = !(entry.favorite == true)
-                w.binding(entry, \.favorite).wrappedValue = next
+                w.update(entry.id) { $0.favorite = next }
               }
             )
           )

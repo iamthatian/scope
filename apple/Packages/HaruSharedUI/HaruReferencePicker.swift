@@ -358,7 +358,7 @@ struct HaruAutocomplete<ID: Hashable>: View {
       onEscape: { host.dismiss() },
       onMove: { delta in move(by: delta) }
     )
-    .background(SuggestionAnchorView(host: host).allowsHitTesting(false))
+    .background(PresentationAnchorView { host.view = $0 }.allowsHitTesting(false))
     .onChange(of: query) { _, _ in refresh() }
     .onDisappear { host.dismiss() }
   }

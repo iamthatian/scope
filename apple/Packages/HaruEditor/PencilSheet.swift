@@ -1,5 +1,5 @@
 #if TASKS
-import SwiftUI
+import AppKit
 import ImageIO
 import CryptoKit
 
@@ -53,13 +53,13 @@ struct SketchBoard: Equatable {
       defer { context.restoreGState() }
       if scale != nil || rotation != nil { context.concatenate(placement.transform) }
       context.translateBy(x: translation.x, y: translation.y)
-      let ink = NSColor(SketchBoard.inks[color])
+      let ink = SketchBoard.inks[color]
       if tool == .text {
         (text as NSString).draw(at: a, withAttributes: [
           .font: NSFont.systemFont(ofSize: 18 + width * 2), .foregroundColor: ink])
         return
       }
-      CanvasPaint.stroke(outline(a, b).cgPath, in: context,
+      CanvasPaint.stroke(outline(a, b), in: context,
         color: ink.withAlphaComponent(tool == .marker ? 0.34 : 1).cgColor, width: strokeWidth)
     }
 
@@ -72,15 +72,15 @@ struct SketchBoard: Equatable {
       let tolerance = tolerance / box.scale
       if tool == .text { return box.rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point) }
       let local = CGPoint(x: point.x - translation.x, y: point.y - translation.y)
-      return outline(a, b).cgPath.copy(strokingWithWidth: strokeWidth + 2 * tolerance,
+      return outline(a, b).copy(strokingWithWidth: strokeWidth + 2 * tolerance,
         lineCap: .round, lineJoin: .round, miterLimit: 10).contains(local, using: .winding)
     }
 
-    private func outline(_ a: CGPoint, _ b: CGPoint) -> Path {
-      var path = Path()
+    private func outline(_ a: CGPoint, _ b: CGPoint) -> CGPath {
+      let path = CGMutablePath()
       path.move(to: a)
       switch tool {
-      case .box: path.addRoundedRect(in: localBounds, cornerSize: CGSize(width: 6, height: 6))
+      case .box: path.addRoundedRect(in: localBounds, cornerWidth: 6, cornerHeight: 6)
       case .oval: path.addEllipse(in: localBounds)
       case .arrow:
         path.addLine(to: b)
@@ -97,7 +97,7 @@ struct SketchBoard: Equatable {
     }
   }
 
-  static let inks: [Color] = [.black, .red, .orange, .green, .blue, .purple]
+  static let inks: [NSColor] = [.black, .systemRed, .systemOrange, .systemGreen, .systemBlue, .systemPurple]
   static let filename = "Whiteboard.haru.png"
   private static let prefix = "haru-canvas-v1:"
   private static let legacyPrefix = "haru-board-v1:"
@@ -248,30 +248,55 @@ struct SketchBoard: Equatable {
   }
 }
 
-struct PencilSheet: View {
-  @State var board: SketchBoard
+final class PencilSheet: NSView {
+  private var board: SketchBoard
   let save: (Data) -> Void
   let cancel: () -> Void
-  @State private var tool = SketchBoard.Tool.pen
-  @State private var color = 0
-  @State private var width = 3.0
-  @State private var scale: CGFloat = 1
-  @State private var center = CGPoint.zero
-  @State private var history = [SketchBoard]()
-  @State private var redo = [SketchBoard]()
-  @State private var before: SketchBoard?
-  @State private var start = CGPoint.zero
-  @State private var selected = Set<String>()
-  @State private var multiple = false
-  @State private var snapping = true
-  @State private var preview: CanvasDelta?
-  @State private var guides: CanvasAlignment?
-  @State private var targets: CanvasAlignment.Targets?
-  @State private var dragBounds = CGRect.null
-  @GestureState private var tracking = false
-  @State private var label = ""
-  @State private var editingText = false
-  @State private var failed = false
+  private var tool = SketchBoard.Tool.pen
+  private var color = 0
+  private var width = 3.0
+  private var scale: CGFloat = 1
+  private var center = CGPoint.zero
+  private var history = [SketchBoard]()
+  private var redo = [SketchBoard]()
+  private var before: SketchBoard?
+  private var start = CGPoint.zero
+  private var selected = Set<String>()
+  private var multiple = false
+  private var snapping = true
+  private var preview: CanvasDelta?
+  private var guides: CanvasAlignment?
+  private var targets: CanvasAlignment.Targets?
+  private var dragBounds = CGRect.null
+  private var anchor = CGPoint.zero
+  private var fitted = false
+  private let tools = NSSegmentedControl()
+  private let inks = NSPopUpButton()
+  private let weights = NSPopUpButton()
+  private let zoom = NSButton()
+  private let undoButton = NSButton()
+  private let redoButton = NSButton()
+  private let selectionMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+  private let snapButton = NSButton()
+  private let multiButton = NSButton()
+  private let top = NSStackView()
+  private let bottom = NSStackView()
+  private var transforming: Bool?
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
+
+  init(board: SketchBoard, save: @escaping (Data) -> Void, cancel: @escaping () -> Void) {
+    self.board = board
+    self.save = save
+    self.cancel = cancel
+    super.init(frame: .zero)
+    appearance = NSAppearance(named: .aqua)
+    buildControls()
+    refresh()
+  }
+
+  required init?(coder: NSCoder) { nil }
 
   private func record(_ old: SketchBoard) {
     guard old != board else { return }
@@ -345,167 +370,411 @@ struct PencilSheet: View {
                                  y: size.height/2 - center.y * scale), zoom: scale)
   }
 
-  private func input(_ size: CGSize) -> some Gesture {
-    DragGesture(minimumDistance: 0).updating($tracking) { _, active, _ in active = true }.onChanged { event in
-      let point = camera(size).world(event.location)
-      let first = before == nil
+  private func updateStroke(_ location: CGPoint) {
+    let point = camera(bounds.size).world(location)
+    let first = before == nil
+    if first {
+      before = board
+      start = center
+      if tool != .select { selected = [] }
+    }
+    let dx = (location.x - anchor.x) / scale, dy = (location.y - anchor.y) / scale
+    switch tool {
+    case .hand: center = CGPoint(x: start.x - dx, y: start.y - dy)
+    case .erase:
+      if let i = board.marks.lastIndex(where: { $0.hit(point, tolerance: 7 / scale) }) {
+        board.marks.remove(at: i)
+      }
+    case .select:
+      if first { beginSelection(at: point) }
+      guard !multiple, !selected.isEmpty, let before else { return }
+      guides = dx == 0 && dy == 0 ? nil : targets?.align(dragBounds, dx: dx, dy: dy, zoom: scale)
+      for i in board.marks.indices where selected.contains(board.marks[i].id) {
+        let origin = before.marks[i].translation
+        board.marks[i].translation = CGPoint(x: origin.x + (guides?.dx ?? dx),
+                                            y: origin.y + (guides?.dy ?? dy))
+      }
+    case .text: start = point
+    default:
       if first {
-        before = board
-        start = center
-        if tool != .select { selected = [] }
+        board.marks.append(.init(tool: tool, points: [point], width: width, color: color))
+      } else if let i = board.marks.indices.last {
+        if tool == .pen || tool == .marker { board.marks[i].points.append(point) }
+        else { board.marks[i].points = [board.marks[i].points[0], point] }
       }
-      let dx = event.translation.width / scale, dy = event.translation.height / scale
-      switch tool {
-      case .hand: center = CGPoint(x: start.x - dx, y: start.y - dy)
-      case .erase:
-        if let i = board.marks.lastIndex(where: { $0.hit(point, tolerance: 7 / scale) }) {
-          board.marks.remove(at: i)
-        }
-      case .select:
-        if first { beginSelection(at: camera(size).world(event.startLocation)) }
-        guard !multiple, !selected.isEmpty, let before else { return }
-        guides = dx == 0 && dy == 0 ? nil : targets?.align(dragBounds, dx: dx, dy: dy, zoom: scale)
-        for i in board.marks.indices where selected.contains(board.marks[i].id) {
-          let origin = before.marks[i].translation
-          board.marks[i].translation = CGPoint(x: origin.x + (guides?.dx ?? dx),
-                                              y: origin.y + (guides?.dy ?? dy))
-        }
-      case .text: start = point
-      default:
-        if first {
-          board.marks.append(.init(tool: tool, points: [point], width: width, color: color))
-        } else if let i = board.marks.indices.last {
-          if tool == .pen || tool == .marker { board.marks[i].points.append(point) }
-          else { board.marks[i].points = [board.marks[i].points[0], point] }
-        }
-      }
-    }.onEnded { _ in
-      if let before { record(before) }
-      before = nil
-      targets = nil
-      guides = nil
-      if tool == .text { label = ""; editingText = true }
     }
   }
 
-  private var palette: some View {
-    HStack(spacing: 3) {
-      ForEach(SketchBoard.Tool.allCases, id: \.self) { item in
-        Button {
-          tool = item
-          multiple = false
-          selected = []
-        } label: {
-          Image(systemName: item.rawValue).frame(width: 30, height: 30)
-            .background(tool == item ? Color.accentColor.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        }.help(String(describing: item).capitalized).accessibilityLabel(String(describing: item))
+  private func buildControls() {
+    for row in [top, bottom] {
+      row.orientation = .horizontal
+      row.alignment = .centerY
+      row.spacing = 6
+      row.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(row)
+    }
+    NSLayoutConstraint.activate([
+      top.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+      top.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      top.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+      bottom.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+      bottom.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      bottom.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+    ])
+    top.addArrangedSubview(NSButton(title: String(localized: "Cancel"), target: self, action: #selector(discard)))
+    top.addArrangedSubview(NSView())
+    tools.segmentCount = SketchBoard.Tool.allCases.count
+    tools.trackingMode = .selectOne
+    for (i, item) in SketchBoard.Tool.allCases.enumerated() {
+      let name = String(describing: item).capitalized
+      tools.setImage(NSImage(systemSymbolName: item.rawValue, accessibilityDescription: name), forSegment: i)
+      tools.setToolTip(name, forSegment: i)
+      tools.setWidth(27, forSegment: i)
+    }
+    tools.selectedSegment = SketchBoard.Tool.allCases.firstIndex(of: .pen) ?? 0
+    tools.target = self
+    tools.action = #selector(pickTool)
+    top.addArrangedSubview(tools)
+    for (i, name) in ["Black", "Red", "Orange", "Green", "Blue", "Purple"].enumerated() {
+      inks.addItem(withTitle: name)
+      let swatch = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+        SketchBoard.inks[i].setFill()
+        NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
+        return true
       }
-      Divider().frame(height: 18)
-      Menu {
-        ForEach(SketchBoard.inks.indices, id: \.self) { index in
-          Button(["Black","Red","Orange","Green","Blue","Purple"][index]) { color = index }
-        }
-        Picker("Width", selection: $width) {
-          ForEach([1.0, 3, 6, 12], id: \.self) { Text("\(Int($0)) pt").tag($0) }
-        }
-      } label: { Circle().fill(SketchBoard.inks[color]).frame(width: 16, height: 16) }
-        .fixedSize().accessibilityLabel("Ink and width")
-    }.buttonStyle(.plain).padding(5).background(.regularMaterial, in: Capsule())
+      inks.lastItem?.image = swatch
+    }
+    inks.imagePosition = .imageOnly
+    inks.setAccessibilityLabel(String(localized: "Ink"))
+    inks.target = self
+    inks.action = #selector(pickInk)
+    top.addArrangedSubview(inks)
+    weights.addItems(withTitles: ["1 pt", "3 pt", "6 pt", "12 pt"])
+    weights.selectItem(at: 1)
+    weights.setAccessibilityLabel(String(localized: "Width"))
+    weights.target = self
+    weights.action = #selector(pickInk)
+    top.addArrangedSubview(weights)
+    top.addArrangedSubview(NSView())
+    let submit = NSButton(title: String(localized: "Save"), target: self, action: #selector(saveDrawing))
+    submit.bezelColor = .controlAccentColor
+    top.addArrangedSubview(submit)
+
+    func button(_ button: NSButton, _ label: String, _ action: Selector, symbol: String? = nil) {
+      button.bezelStyle = .rounded
+      button.target = self
+      button.action = action
+      button.toolTip = label
+      if let symbol {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        button.imagePosition = .imageOnly
+      } else { button.title = label }
+      bottom.addArrangedSubview(button)
+    }
+    button(NSButton(), String(localized: "Zoom out"), #selector(zoomOut), symbol: "minus")
+    button(zoom, String(localized: "Fit drawing"), #selector(fitBoard))
+    button(NSButton(), String(localized: "Zoom in"), #selector(zoomIn), symbol: "plus")
+    button(undoButton, String(localized: "Undo"), #selector(undoEdit), symbol: "arrow.uturn.backward")
+    button(redoButton, String(localized: "Redo"), #selector(redoEdit), symbol: "arrow.uturn.forward")
+    undoButton.keyEquivalent = "z"
+    undoButton.keyEquivalentModifierMask = .command
+    redoButton.keyEquivalent = "z"
+    redoButton.keyEquivalentModifierMask = [.command, .shift]
+    bottom.addArrangedSubview(NSView())
+    button(snapButton, String(localized: "Snap"), #selector(toggleSnap))
+    button(multiButton, String(localized: "Select multiple"), #selector(toggleMulti))
+    for control in [multiButton, snapButton] { control.setButtonType(.pushOnPushOff) }
+    bottom.addArrangedSubview(selectionMenu)
   }
 
-  var body: some View {
-    GeometryReader { geo in
-      ZStack {
-        NativeDrawing { context, size, _ in
-          camera(size).apply(to: context)
-          for var mark in board.marks {
-            if let preview, selected.contains(mark.id) { mark.apply(preview) }
-            mark.draw(context)
-            if multiple && selected.contains(mark.id) {
-              context.setStrokeColor(NSColor.systemBlue.cgColor)
-              context.stroke(mark.bounds.insetBy(dx: -4/scale, dy: -4/scale), width: 1/scale)
-            }
-          }
-        }.background(.white).contentShape(Rectangle()).gesture(input(geo.size))
-          .onChange(of: tracking) {
-            if !tracking, let before {
-              board = before
-              self.before = nil
-              targets = nil
-              guides = nil
-            }
-          }
-        if let guides {
-          CanvasGuides(camera: camera(geo.size), x: guides.guideX, y: guides.guideY)
-        }
-        if !selected.isEmpty && tool == .select && !multiple {
-          CanvasHandles(camera: camera(geo.size), boxes: selection.map(\.placement),
-                        snap: snapping, preview: $preview) { delta in editSelected { $0.apply(delta) } }
-        }
-        VStack {
-          HStack {
-            Button("Cancel", action: cancel)
-            Spacer()
-            Button("Save") {
-              if let bytes = board.png() { save(bytes) } else { failed = true }
-            }.buttonStyle(.borderedProminent)
-          }
-          ViewThatFits {
-            palette
-            ScrollView(.horizontal) { palette }.frame(height: 44)
-          }
-          Spacer()
-          HStack {
-            Button { scale = max(0.01, scale / 1.25) } label: { Image(systemName: "minus") }
-            Button("\(Int(scale * 100))%") { fit(geo.size) }.help("Fit drawing")
-            Button { scale = min(8, scale * 1.25) } label: { Image(systemName: "plus") }
-            Button { if let b = history.popLast() { redo.append(board); board = b; selected = [] } }
-              label: { Image(systemName: "arrow.uturn.backward") }.keyboardShortcut("z").disabled(history.isEmpty || before != nil)
-            Button { if let b = redo.popLast() { history.append(board); board = b; selected = [] } }
-              label: { Image(systemName: "arrow.uturn.forward") }.keyboardShortcut("z", modifiers: [.command,.shift]).disabled(redo.isEmpty || before != nil)
-            Spacer()
-            if tool == .select {
-              Toggle("Snap", isOn: $snapping).toggleStyle(.button)
-              Toggle("Select multiple", isOn: $multiple).toggleStyle(.button)
-              if !selected.isEmpty {
-                Menu("Selection") {
-                  if selected.count > 1 {
-                    Button("Group") {
-                      let id = UUID().uuidString
-                      editSelected { $0.groupID = id }
-                      multiple = false
-                    }
-                  }
-                  if selection.contains(where: { $0.groupID != nil }) {
-                    Button("Ungroup") { editSelected { $0.groupID = nil }; selected = [] }
-                  }
-                  Button("Bring to Front") { reorder(front: true) }
-                  Button("Send to Back") { reorder(front: false) }
-                  Button("Duplicate") { duplicate() }
-                  Button("Delete", role: .destructive) {
-                    let old = board
-                    board.marks.removeAll { selected.contains($0.id) }
-                    selected = []
-                    record(old)
-                  }
-                }.fixedSize().disabled(before != nil)
-              }
-            }
-          }
-        }.padding(16)
-      }.onAppear { fit(geo.size) }
-    }.environment(\.colorScheme, .light)
-    .alert("Text", isPresented: $editingText) {
-      TextField("Text", text: $label)
-      Button("Cancel", role: .cancel) {}
-      Button("Add") {
-        guard !label.isEmpty else { return }
-        let old = board
-        board.marks.append(.init(tool: .text, points: [start], width: width, color: color, text: label))
-        record(old)
+  override func layout() {
+    super.layout()
+    if !fitted, bounds.width > 0, bounds.height > 112 {
+      fitted = true
+      fitBoard()
+    }
+  }
+
+  private func refresh() {
+    zoom.title = "\(Int(scale * 100))%"
+    undoButton.isEnabled = before == nil && !history.isEmpty
+    redoButton.isEnabled = before == nil && !redo.isEmpty
+    multiButton.state = multiple ? .on : .off
+    snapButton.state = snapping ? .on : .off
+    multiButton.isHidden = tool != .select
+    snapButton.isHidden = tool != .select
+    selectionMenu.isHidden = selected.isEmpty || tool != .select
+    if !selectionMenu.isHidden {
+      selectionMenu.removeAllItems()
+      selectionMenu.addItem(withTitle: String(localized: "Selection"))
+      func item(_ title: String, _ action: Selector) {
+        selectionMenu.addItem(withTitle: title)
+        selectionMenu.lastItem?.target = self
+        selectionMenu.lastItem?.action = action
+      }
+      if selected.count > 1 { item(String(localized: "Group"), #selector(group)) }
+      if selection.contains(where: { $0.groupID != nil }) { item(String(localized: "Ungroup"), #selector(ungroup)) }
+      if !multiple {
+        item(String(localized: "Enlarge selection"), #selector(enlarge))
+        item(String(localized: "Shrink selection"), #selector(shrink))
+        item(String(localized: "Rotate clockwise"), #selector(clockwise))
+        item(String(localized: "Rotate counterclockwise"), #selector(counterclockwise))
+      }
+      item(String(localized: "Bring to Front"), #selector(front))
+      item(String(localized: "Send to Back"), #selector(back))
+      item(String(localized: "Duplicate"), #selector(copySelection))
+      item(String(localized: "Delete"), #selector(deleteSelection))
+      selectionMenu.isEnabled = before == nil
+    }
+    needsDisplay = true
+  }
+
+  @objc private func pickTool() {
+    tool = SketchBoard.Tool.allCases[tools.selectedSegment]
+    multiple = false
+    selected = []
+    refresh()
+  }
+
+  @objc private func pickInk() {
+    color = inks.indexOfSelectedItem
+    width = [1.0, 3, 6, 12][weights.indexOfSelectedItem]
+  }
+
+  @objc private func zoomIn() { scale = min(8, scale * 1.25); refresh() }
+  @objc private func zoomOut() { scale = max(0.01, scale / 1.25); refresh() }
+  @objc private func fitBoard() { fit(bounds.size); refresh() }
+  @objc private func toggleMulti() { multiple.toggle(); refresh() }
+  @objc private func toggleSnap() { snapping.toggle(); refresh() }
+  @objc private func front() { reorder(front: true); refresh() }
+  @objc private func back() { reorder(front: false); refresh() }
+  @objc private func copySelection() { duplicate(); refresh() }
+  @objc private func enlarge() { adjust(factor: 1.1) }
+  @objc private func shrink() { adjust(factor: 1/1.1) }
+  @objc private func clockwise() { adjust(angle: .pi/12) }
+  @objc private func counterclockwise() { adjust(angle: -.pi/12) }
+
+  private func adjust(factor: CGFloat = 1, angle: CGFloat = 0) {
+    guard let handles else { return }
+    let pivot = CGPoint(x: handles.rect.midX, y: handles.rect.midY)
+    let scale = min(handles.limits.upperBound, max(handles.limits.lowerBound, factor))
+    editSelected { $0.apply(CanvasDelta(pivot: pivot, factor: scale, angle: angle)) }
+    refresh()
+  }
+
+  @objc private func group() {
+    let id = UUID().uuidString
+    editSelected { $0.groupID = id }
+    multiple = false
+    refresh()
+  }
+  @objc private func ungroup() { editSelected { $0.groupID = nil }; selected = []; refresh() }
+  @objc private func deleteSelection() {
+    let old = board
+    board.marks.removeAll { selected.contains($0.id) }
+    selected = []
+    record(old)
+    refresh()
+  }
+
+  @objc private func undoEdit() {
+    guard before == nil, let old = history.popLast() else { return }
+    redo.append(board)
+    board = old
+    selected = []
+    refresh()
+  }
+
+  @objc private func redoEdit() {
+    guard before == nil, let next = redo.popLast() else { return }
+    history.append(board)
+    board = next
+    selected = []
+    refresh()
+  }
+
+  @objc private func discard() { cancel() }
+
+  @objc private func saveDrawing() {
+    if let bytes = board.png() { save(bytes); return }
+    let alert = NSAlert()
+    alert.messageText = String(localized: "Could not encode the drawing")
+    if let window { alert.beginSheetModal(for: window) }
+  }
+
+  private func addLabel() {
+    guard let window else { return }
+    let alert = NSAlert()
+    alert.messageText = String(localized: "Text")
+    let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    input.placeholderString = alert.messageText
+    alert.accessoryView = input
+    alert.window.initialFirstResponder = input
+    alert.addButton(withTitle: String(localized: "Add"))
+    alert.addButton(withTitle: String(localized: "Cancel"))
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, response == .alertFirstButtonReturn, !input.stringValue.isEmpty else { return }
+      let old = board
+      board.marks.append(.init(tool: .text, points: [start], width: width, color: color, text: input.stringValue))
+      record(old)
+      refresh()
+    }
+  }
+
+  private struct Handles {
+    let rect: CGRect
+    let axis: CGFloat
+    let limits: ClosedRange<CGFloat>
+    let frame: CGRect
+    let transform: CGAffineTransform
+
+    init(_ boxes: [CanvasBox], camera: CanvasCamera, preview: CanvasDelta?) {
+      if boxes.count == 1 {
+        var box = boxes[0]
+        axis = box.angle
+        box.angle = 0
+        rect = box.bounds
+      } else {
+        axis = 0
+        rect = boxes.reduce(CGRect.null) { $0.union($1.bounds) }
+      }
+      let scales = boxes.map(\.scale)
+      limits = min(1, 0.1 / (scales.min() ?? 1))...max(1, 10 / (scales.max() ?? 1))
+      let factor = camera.zoom * (preview?.factor ?? 1)
+      let w = rect.width * factor + 16, h = rect.height * factor + 16
+      frame = CGRect(x: -w/2, y: -h/2, width: w, height: h)
+      transform = CGAffineTransform(translationX: camera.origin.x + rect.midX * camera.zoom,
+        y: camera.origin.y + rect.midY * camera.zoom).rotated(by: axis + (preview?.angle ?? 0))
+    }
+
+    func position(resize: Bool) -> CGPoint {
+      let local = resize ? CGPoint(x: frame.maxX, y: frame.maxY) : CGPoint(x: 0, y: frame.minY - 28)
+      return local.applying(transform)
+    }
+  }
+
+  private var handles: Handles? {
+    guard tool == .select, !multiple, !selected.isEmpty else { return nil }
+    return Handles(selection.map(\.placement), camera: camera(bounds.size), preview: preview)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    NSColor.white.setFill()
+    dirtyRect.fill()
+    let view = camera(bounds.size)
+    context.saveGState()
+    view.apply(to: context)
+    for var mark in board.marks {
+      if let preview, selected.contains(mark.id) { mark.apply(preview) }
+      mark.draw(context)
+      if multiple && selected.contains(mark.id) {
+        context.setStrokeColor(NSColor.systemBlue.cgColor)
+        context.stroke(mark.bounds.insetBy(dx: -4/scale, dy: -4/scale), width: 1/scale)
       }
     }
-    .alert("Could not encode the drawing", isPresented: $failed) { Button("OK") {} }
+    context.restoreGState()
+    if let guides {
+      context.saveGState()
+      context.setStrokeColor(NSColor.systemPink.cgColor)
+      context.setLineDash(phase: 0, lengths: [5, 3])
+      if let x = guides.guideX {
+        let p = x * scale + view.origin.x
+        context.move(to: CGPoint(x: p, y: 0))
+        context.addLine(to: CGPoint(x: p, y: bounds.height))
+      }
+      if let y = guides.guideY {
+        let p = y * scale + view.origin.y
+        context.move(to: CGPoint(x: 0, y: p))
+        context.addLine(to: CGPoint(x: bounds.width, y: p))
+      }
+      context.strokePath()
+      context.restoreGState()
+    }
+    if let handles {
+      context.saveGState()
+      context.concatenate(handles.transform)
+      context.setStrokeColor(NSColor.controlAccentColor.cgColor)
+      context.setLineDash(phase: 0, lengths: [5, 3])
+      context.stroke(handles.frame)
+      context.restoreGState()
+      for resize in [false, true] {
+        let point = handles.position(resize: resize)
+        let circle = CGRect(x: point.x - 13, y: point.y - 13, width: 26, height: 26)
+        context.setFillColor(NSColor.controlAccentColor.cgColor)
+        context.fillEllipse(in: circle)
+        context.setStrokeColor(NSColor.white.cgColor)
+        context.strokeEllipse(in: circle)
+        let symbol = resize ? "arrow.up.left.and.arrow.down.right" : "rotate.right"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+          .withSymbolConfiguration(.init(paletteColors: [.white]))
+        image?.draw(in: circle.insetBy(dx: 6, dy: 6), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      }
+    }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    anchor = convert(event.locationInWindow, from: nil)
+    if let handles {
+      for resize in [true, false] {
+        let point = handles.position(resize: resize)
+        if hypot(anchor.x - point.x, anchor.y - point.y) <= 20 {
+          transforming = resize
+          before = board
+          refresh()
+          return
+        }
+      }
+    }
+    updateStroke(anchor)
+    refresh()
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard before != nil else { return }
+    let point = convert(event.locationInWindow, from: nil)
+    if let resize = transforming, let handles {
+      preview = .gesture(handles.rect, resize: resize,
+        drag: CGSize(width: point.x - anchor.x, height: point.y - anchor.y),
+        zoom: scale, snap: snapping, limits: handles.limits, axis: handles.axis)
+    } else { updateStroke(point) }
+    needsDisplay = true
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard let before else { return }
+    if let preview, preview.factor != 1 || preview.angle != 0 {
+      for i in board.marks.indices where selected.contains(board.marks[i].id) {
+        board.marks[i].apply(preview)
+      }
+    }
+    record(before)
+    endGesture()
+    if tool == .text { addLabel() }
+  }
+
+  private func endGesture() {
+    before = nil
+    transforming = nil
+    preview = nil
+    targets = nil
+    guides = nil
+    refresh()
+  }
+
+  override func resignFirstResponder() -> Bool {
+    if let before {
+      board = before
+      if tool == .hand { center = start }
+      endGesture()
+    }
+    return super.resignFirstResponder()
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if event.keyCode == 51 && !selected.isEmpty && before == nil { deleteSelection() }
+    else { super.keyDown(with: event) }
   }
 }
 #endif

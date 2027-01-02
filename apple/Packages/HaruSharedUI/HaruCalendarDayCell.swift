@@ -54,9 +54,9 @@ struct CalendarButtons {
     private var model: CalendarButtons?
     private var rtl = false
 
-    func apply(_ model: CalendarButtons, _ env: EnvironmentValues) {
+    func apply(_ model: CalendarButtons, accent: Color, fill: Color, enabled: Bool, rightToLeft: Bool) {
       self.model = model
-      rtl = env.layoutDirection == .rightToLeft
+      rtl = rightToLeft
       let count = model.weekdays.count + model.items.count
       while cells.count > count { cells.removeLast().removeFromSuperview() }
       while cells.count < count {
@@ -70,7 +70,7 @@ struct CalendarButtons {
         let item = header ? Item(title: model.weekdays[i],
           label: model.names.indices.contains(i) ? model.names[i] : model.weekdays[i], action: {})
           : model.items[i - model.weekdays.count]
-        cell.configure(item, header: header, env: env)
+        cell.configure(item, header: header, accent: accent, fill: fill, enabled: enabled)
       }
       arrange()
     }
@@ -122,12 +122,12 @@ struct CalendarButtons {
     }
     @objc private func choose() { if isEnabled, !header { item?.action() } }
 
-    func configure(_ item: Item, header: Bool, env: EnvironmentValues) {
+    func configure(_ item: Item, header: Bool, accent: Color, fill: Color, enabled: Bool) {
       self.item = item
       self.header = header
-      accent = env.haruAccent
-      fill = env.haruPrimaryFill
-      isEnabled = !header && !item.disabled && env.isEnabled
+      self.accent = accent
+      self.fill = fill
+      isEnabled = !header && !item.disabled && enabled
       #if os(macOS)
       setAccessibilityRole(header ? .staticText : .button)
       setAccessibilityLabel(item.label)
@@ -243,11 +243,19 @@ struct CalendarButtons {
 #if os(macOS)
 extension CalendarButtons: NSViewRepresentable {
   func makeNSView(context: Context) -> Grid { Grid(frame: .zero) }
-  func updateNSView(_ view: Grid, context: Context) { view.apply(self, context.environment) }
+  func updateNSView(_ view: Grid, context: Context) {
+    let env = context.environment
+    view.apply(self, accent: env.haruAccent, fill: env.haruPrimaryFill, enabled: env.isEnabled,
+      rightToLeft: env.layoutDirection == .rightToLeft)
+  }
 }
 #else
 extension CalendarButtons: UIViewRepresentable {
   func makeUIView(context: Context) -> Grid { Grid(frame: .zero) }
-  func updateUIView(_ view: Grid, context: Context) { view.apply(self, context.environment) }
+  func updateUIView(_ view: Grid, context: Context) {
+    let env = context.environment
+    view.apply(self, accent: env.haruAccent, fill: env.haruPrimaryFill, enabled: env.isEnabled,
+      rightToLeft: env.layoutDirection == .rightToLeft)
+  }
 }
 #endif

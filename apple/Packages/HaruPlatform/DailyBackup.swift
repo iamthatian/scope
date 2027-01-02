@@ -1,4 +1,5 @@
-import SwiftUI
+import Combine
+import Foundation
 
 // Read a single committed generation on a worker thread. Only the standard
 // portable archive is written, never a duplicate of a replica identity.

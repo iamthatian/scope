@@ -1,5 +1,5 @@
 import ImageIO
-import SwiftUI
+import Foundation
 import UniformTypeIdentifiers
 
 #if os(macOS)
@@ -7,19 +7,6 @@ import UniformTypeIdentifiers
 #else
   import UIKit
 #endif
-
-private extension Color {
-  static var viewerPaper: Color {
-    #if os(macOS)
-      Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-          ? NSColor(white: 0.105, alpha: 1) : NSColor(white: 0.975, alpha: 1)
-      })
-    #else
-      Color(uiColor: .systemBackground)
-    #endif
-  }
-}
 
 struct ImageViewerRequest: Identifiable {
   let id = UUID()
@@ -120,238 +107,6 @@ enum ImageTransform {
   }
 }
 
-struct ImageLightboxView: View {
-  let request: ImageViewerRequest
-  let onCopy: () -> Void
-  let onCrop: (() -> Void)?
-  let onLink: () -> Void
-  let onDownload: () -> Void
-  let onPrevious: (() -> Void)?
-  let onNext: (() -> Void)?
-  let onClose: () -> Void
-  var panelID: UUID? = nil
-  @State private var image: CGImage?
-  @State private var pan = CGSize.zero
-  @GestureState private var drag = CGSize.zero
-  private func bounded(_ offset: CGSize, size: CGSize, viewport: CGSize) -> CGSize {
-    let x = max(0, (size.width * zoom - viewport.width) / 2)
-    let y = max(0, (size.height * zoom - viewport.height) / 2)
-    return CGSize(width: min(x, max(-x, offset.width)), height: min(y, max(-y, offset.height)))
-  }
-  @State private var initialZoom: CGFloat?
-  @State private var zoom: CGFloat = 1.0
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var failed = false
-  @State private var expanded = false
-  @State private var closing = false
-
-  private func dismiss() {
-    guard !closing else { return }
-    closing = true
-    guard expanded, !reduceMotion, image != nil else { onClose(); return }
-    withAnimation(.easeInOut(duration: 0.21), completionCriteria: .removed) {
-      expanded = false
-    } completion: { onClose() }
-  }
-
-  var body: some View {
-    ZStack {
-      Color.viewerPaper.ignoresSafeArea()
-        .opacity(expanded || failed ? 1 : 0)
-        .onTapGesture { dismiss() }
-
-      if let image {
-        GeometryReader { geo in
-          #if os(macOS)
-          let fit = min(1, geo.size.width * 0.88 / CGFloat(image.width),
-                        min(geo.size.height * 0.76, geo.size.height - 116) / CGFloat(image.height))
-          #else
-          let fit = min((geo.size.width - 48) / CGFloat(image.width),
-                        (geo.size.height - 112) / CGFloat(image.height))
-          #endif
-          let size = CGSize(width: CGFloat(image.width) * max(0.001, fit),
-                            height: CGFloat(image.height) * max(0.001, fit))
-          let source = request.origin
-          let ratio = source.map { min($0.width / size.width, $0.height / size.height) } ?? 0.96
-          let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-          let offset = bounded(CGSize(width: pan.width + drag.width, height: pan.height + drag.height),
-                               size: size, viewport: geo.size)
-          let open = expanded || reduceMotion
-          // Interpolate one texture with a fixed layout through the entire transition.
-          ZStack {
-            #if os(macOS)
-            if image.alphaInfo == .first || image.alphaInfo == .last ||
-              image.alphaInfo == .premultipliedFirst || image.alphaInfo == .premultipliedLast {
-              Canvas { context, bounds in
-                var checks = Path()
-                for y in stride(from: 0, to: Int(bounds.height) + 1, by: 5) {
-                  for x in stride(from: (y / 5) % 2 * 5, to: Int(bounds.width) + 1, by: 10) {
-                    checks.addRect(CGRect(x: x, y: y, width: 5, height: 5))
-                  }
-                }
-                context.fill(checks, with: .color(.primary.opacity(0.055)))
-              }.clipped()
-            }
-            #endif
-            MediaPreviewImage(image: image).allowsHitTesting(false)
-          }
-            .frame(width: size.width, height: size.height)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
-            .scaleEffect(open ? zoom : ratio)
-            .position(x: open ? center.x + offset.width : (source?.midX ?? center.x),
-                      y: open ? center.y + offset.height : (source?.midY ?? center.y))
-            .opacity(expanded || source != nil ? 1 : 0)
-            .gesture(DragGesture().updating($drag) { value, state, _ in state = value.translation }
-              .onEnded { value in
-                pan = bounded(CGSize(width: pan.width + value.translation.width,
-                                     height: pan.height + value.translation.height), size: size, viewport: geo.size)
-              })
-            .onChange(of: zoom) { pan = bounded(pan, size: size, viewport: geo.size) }
-            .task {
-              await Task.yield()
-              guard !closing, !Task.isCancelled else { return }
-              withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { expanded = true }
-            }
-          .simultaneousGesture(MagnifyGesture()
-            .onChanged { value in zoom = min(4, max(0.25, (initialZoom ?? zoom) * value.magnification))
-              if initialZoom == nil { initialZoom = zoom / value.magnification }
-            }.onEnded { _ in initialZoom = nil })
-        }
-      } else if failed {
-        Text("This image could not be read.").foregroundStyle(Color.primary)
-      } else {
-        ProgressView().controlSize(.large).tint(Color.primary)
-      }
-
-      VStack {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 10) {
-            zoomControls
-            Spacer()
-            imageActions
-          }
-          VStack(spacing: 8) { imageActions; zoomControls }
-        }
-        #if os(macOS)
-        .padding(.leading, 88).padding(.trailing, 10).padding(.top, 8)
-        #else
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        #endif
-        Spacer()
-      }
-      .opacity(expanded || failed ? 1 : 0)
-    }
-    #if os(macOS)
-    .onReceive(NotificationCenter.default.publisher(for: ViewerHost.key)) { notification in
-      guard notification.object as? UUID == (panelID ?? request.id),
-        let code = notification.userInfo?["key"] as? UInt16 else { return }
-      switch code {
-      case 53: dismiss()
-      case 123: onPrevious?()
-      case 124: onNext?()
-      case 8: onCopy()
-      case 24: zoom = min(4, zoom + 0.25)
-      case 27: zoom = max(0.25, zoom - 0.25)
-      case 29: zoom = 1
-      default: break
-      }
-    }
-    #endif
-    .task(id: request.id) {
-      let data = request.data
-      let decoded = await Task.detached(priority: .userInitiated) {
-        ImageTransform.fullImage(data)
-      }.value
-      guard !Task.isCancelled else { return }
-      failed = decoded == nil
-      image = decoded
-    }
-  }
-
-  private var zoomControls: some View {
-    #if os(macOS)
-    Menu {
-      Button("Zoom in") { zoom = min(4, zoom + 0.25) }
-      Button("Zoom out") { zoom = max(0.25, zoom - 0.25) }
-      Divider()
-      ForEach([50, 75, 100, 125, 150, 200, 400], id: \.self) { level in
-        Button("\(level)%") { zoom = CGFloat(level) / 100 }
-      }
-    } label: {
-      Text("\(Int((zoom * 100).rounded()))%").font(.system(size: 13, weight: .medium).monospacedDigit())
-        .frame(width: 74, height: 38).contentShape(Capsule())
-    }
-    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-    .frame(width: 74, height: 38)
-    .foregroundStyle(Color.primary.opacity(0.82))
-    .background(Color.viewerPaper.opacity(0.96), in: Capsule())
-    .overlay(Capsule().stroke(Color.primary.opacity(0.09), lineWidth: 0.75).padding(0.5).allowsHitTesting(false))
-    .accessibilityLabel("Zoom")
-    #else
-    HStack(spacing: 2) {
-      barButton("minus.magnifyingglass", help: "Zoom out") { zoom = max(0.25, zoom - 0.25) }
-      Button { zoom = 1 } label: {
-        Text("\(Int((zoom * 100).rounded()))%")
-          .font(.caption.monospacedDigit())
-          .foregroundStyle(Color.secondary)
-          .frame(width: 44)
-      }.buttonStyle(.plain).haruTooltip("Reset zoom")
-      barButton("plus.magnifyingglass", help: "Zoom in") { zoom = min(4, zoom + 0.25) }
-    }
-    .padding(.horizontal, 6).padding(.vertical, 3)
-    .background(Material.regular, in: Capsule())
-    #endif
-  }
-
-  private var imageActions: some View {
-    HStack(spacing: 2) {
-      if let onCrop {
-        barButton("crop", help: "Crop image", action: onCrop)
-        Divider().frame(height: 16)
-      }
-      barButton("doc.on.doc", help: "Copy image", action: onCopy)
-        .keyboardShortcut("c", modifiers: .command)
-      barButton("link", help: "Copy image link", action: onLink)
-      barButton("arrow.down.circle", help: "Download", action: onDownload)
-      if onPrevious != nil || onNext != nil {
-        Divider().frame(height: 16)
-        barButton("chevron.left", help: "Previous image") { onPrevious?() }
-          .keyboardShortcut(.leftArrow, modifiers: []).disabled(onPrevious == nil)
-        barButton("chevron.right", help: "Next image") { onNext?() }
-          .keyboardShortcut(.rightArrow, modifiers: []).disabled(onNext == nil)
-      }
-      Divider().frame(height: 16)
-      barButton("xmark", help: "Close", action: dismiss)
-        .keyboardShortcut(.escape, modifiers: [])
-    }
-    .padding(.horizontal, 6).padding(.vertical, 3)
-    #if os(macOS)
-    .background(Color.viewerPaper.opacity(0.96), in: Capsule())
-    .overlay(Capsule().stroke(Color.primary.opacity(0.09), lineWidth: 0.75).padding(0.5).allowsHitTesting(false))
-    #else
-    .background(Material.regular, in: Capsule())
-    #endif
-  }
-
-  private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(Color.primary.opacity(0.72))
-        #if os(macOS)
-        .frame(width: 32, height: 32)
-        #else
-        .frame(width: 44, height: 44)
-        #endif
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(help)
-    .accessibilityLabel(help)
-  }
-}
-
 private enum CropAspect: String, CaseIterable, Identifiable {
   case free = "Free"
   case square = "1:1"
@@ -368,401 +123,617 @@ private enum CropAspect: String, CaseIterable, Identifiable {
   }
 }
 
-struct ImageCropSheet: View {
-  let request: ImageViewerRequest
-  let onApply: (Data, Int, Int) -> Void
-  let onCancel: () -> Void
-  @State private var image: CGImage?
-  @State private var normRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-  @State private var saving = false
-  @State private var decodeFailed = false
-  @State private var dragStart: CGRect?
-  @State private var aspect: CropAspect = .free
+@MainActor
+struct ViewerActions {
+  var copy: (() -> Void)?
+  var crop: (() -> Void)?
+  var link: (() -> Void)?
+  var download: (() -> Void)?
+  var previous: (() -> Void)?
+  var next: (() -> Void)?
+  var apply: ((Data, Int, Int) -> Void)?
+  var close: () -> Void
+}
 
-  var body: some View {
-    #if TASKS && os(macOS)
-    if let board = request.board {
-      PencilSheet(board: board, save: { onApply($0, 1280, 720) }, cancel: onCancel)
-        .onReceive(NotificationCenter.default.publisher(for: ViewerPanel.escape)) { note in
-          if note.object as? UUID == request.id { onCancel() }
-        }
-    } else { crop }
+final class ViewerHost: PlatformView {
+  let request: ImageViewerRequest
+  private let actions: ViewerActions
+  private var cropping: Bool { actions.apply != nil }
+  private var image: CGImage?
+  private let photo = CALayer()
+  private let cropMask = CAShapeLayer()
+  private let outline = CAShapeLayer()
+  private let grid = CAShapeLayer()
+  private var buttons = [MediaButton]()
+  private var zoomButton: MediaButton?
+  private var saveButton: MediaButton?
+  private var loading: Task<Void, Never>?
+  private var confirmation: Task<Void, Never>?
+  private var zoom: CGFloat = 1
+  private var pan = CGPoint.zero
+  private var start = CGPoint.zero
+  private var initialPan = CGPoint.zero
+  private var initialBox = CGRect.zero
+  private var handle: (Int, Int)?
+  private var fitted = CGRect.zero
+  private var box = CGRect(x: 0, y: 0, width: 1, height: 1)
+  private var aspect = CropAspect.free
+  private var saving = false
+  private var closing = false
+  #if os(macOS)
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    private var backing: CALayer { layer! }
+    private var reducedMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private let status = NSTextField(labelWithString: "")
+  #else
+    private var backing: CALayer { layer }
+    private var reducedMotion: Bool { UIAccessibility.isReduceMotionEnabled }
+    private let status = UILabel()
+  #endif
+
+  init(_ request: ImageViewerRequest, actions: ViewerActions) {
+    self.request = request
+    self.actions = actions
+    super.init(frame: .zero)
+    #if os(macOS)
+      wantsLayer = true
+      let paper = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+          ? NSColor(white: 0.105, alpha: 1) : NSColor(white: 0.975, alpha: 1)
+      }
+      backing.backgroundColor = paper.cgColor
+      status.stringValue = String(localized: "Loading…")
+      status.alignment = .center
     #else
-    crop
+      backgroundColor = .systemBackground
+      accessibilityViewIsModal = true
+      status.text = String(localized: "Loading…")
+      status.textAlignment = .center
+      let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+      let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
+      double.numberOfTapsRequired = 2
+      tap.require(toFail: double)
+      let pan = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+      let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+      for gesture in [tap, double, pan, pinch] as [UIGestureRecognizer] {
+        gesture.delegate = self
+        addGestureRecognizer(gesture)
+      }
+    #endif
+    backing.masksToBounds = true
+    photo.minificationFilter = .trilinear
+    photo.contentsGravity = .resizeAspect
+    backing.addSublayer(photo)
+    if cropping {
+      cropMask.fillRule = .evenOdd
+      cropMask.fillColor = PlatformColor.black.withAlphaComponent(0.58).cgColor
+      grid.strokeColor = PlatformColor.white.withAlphaComponent(0.55).cgColor
+      grid.fillColor = nil
+      outline.fillColor = PlatformColor.white.cgColor
+      outline.strokeColor = PlatformColor.white.cgColor
+      [cropMask, grid, outline].forEach(backing.addSublayer)
+    }
+    addSubview(status)
+    configureControls()
+    let data = request.data
+    loading = Task { [weak self] in
+      let image = await Task.detached(priority: .userInitiated) { ImageTransform.fullImage(data) }.value
+      guard let self, !Task.isCancelled else { return }
+      guard let image else {
+        #if os(macOS)
+          self.status.stringValue = String(localized: "This image could not be read.")
+        #else
+          self.status.text = String(localized: "This image could not be read.")
+        #endif
+        return
+      }
+      self.status.isHidden = true
+      self.image = image
+      #if os(macOS)
+        if [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo) {
+          let checks = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { _ in
+            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+            NSRect(x: 0, y: 0, width: 5, height: 5).fill()
+            NSRect(x: 5, y: 5, width: 5, height: 5).fill()
+            return true
+          }
+          self.photo.backgroundColor = NSColor(patternImage: checks).cgColor
+        }
+      #endif
+      self.photo.contents = image
+      self.arrange()
+      if !self.cropping { self.animate(opening: true) }
+    }
+  }
+  required init?(coder: NSCoder) { nil }
+  deinit { loading?.cancel(); confirmation?.cancel() }
+
+  func confirm(_ text: String) {
+    confirmation?.cancel()
+    #if os(macOS)
+      status.stringValue = text
+      status.backgroundColor = .windowBackgroundColor
+      status.drawsBackground = true
+    #else
+      status.text = text
+      status.backgroundColor = .secondarySystemBackground
+      UIAccessibility.post(notification: .announcement, argument: text)
+    #endif
+    status.isHidden = false
+    confirmation = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      self?.status.isHidden = true
+    }
+    arrange()
+  }
+
+  private func animate(opening: Bool) {
+    guard !reducedMotion, image != nil, !photo.frame.isEmpty else {
+      if !opening { actions.close() }
+      return
+    }
+    let end = photo.frame
+    let origin = request.origin ?? end.insetBy(dx: end.width * 0.02, dy: end.height * 0.02)
+    let scale = max(0.001, min(origin.width / end.width, origin.height / end.height))
+    let transform = CATransform3DScale(CATransform3DMakeTranslation(origin.midX - end.midX, origin.midY - end.midY, 0),
+      scale, scale, 1)
+    let animation = CABasicAnimation(keyPath: "transform")
+    animation.fromValue = opening ? transform : CATransform3DIdentity
+    animation.toValue = opening ? CATransform3DIdentity : transform
+    animation.duration = opening ? 0.28 : 0.21
+    animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    animation.fillMode = .forwards
+    animation.isRemovedOnCompletion = opening
+    CATransaction.begin()
+    if !opening { CATransaction.setCompletionBlock { [weak self] in self?.actions.close() } }
+    photo.add(animation, forKey: "lightbox")
+    CATransaction.commit()
+  }
+
+  func dismiss() {
+    guard !saving, !closing else { return }
+    closing = true
+    if cropping { actions.close() } else { animate(opening: false) }
+  }
+
+  @discardableResult private func add(_ label: String, _ icon: String? = nil,
+    action: (() -> Void)?) -> MediaButton {
+    let button = MediaButton()
+    button.show(label, symbol: icon)
+    button.performAction = action
+    button.isEnabled = action != nil
+    buttons.append(button)
+    addSubview(button)
+    return button
+  }
+  private func configureControls() {
+    if cropping {
+      let options = add("Crop options", "aspectratio") { [weak self] in self?.showOptions() }
+      let names = CropAspect.allCases.map(\.rawValue) + ["Reset"]
+      #if os(iOS)
+        options.showsMenuAsPrimaryAction = true
+        options.menu = UIMenu(children: names.enumerated().map { index, name in
+          UIAction(title: name) { [weak self] _ in self?.choose(index) }
+        })
+      #else
+        options.menu = menu(names)
+      #endif
+      add(String(localized: "Cancel")) { [weak self] in self?.dismiss() }
+      saveButton = add(String(localized: "Save")) { [weak self] in self?.save() }
+      saveButton?.isEnabled = false
+      return
+    }
+    #if os(macOS)
+      zoomButton = add("100%") { [weak self] in self?.showOptions() }
+      zoomButton?.menu = menu(["Zoom in", "Zoom out", "50%", "75%", "100%", "125%", "150%", "200%", "400%"])
+    #else
+      add("Zoom out", "minus.magnifyingglass") { [weak self] in self?.adjust(-0.25) }
+      zoomButton = add("100%") { [weak self] in self?.setZoom(1) }
+      add("Zoom in", "plus.magnifyingglass") { [weak self] in self?.adjust(0.25) }
+    #endif
+    if let crop = actions.crop { add("Crop image", "crop", action: crop) }
+    add("Copy image", "doc.on.doc", action: actions.copy)
+    add("Copy image link", "link", action: actions.link)
+    add("Download", "arrow.down.circle", action: actions.download)
+    if actions.previous != nil || actions.next != nil {
+      add("Previous image", "chevron.left", action: actions.previous)
+      add("Next image", "chevron.right", action: actions.next)
+    }
+    add("Close", "xmark") { [weak self] in self?.dismiss() }
+  }
+  #if os(macOS)
+    private func menu(_ titles: [String]) -> NSMenu {
+      let menu = NSMenu()
+      for (index, title) in titles.enumerated() {
+        let item = NSMenuItem(title: title, action: #selector(chosen(_:)), keyEquivalent: "")
+        item.tag = index
+        item.target = self
+        menu.addItem(item)
+      }
+      return menu
+    }
+    @objc private func chosen(_ item: NSMenuItem) { choose(item.tag) }
+  #endif
+  private func showOptions() {
+    #if os(macOS)
+      guard let button = buttons.first else { return }
+      button.menu?.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.height), in: button)
     #endif
   }
-
-  private var crop: some View {
-    VStack(spacing: 0) {
-      HStack {
-        Menu {
-          Picker("Aspect", selection: $aspect) {
-            ForEach(CropAspect.allCases) { Text($0.rawValue).tag($0) }
-          }.pickerStyle(.inline)
-          Button("Reset") {
-            aspect = .free
-            normRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-          }
-        } label: { Image(systemName: "aspectratio") }
-        .fixedSize().accessibilityLabel("Crop options")
-        .onChange(of: aspect) { applyAspect() }
-        Spacer()
-        if saving { ProgressView().controlSize(.small) }
-        HaruButton("Cancel") { onCancel() }.keyboardShortcut(.escape, modifiers: []).disabled(saving)
-          #if os(macOS)
-          .onReceive(NotificationCenter.default.publisher(for: ViewerPanel.escape)) { notification in
-            if !saving, notification.object as? UUID == request.id { onCancel() }
-          }
-          #endif
-        HaruButton("Save") {
-          guard let image else { return }
-          saving = true
-          let rect = normRect
-          Task {
-            let result = await Task.detached(priority: .userInitiated) {
-              ImageTransform.crop(image, normalized: rect)
-            }.value
-            saving = false
-            if let (png, width, height) = result { onApply(png, width, height) }
-          }
-        }
-        .buttonStyle(.bordered).keyboardShortcut(.defaultAction)
-        .disabled(image == nil || saving || normRect == CGRect(x: 0, y: 0, width: 1, height: 1))
+  private func choose(_ index: Int) {
+    if !cropping {
+      if index < 2 { adjust(index == 0 ? 0.25 : -0.25) }
+      else { setZoom([0.5, 0.75, 1, 1.25, 1.5, 2, 4][index - 2]) }
+      return
+    }
+    if index == CropAspect.allCases.count {
+      aspect = .free
+      box = CGRect(x: 0, y: 0, width: 1, height: 1)
+    } else {
+      aspect = CropAspect.allCases[index]
+      if let ratio = aspect.ratio, fitted.width > 0 {
+        let r = ratio * fitted.height / fitted.width
+        let width = min(box.width, r)
+        let height = width / r
+        box = CGRect(x: min(1 - width, max(0, box.midX - width / 2)),
+          y: min(1 - height, max(0, box.midY - height / 2)), width: width, height: height)
       }
-      .padding(14)
-      ZStack {
-        Color.viewerPaper
-        if let image {
-          GeometryReader { geo in
-            let fitted = fittedFrame(
-              imageSize: CGSize(width: image.width, height: image.height),
-              in: CGSize(width: max(1, geo.size.width - 48), height: max(1, geo.size.height - 48)))
-            let origin = CGPoint(
-              x: (geo.size.width - fitted.width) / 2,
-              y: (geo.size.height - fitted.height) / 2)
-            let box = CGRect(
-              x: origin.x + normRect.minX * fitted.width,
-              y: origin.y + normRect.minY * fitted.height,
-              width: normRect.width * fitted.width,
-              height: normRect.height * fitted.height)
+    }
+    arrange()
+  }
+  private func save() {
+    guard !saving, let image, saveButton?.isEnabled == true else { return }
+    saving = true
+    buttons.forEach { $0.isEnabled = false }
+    let rect = box
+    Task { [weak self] in
+      let result = await Task.detached(priority: .userInitiated) { ImageTransform.crop(image, normalized: rect) }.value
+      guard let self, self.window != nil else { return }
+      self.saving = false
+      self.buttons.forEach { $0.isEnabled = true }
+      if let (data, width, height) = result { self.actions.apply?(data, width, height) }
+    }
+  }
+  private func setZoom(_ scale: CGFloat) { zoom = min(4, max(0.25, scale)); arrange() }
+  private func adjust(_ delta: CGFloat) { setZoom(zoom + delta) }
 
-            ZStack(alignment: .topLeading) {
-              Image(decorative: image, scale: 1)
-                .resizable()
-                .frame(width: fitted.width, height: fitted.height)
-                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+  private var cropRect: CGRect {
+    CGRect(x: fitted.minX + box.minX * fitted.width, y: fitted.minY + box.minY * fitted.height,
+      width: box.width * fitted.width, height: box.height * fitted.height)
+  }
 
-              // Dimmed mask outside crop box
-              Rectangle()
-                .fill(Color.viewerPaper.opacity(0.65))
-                .mask(
-                  Rectangle()
-                    .overlay(
-                      Rectangle()
-                        .frame(width: box.width, height: box.height)
-                        .position(x: box.midX, y: box.midY)
-                        .blendMode(.destinationOut)
-                    )
-                )
-                .allowsHitTesting(false)
+  private func arrange() {
+    guard !bounds.isEmpty else { return }
+    #if os(macOS)
+      let top: CGFloat = 8
+      let leading: CGFloat = cropping ? 12 : 88
+      let size: CGFloat = 36
+      let leftCount = 1
+    #else
+      let top = safeAreaInsets.top + 8
+      let leading = safeAreaInsets.left + 8
+      let size: CGFloat = 44
+      let leftCount = cropping ? 1 : 3
+    #endif
+    let width = bounds.width
+    let step = min(size, max(25, (width - 16) / CGFloat(buttons.count - leftCount)))
+    let wraps = !cropping && width < leading + CGFloat(buttons.count) * size + 50
+    var left = leading
+    var right = width - 8
+    for (index, button) in buttons.enumerated().reversed() where index >= leftCount {
+      let w = cropping ? 78 : step
+      right -= w
+      button.frame = CGRect(x: right, y: top, width: w, height: size)
+    }
+    for button in buttons.prefix(leftCount) {
+      let w = button === zoomButton ? 64 : size
+      button.frame = CGRect(x: left, y: top + (wraps ? size : 0), width: w, height: size)
+      left += w
+    }
+    let messageWidth = min(210, max(1, width - 20))
+    status.frame = CGRect(x: (width - messageWidth) / 2, y: image == nil ? bounds.midY - 20 : bounds.maxY - 74,
+      width: messageWidth, height: 34)
+    guard let image else { return }
+    let height = bounds.height
+    let topInset = top + size * (wraps ? 2 : 1)
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    #if os(macOS)
+      let fit = cropping ? min((width - 48) / w, (height - topInset - 48) / h)
+        : min(1, width * 0.88 / w, min(height * 0.76, height - 116) / h)
+    #else
+      let fit = min((width - 48) / w, (height - topInset - safeAreaInsets.bottom - 48) / h)
+    #endif
+    let scale = max(0.001, fit) * zoom
+    let overflowX = max(0, (w * scale - width) / 2)
+    let overflowY = max(0, (h * scale - height) / 2)
+    pan.x = min(overflowX, max(-overflowX, pan.x))
+    pan.y = min(overflowY, max(-overflowY, pan.y))
+    let centerY = cropping || wraps ? (height + topInset) / 2 : bounds.midY
+    fitted = CGRect(x: bounds.midX - w * scale / 2 + pan.x, y: centerY - h * scale / 2 + pan.y,
+      width: w * scale, height: h * scale)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    photo.frame = fitted
+    if cropping { drawCrop() }
+    CATransaction.commit()
+    zoomButton?.show("\(Int((zoom * 100).rounded()))%")
+  }
 
-              // Interior move gesture + border + rule-of-thirds grid
-              ZStack {
-                Rectangle()
-                  .fill(Color.primary.opacity(0.001))
-                // Rule of thirds
-                Path { path in
-                  let w = box.width, h = box.height
-                  path.move(to: CGPoint(x: w / 3, y: 0))
-                  path.addLine(to: CGPoint(x: w / 3, y: h))
-                  path.move(to: CGPoint(x: 2 * w / 3, y: 0))
-                  path.addLine(to: CGPoint(x: 2 * w / 3, y: h))
-                  path.move(to: CGPoint(x: 0, y: h / 3))
-                  path.addLine(to: CGPoint(x: w, y: h / 3))
-                  path.move(to: CGPoint(x: 0, y: 2 * h / 3))
-                  path.addLine(to: CGPoint(x: w, y: 2 * h / 3))
-                }
-                .stroke(Color.primary.opacity(0.3), lineWidth: 0.75)
-                Rectangle()
-                  .stroke(Color.primary, lineWidth: 0.75)
-              }
-              .frame(width: box.width, height: box.height)
-              .position(x: box.midX, y: box.midY)
-              .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                  .onChanged { value in
-                    let base = dragStart ?? normRect
-                    if dragStart == nil { dragStart = base }
-                    let dx = value.translation.width / fitted.width
-                    let dy = value.translation.height / fitted.height
-                    let nx = max(0, min(1 - base.width, base.minX + dx))
-                    let ny = max(0, min(1 - base.height, base.minY + dy))
-                    normRect = CGRect(x: nx, y: ny, width: base.width, height: base.height)
-                  }
-                  .onEnded { _ in dragStart = nil }
-              )
-
-              if aspect == .free {
-                cornerHandle(at: CGPoint(x: box.midX, y: box.minY), fitted: fitted, left: nil, top: true)
-                cornerHandle(at: CGPoint(x: box.midX, y: box.maxY), fitted: fitted, left: nil, top: false)
-                cornerHandle(at: CGPoint(x: box.minX, y: box.midY), fitted: fitted, left: true, top: nil)
-                cornerHandle(at: CGPoint(x: box.maxX, y: box.midY), fitted: fitted, left: false, top: nil)
-              }
-              cornerHandle(at: CGPoint(x: box.minX, y: box.minY), fitted: fitted, left: true, top: true)
-              cornerHandle(at: CGPoint(x: box.maxX, y: box.minY), fitted: fitted, left: false, top: true)
-              cornerHandle(at: CGPoint(x: box.minX, y: box.maxY), fitted: fitted, left: true, top: false)
-              cornerHandle(at: CGPoint(x: box.maxX, y: box.maxY), fitted: fitted, left: false, top: false)
-            }
-          }
-        } else if decodeFailed {
-          Text("This image could not be read.")
-        } else {
-          ProgressView().controlSize(.large).tint(Color.primary)
-        }
+  private func drawCrop() {
+    let rect = cropRect
+    let shade = CGMutablePath()
+    shade.addRect(fitted)
+    shade.addRect(rect)
+    cropMask.path = shade
+    let lines = CGMutablePath()
+    lines.addRect(rect)
+    for i in 1...2 {
+      let x = rect.minX + rect.width * CGFloat(i) / 3
+      let y = rect.minY + rect.height * CGFloat(i) / 3
+      lines.move(to: CGPoint(x: x, y: rect.minY)); lines.addLine(to: CGPoint(x: x, y: rect.maxY))
+      lines.move(to: CGPoint(x: rect.minX, y: y)); lines.addLine(to: CGPoint(x: rect.maxX, y: y))
+    }
+    grid.path = lines
+    let points = CGMutablePath()
+    for x in [rect.minX, rect.midX, rect.maxX] {
+      for y in [rect.minY, rect.midY, rect.maxY] where x != rect.midX || y != rect.midY {
+        points.addEllipse(in: CGRect(x: x - 5, y: y - 5, width: 10, height: 10))
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-
     }
-    .background(Color.viewerPaper.ignoresSafeArea())
-    .task(id: request.id) {
-      let data = request.data
-      let decoded = await Task.detached(priority: .userInitiated) {
-        ImageTransform.fullImage(data)
-      }.value
-      if !Task.isCancelled { image = decoded; decodeFailed = decoded == nil }
-    }
+    outline.path = points
+    saveButton?.isEnabled = !saving && box != CGRect(x: 0, y: 0, width: 1, height: 1)
   }
 
-  private func cornerHandle(at point: CGPoint, fitted: CGSize, left: Bool?, top: Bool?) -> some View {
-    Circle()
-      .fill(Color.primary)
-      .frame(width: 10, height: 10)
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.4), radius: 2)
-      .frame(width: 28, height: 28)
-      .contentShape(Rectangle())
-      .gesture(
-        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-          .onChanged { value in
-            let base = dragStart ?? normRect
-            if dragStart == nil { dragStart = base }
-            let dx = value.translation.width / fitted.width
-            let dy = value.translation.height / fitted.height
-            let minSide: CGFloat = 0.08
-            var minX = base.minX
-            var maxX = base.maxX
-            var minY = base.minY
-            var maxY = base.maxY
-            if left == true {
-              minX = max(0, min(maxX - minSide, base.minX + dx))
-            } else if left == false {
-              maxX = min(1, max(minX + minSide, base.maxX + dx))
-            }
-            if top == true {
-              minY = max(0, min(maxY - minSide, base.minY + dy))
-            } else if top == false {
-              maxY = min(1, max(minY + minSide, base.maxY + dy))
-            }
-            if let ratio = aspect.ratio, let image {
-              let imgRatio = CGFloat(image.width) / max(1, CGFloat(image.height))
-              let normRatio = ratio / imgRatio
-              let w = maxX - minX
-              let targetH = w / normRatio
-              if top == true {
-                minY = max(0, maxY - targetH)
-              } else {
-                maxY = min(1, minY + targetH)
-              }
-              let finalH = maxY - minY
-              let finalW = finalH * normRatio
-              if left == true { minX = maxX - finalW } else { maxX = minX + finalW }
-            }
-            normRect = CGRect(
-              x: max(0, minX), y: max(0, minY),
-              width: max(minSide, min(1 - max(0, minX), maxX - minX)),
-              height: max(minSide, min(1 - max(0, minY), maxY - minY)))
-          }
-          .onEnded { _ in dragStart = nil }
-      )
-      .position(point)
+  private func begin(_ point: CGPoint) {
+    start = point
+    initialPan = pan
+    initialBox = box
+    let rect = cropRect
+    func edge(_ value: CGFloat, _ min: CGFloat, _ max: CGFloat) -> Int {
+      abs(value - min) < 16 ? -1 : abs(value - max) < 16 ? 1 : 0
+    }
+    handle = rect.insetBy(dx: -16, dy: -16).contains(point)
+      ? (edge(point.x, rect.minX, rect.maxX), edge(point.y, rect.minY, rect.maxY)) : nil
   }
 
-  private func applyAspect() {
-    guard let ratio = aspect.ratio, let image else { return }
-    let imgRatio = CGFloat(image.width) / max(1, CGFloat(image.height))
-    let normRatio = ratio / imgRatio
-    var w = normRect.width
-    var h = w / normRatio
-    if h > 1 {
-      h = 1
-      w = h * normRatio
+  private func drag(_ point: CGPoint) {
+    guard !saving, !fitted.isEmpty else { return }
+    let dx = point.x - start.x, dy = point.y - start.y
+    if !cropping {
+      pan = CGPoint(x: initialPan.x + dx, y: initialPan.y + dy)
+    } else if let (x, y) = handle {
+      let a = initialBox
+      let u = dx / fitted.width, v = dy / fitted.height
+      if x == 0 && y == 0 {
+        box.origin = CGPoint(x: min(1 - a.width, max(0, a.minX + u)), y: min(1 - a.height, max(0, a.minY + v)))
+      } else {
+        let maxW = x < 0 ? a.maxX : 1 - a.minX
+        let maxH = y < 0 ? a.maxY : 1 - a.minY
+        var w = min(maxW, max(0.08, a.width + CGFloat(x) * u))
+        var h = min(maxH, max(0.08, a.height + CGFloat(y) * v))
+        if let ratio = aspect.ratio {
+          let r = ratio * fitted.height / fitted.width
+          w = min(maxW, maxH * r, x == 0 ? h * r : w)
+          h = w / r
+        }
+        box = CGRect(x: x < 0 ? a.maxX - w : a.minX, y: y < 0 ? a.maxY - h : a.minY, width: w, height: h)
+      }
     }
-    if w > 1 {
-      w = 1
-      h = w / normRatio
+    arrange()
+  }
+  #if os(macOS)
+    override func layout() { super.layout(); arrange() }
+    override func mouseDown(with event: NSEvent) {
+      let point = convert(event.locationInWindow, from: nil)
+      if !cropping {
+        if !fitted.contains(point) { dismiss(); return }
+        if event.clickCount == 2 { setZoom(zoom == 1 ? 2 : 1) }
+      }
+      begin(point)
     }
-    let cx = normRect.midX
-    let cy = normRect.midY
-    let x = max(0, min(1 - w, cx - w / 2))
-    let y = max(0, min(1 - h, cy - h / 2))
-    normRect = CGRect(x: x, y: y, width: w, height: h)
-  }
-
-  private func fittedFrame(imageSize: CGSize, in bounds: CGSize) -> CGSize {
-    guard imageSize.width > 0, imageSize.height > 0 else { return bounds }
-    let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
-    return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-  }
+    override func mouseDragged(with event: NSEvent) { drag(convert(event.locationInWindow, from: nil)) }
+    override func magnify(with event: NSEvent) {
+      if !cropping { setZoom(zoom * (1 + event.magnification)) }
+    }
+    override func keyDown(with event: NSEvent) { if !handleKey(event) { super.keyDown(with: event) } }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { handleKey(event) || super.performKeyEquivalent(with: event) }
+    private func handleKey(_ event: NSEvent) -> Bool {
+      guard event.type == .keyDown else { return false }
+      if cropping {
+        if event.keyCode == 36 { save(); return true }
+        return false
+      }
+      guard window?.interaction.permits(.keyboardCommand, self) == true else { return false }
+      let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+      guard (flags.isEmpty && [53, 123, 124].contains(event.keyCode)) ||
+        (flags.subtracting(.shift) == .command && [8, 24, 27, 29].contains(event.keyCode)) else { return false }
+      if window?.interaction.consumeEscape(event) == true { return true }
+      switch event.keyCode {
+      case 53: dismiss()
+      case 123: actions.previous?()
+      case 124: actions.next?()
+      case 8: actions.copy?()
+      case 24: adjust(0.25)
+      case 27: adjust(-0.25)
+      case 29: setZoom(1)
+      default: break
+      }
+      return true
+    }
+  #else
+    override func layoutSubviews() { super.layoutSubviews(); arrange() }
+    @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+      if !cropping && !fitted.contains(gesture.location(in: self)) { dismiss() }
+    }
+    @objc private func doubleTapped(_ gesture: UITapGestureRecognizer) {
+      if !cropping { setZoom(zoom == 1 ? 2 : 1) }
+    }
+    @objc private func pinched(_ gesture: UIPinchGestureRecognizer) {
+      if !cropping { setZoom(zoom * gesture.scale); gesture.scale = 1 }
+    }
+    @objc private func dragged(_ gesture: UIPanGestureRecognizer) {
+      let point = gesture.location(in: self)
+      if gesture.state == .began { begin(point) }
+      else { drag(point) }
+    }
+    override func accessibilityPerformEscape() -> Bool { dismiss(); return true }
+    override var canBecomeFirstResponder: Bool { true }
+    override var keyCommands: [UIKeyCommand]? {
+      func command(_ input: String, _ flags: UIKeyModifierFlags = []) -> UIKeyCommand {
+        let command = UIKeyCommand(input: input, modifierFlags: flags, action: #selector(keyPressed(_:)))
+        command.wantsPriorityOverSystemBehavior = true
+        return command
+      }
+      var result = [command(UIKeyCommand.inputEscape)]
+      if cropping { result.append(command("\r")) }
+      else {
+        result.append(command("c", .command))
+        result.append(command("=", .command))
+        result.append(command("-", .command))
+        result.append(command("0", .command))
+        if actions.previous != nil { result.append(command(UIKeyCommand.inputLeftArrow)) }
+        if actions.next != nil { result.append(command(UIKeyCommand.inputRightArrow)) }
+      }
+      return result
+    }
+    @objc private func keyPressed(_ command: UIKeyCommand) {
+      switch command.input {
+      case UIKeyCommand.inputEscape: dismiss()
+      case UIKeyCommand.inputLeftArrow: actions.previous?()
+      case UIKeyCommand.inputRightArrow: actions.next?()
+      case "\r": save()
+      case "c": actions.copy?()
+      case "=": adjust(0.25)
+      case "-": adjust(-0.25)
+      case "0": setZoom(1)
+      default: break
+      }
+    }
+  #endif
 }
 
-#if os(macOS)
-// A full-size content view reaches under the transparent title bar while
-// AppKit keeps its standard window buttons above the viewer.
-final class ViewerHost: NSHostingView<AnyView> {
-  static let key = Notification.Name("HaruViewerKey")
-  var requestID: UUID?
-  override var acceptsFirstResponder: Bool { true }
-  override func keyDown(with event: NSEvent) {
-    if !handle(event) { super.keyDown(with: event) }
+#if os(iOS)
+extension ViewerHost: UIGestureRecognizerDelegate {
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    touch.view === self
   }
-  override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    handle(event) || super.performKeyEquivalent(with: event)
-  }
-  private func handle(_ event: NSEvent) -> Bool {
-    guard event.type == .keyDown, let requestID,
-      window?.interaction.permits(.keyboardCommand, self) == true else { return false }
-    let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-    guard (modifiers.isEmpty && [53, 123, 124].contains(event.keyCode)) ||
-      (modifiers.subtracting(.shift) == .command && [8, 24, 27, 29].contains(event.keyCode)) else { return false }
-    if window?.interaction.consumeEscape(event) == true { return true }
-    NotificationCenter.default.post(name: Self.key, object: requestID, userInfo: ["key": event.keyCode])
-    return true
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+    shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+    gestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer
   }
 }
-
-// Cropping and drawing have their own editing controls and keyboard focus.
+#else
 final class ViewerPanel: NSPanel {
-  static let escape = Notification.Name("HaruViewerEscape")
-  var requestID: UUID?
+  var cancel: (() -> Void)?
   override var canBecomeKey: Bool { true }
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, event.keyCode == 53, !interaction.nativeTracking, let requestID {
+    if event.type == .keyDown, event.keyCode == 53, !interaction.nativeTracking {
       if event.isARepeat { return }
       if (firstResponder as? NSTextView)?.hasMarkedText() == true { super.sendEvent(event); return }
-      NotificationCenter.default.post(name: Self.escape, object: requestID)
+      cancel?()
       return
     }
     super.sendEvent(event)
   }
 }
-
-private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
-  let requestID: UUID
-  let fullWindow: Bool
-  let overlay: Overlay
-  final class Anchor: NSView {
-    var host: NSHostingView<AnyView>?
-    private var token: PresentationToken?
-    var requestID: UUID? { didSet {
-      panel?.requestID = requestID
-      (host as? ViewerHost)?.requestID = requestID
-    } }
-    private var panel: ViewerPanel?
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      closeViewer()
-      guard let window, let host else { return }
-      if let viewer = host as? ViewerHost, let content = window.contentView {
-        token = window.interaction.begin(viewer)
-        viewer.requestID = requestID
-        viewer.safeAreaRegions = []
-        viewer.frame = content.bounds
-        viewer.autoresizingMask = [.width, .height]
-        content.addSubview(viewer, positioned: .above, relativeTo: nil)
-        if let token { window.interaction.didPresent(token) }
-        return
-      }
-      let panel = ViewerPanel(contentRect: window.contentLayoutRect, styleMask: [.borderless],
-                              backing: .buffered, defer: false)
-      panel.requestID = requestID
-      panel.isReleasedWhenClosed = false
-      panel.hidesOnDeactivate = false
-      panel.hasShadow = false
-      panel.isOpaque = false
-      panel.backgroundColor = .clear
-      token = window.interaction.begin(host)
-      panel.contentView = host
-      self.panel = panel
-      fitParent()
-      window.addChildWindow(panel, ordered: .above)
-      panel.makeKeyAndOrderFront(nil)
-      if let token { window.interaction.didPresent(token) }
-      NotificationCenter.default.addObserver(self, selector: #selector(fitParent),
-        name: NSWindow.didResizeNotification, object: window)
-    }
-
-    @objc private func fitParent() {
-      guard let window else { return }
-      panel?.setFrame(window.convertToScreen(window.contentLayoutRect), display: true)
-    }
-
-    func closeViewer() {
-      if let viewer = host as? ViewerHost, let parent = viewer.window {
-        if let token { parent.interaction.beginDismissal(token) }
-        viewer.removeFromSuperview()
-        if let token { parent.interaction.didDismiss(token) }
-        token = nil
-      }
-      guard let panel else { return }
-      NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: nil)
-      let parent = panel.parent
-      if let token { parent?.interaction.beginDismissal(token) }
-      parent?.removeChildWindow(panel)
-      panel.orderOut(nil)
-      panel.contentView = nil
-      self.panel = nil
-      if parent?.childWindows?.contains(where: { $0 is ViewerPanel }) != true {
-        parent?.makeKey()
-      }
-      if let token { parent?.interaction.didDismiss(token) }
-      token = nil
-    }
-  }
-  func makeNSView(context: Context) -> Anchor {
-    let anchor = Anchor()
-    let root = AnyView(overlay.haruTooltipHost())
-    let host = fullWindow ? ViewerHost(rootView: root) : NSHostingView(rootView: root)
-    host.sizingOptions = []
-    anchor.requestID = requestID
-    anchor.host = host
-    return anchor
-  }
-  func updateNSView(_ view: Anchor, context: Context) {
-    view.requestID = requestID
-    view.host?.rootView = AnyView(overlay.haruTooltipHost())
-  }
-  static func dismantleNSView(_ view: Anchor, coordinator: ()) {
-    view.closeViewer()
-    view.host = nil
-  }
-}
 #endif
 
-extension View {
-  @ViewBuilder func imagePresentation<Content: View>(
-    _ request: Binding<ImageViewerRequest?>, fullWindow: Bool = false, @ViewBuilder content: @escaping (ImageViewerRequest) -> Content
-  ) -> some View {
-    #if os(macOS)
-      background {
-        if let image = request.wrappedValue {
-          MediaOverlay(requestID: image.id, fullWindow: fullWindow, overlay: content(image)).frame(width: 0, height: 0)
+@MainActor final class ImagePresentation: NSObject {
+  private var content: PlatformView?
+  func confirm(_ text: String) { (content as? ViewerHost)?.confirm(text) }
+
+  #if os(macOS)
+    private var panel: ViewerPanel?
+    private var token: PresentationToken?
+    private weak var parent: NSWindow?
+
+    func show(_ request: ImageViewerRequest, actions: ViewerActions, in window: NSWindow) {
+      close()
+      guard let root = window.contentView else { return }
+      let view: NSView
+      #if TASKS
+        if let board = request.board, let apply = actions.apply {
+          view = PencilSheet(board: board, save: { apply($0, 1280, 720) }, cancel: actions.close)
+        } else { view = ViewerHost(request, actions: actions) }
+      #else
+        view = ViewerHost(request, actions: actions)
+      #endif
+      parent = window
+      content = view
+      token = window.interaction.begin(view)
+      if actions.apply == nil {
+        view.frame = root.bounds
+        view.autoresizingMask = [.width, .height]
+        root.addSubview(view, positioned: .above, relativeTo: nil)
+      } else {
+        let panel = ViewerPanel(contentRect: window.contentLayoutRect, styleMask: [.borderless],
+          backing: .buffered, defer: false)
+        panel.cancel = { [weak view] in
+          if let viewer = view as? ViewerHost { viewer.dismiss() } else { actions.close() }
         }
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.hasShadow = false
+        panel.contentView = view
+        self.panel = panel
+        fitParent()
+        window.addChildWindow(panel, ordered: .above)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(view)
+        NotificationCenter.default.addObserver(self, selector: #selector(fitParent),
+          name: NSWindow.didResizeNotification, object: window)
       }
+      if let token { window.interaction.didPresent(token) }
+    }
+    @objc private func fitParent() {
+      guard let parent else { return }
+      panel?.setFrame(parent.convertToScreen(parent.contentLayoutRect), display: true)
+    }
+  #else
+    private weak var previousFocus: UIView?
+    private func focused(in view: UIView) -> UIView? {
+      if view.isFirstResponder { return view }
+      for child in view.subviews {
+        if let current = focused(in: child) { return current }
+      }
+      return nil
+    }
+    func show(_ request: ImageViewerRequest, actions: ViewerActions, in window: UIWindow) {
+      close()
+      let view = ViewerHost(request, actions: actions)
+      view.frame = window.bounds
+      view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      previousFocus = focused(in: window)
+      window.addSubview(view)
+      view.becomeFirstResponder()
+      content = view
+      UIAccessibility.post(notification: .screenChanged, argument: view)
+    }
+  #endif
+
+  func close() {
+    guard let content else { return }
+    #if os(macOS)
+      if let token { parent?.interaction.beginDismissal(token) }
+      if let panel {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: nil)
+        parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+        panel.contentView = nil
+        self.panel = nil
+        parent?.makeKey()
+      } else { content.removeFromSuperview() }
+      if let token { parent?.interaction.didDismiss(token) }
+      token = nil
+      parent = nil
     #else
-      fullScreenCover(item: request) { image in
-        content(image).presentationBackground(.clear)
-      }.transaction(value: request.wrappedValue?.id) { transaction in
-        transaction.disablesAnimations = true
-      }
+      let restore = content.isFirstResponder
+      content.removeFromSuperview()
+      if restore && previousFocus?.window != nil { previousFocus?.becomeFirstResponder() }
+      previousFocus = nil
+      UIAccessibility.post(notification: .screenChanged, argument: nil)
     #endif
+    self.content = nil
   }
 }

@@ -20,7 +20,7 @@ import Foundation
     func attach<T: Entity>(_ library: Library<T>) throws {
       let row = library.items[0]
       let target = try library.stageFile(asset, for: row.id)
-      library.binding(row, \.body).wrappedValue += "\n[사진.jpg](" + target + ")"
+      library.replacePlainText((library.item(row.id) ?? row).body + "\n[사진.jpg](" + target + ")", for: row.id)
     }
     func checkAsset<T: Entity>(_ library: Library<T>) throws {
       let row = library.items[0]
@@ -69,7 +69,7 @@ import Foundation
           side == "A"
           ? "Start\n" + content.replacingOccurrences(of: "2. last", with: "2. inserted\n3. last")
           : content.replacingOccurrences(of: "☐ test", with: "☑ test") + "\n끝"
-        library.binding(row, \.body).wrappedValue = text + fileLine
+        library.replacePlainText(text + fileLine, for: row.id)
       }
       edit(notes)
       edit(tasks)
@@ -86,11 +86,11 @@ import Foundation
       try checkAsset(tasks)
       try checkAsset(journal)
       if side == "A" {
-        notes.binding(notes.items[0], \.folder).wrappedValue = "Design"
-        tasks.binding(tasks.items[0], \.project).wrappedValue = "Haru"
-        journal.binding(journal.items[0], \.trashed).wrappedValue = true
+        notes.update(notes.items[0].id) { $0.folder = "Design" }
+        tasks.update(tasks.items[0].id) { $0.project = "Haru" }
+        journal.update(journal.items[0].id) { $0.trashed = true }
       } else {
-        notes.binding(notes.items[0], \.pinned).wrappedValue = true
+        notes.update(notes.items[0].id) { $0.pinned = true }
         tasks.flushDocumentWrites()
         let preview = try TaskAccess.previews(for: notes.items[0].ref).rows![0]
         try TaskAccess.toggle(preview, from: notes.items[0].ref, day: nil)

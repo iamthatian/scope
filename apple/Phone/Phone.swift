@@ -176,6 +176,7 @@ struct PhoneNavigation: View {
 }
 
 struct PhoneHome: View {
+  @ViewState private var windowSource = PhoneWindowSource()
   @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -245,57 +246,41 @@ struct PhoneHome: View {
     var rows: [Item] = []
     var tail: [Item] = []
     var gallery = false
-    if showHeading {
-      top.append(Item(.heading) {
-        CompactHeading(w: w, title: title)
-          .onAppear { headingVisible = true }
-          .onDisappear { headingVisible = false }
-      })
-    }
+    if showHeading { top.append(Item(.heading(title))) }
     #if !TASKS
       if w.filter.advanced || w.tagFilter != nil || w.filter.rule != nil || w.filter.grouping != nil
         || w.filter.sort != nil
       {
-        top.append(Item(.filters) { ActiveFilters(w: w) })
+        let labels = w.activeFilterLabels
+        if !labels.isEmpty { top.append(Item(.filters(labels.joined(separator: " · ")))) }
       }
-    #endif
-    #if TASKS
+    #else
       if let list = w.currentProject, renameTarget == .title(list.id) {
-        top.append(Item(.titleEditor) {
-          ListRenameField(w: w, list: list, target: .title(list.id), selection: $renameTarget)
-            .font(.largeTitle.bold())
-        })
+        top.append(Item(.rename(list) {
+          if renameTarget == .title(list.id) { renameTarget = nil }
+        }))
       }
-      if w.currentProject != nil && w.scope != .trash && !w.isHistory {
-        top.append(Item(.controls) {
-          HStack(spacing: 8) {
-            Spacer()
-            if let project = w.currentProject {
-              ProjectEllipsisButton(
-                w: w,
-                group: project,
-                onNewTask: { target in
-                  w.browse(.all, group: target.id)
-                  w.openComposer()
-                },
-                onNewChildList: { target in
-                  newListParentID = target.id
-                  showNewListSheet = true
-                },
-                onRename: { renameTarget = .title($0.id) },
-                onAppearance: { appearanceList = $0 },
-                onMove: { movingList = $0 },
-                onDelete: { target in
-                  if !w.catalog.listChildren(of: target.id).isEmpty {
-                    deletingParentList = target
-                  } else {
-                    _ = w.deleteProject(target)
-                  }
-                }
-              )
+      if let project = w.currentProject, w.scope != .trash && !w.isHistory {
+        top.append(Item(.project(project) { action in
+          switch action {
+          case .rename: renameTarget = .title(project.id)
+          case .newTask:
+            w.browse(.all, group: project.id)
+            w.openComposer()
+          case .sublist:
+            newListParentID = project.id
+            showNewListSheet = true
+          case .appearance: appearanceList = project
+          case .move: movingList = project
+          case .settings: w.listSettingsTarget = project
+          case .delete:
+            if !w.catalog.listChildren(of: project.id).isEmpty {
+              deletingParentList = project
+            } else {
+              _ = w.deleteProject(project)
             }
           }
-        })
+        }))
       }
     #endif
     #if TASKS
@@ -305,25 +290,7 @@ struct PhoneHome: View {
       let noHabits = true
     #endif
     if noHabits && w.visible.isEmpty && !w.hasMoreSearch && !w.searchLoading {
-      top.append(Item(.empty) {
-        ContentUnavailableView {
-          Label(emptyTitle, systemImage: symbol)
-        } description: {
-          #if TASKS
-            if w.hasActiveFilter { Text("No tasks match the current filters.") }
-          #else
-            EmptyView()
-          #endif
-        } actions: {
-          if canClearFilters {
-            HaruButton("Clear filters") { w.clearViewFilters() }
-          } else if w.scope == .trash {
-            HaruButton(verbatim: "Back to " + (w.kind == .journal ? "entries" : w.kind.rawValue.lowercased())) {
-              w.browse()
-            }
-          }
-        }
-      })
+      top.append(Item(.empty(emptyTitle, symbol, canClearFilters)))
     }
     #if TASKS
       let grouped = w.listSections(with: habits)
@@ -379,41 +346,11 @@ struct PhoneHome: View {
           extending = false
         } else { w.toggleSelection(id, in: w.visible) }
       },
-      menu: { row, presented in
-        AnyView(HaruActionList(close: { presented.wrappedValue = false }) { rowActions(row) })
+      headingVisibility: { visible in
+        if headingVisible != visible { headingVisible = visible }
       })
     .ignoresSafeArea(.container, edges: .vertical)
-  }
-
-  @ViewBuilder private func rowActions(_ row: Row) -> some View {
-    let isSelected = w.selection.contains(row.id)
-    if w.selecting {
-      HaruButton("Select through here", systemImage: "arrow.up.and.down") {
-        w.selectRange(to: row.id, in: w.visible)
-      }
-      HaruButton(isSelected ? "Deselect" : "Select", systemImage: "checkmark.square") {
-        w.toggleSelection(row.id, in: w.visible)
-      }
-    } else if !row.trashed {
-      #if TASKS
-        HaruButton(
-          row.completed != nil || row.canceled != nil ? "Reopen" : "Complete",
-          systemImage: row.completed != nil || row.canceled != nil
-            ? "arrow.uturn.backward.circle" : "checkmark.circle"
-        ) { w.toggle(row) }
-        HaruActionGroup("Change status", systemImage: "circle.dashed") {
-          ForEach(w.availableStages(for: row)) { option in
-            HaruButton(verbatim: option.name) { w.change([row], "stage", .stage(option)) }
-          }
-        }
-        Divider()
-      #endif
-      HaruButton("Select", systemImage: "checkmark.square") {
-        w.toggleSelection(row.id, in: w.visible)
-      }
-      Divider()
-      HaruButton("Move to Trash", systemImage: "trash", role: .destructive) { w.trash(row) }
-    }
+    .onDisappear { headingVisible = false }
   }
 
   @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
@@ -587,7 +524,7 @@ struct PhoneHome: View {
 
   private var collection: some View {
     #if TASKS
-      PhoneWorkspace(w: w, path: $path, habitID: habitDestination(calendar: false), habitPage: habitPage) {
+      PhoneWorkspace(w: w, path: $path, habitID: habitDestination(calendar: false)) {
         collectionBody
       }
     #else
@@ -595,13 +532,6 @@ struct PhoneHome: View {
     #endif
   }
 
-  #if TASKS
-    private func habitPage(_ id: String) -> AnyView {
-      AnyView(Group {
-        if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
-      })
-    }
-  #endif
 
   private var collectionBody: some View {
       Group {
@@ -850,7 +780,7 @@ struct PhoneHome: View {
         if tab == .upcoming { collection }
       })
       pages.append(.init(.calendar, String(localized: "Calendar"), "calendar") {
-        PhoneWorkspace(w: w, path: .constant([]), habitID: habitDestination(calendar: true), habitPage: habitPage) {
+        PhoneWorkspace(w: w, path: .constant([]), habitID: habitDestination(calendar: true)) {
           CalendarPanel(w: w, calendar: calendar)
         }
       })
@@ -1173,6 +1103,7 @@ struct PhoneHome: View {
         if let id = w.selected, id != path.last { path.append(id) }
       #endif
     }
+    .environment(\.phoneWindowSource, windowSource)
     .environment(w.feedback)
     .haruFeedbackHost(w.feedback, bottomOffset: w.selecting ? 64 : 8)
     .onChange(of: session.problem) { _, problem in

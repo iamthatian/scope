@@ -1693,11 +1693,11 @@ struct TaskRowLayoutSnapshot: Equatable {
         if let id = reason?.predecessor { link(id) }
       case .waiting:
         actions.append(BoardAction(String(localized: "Clear waiting"), "hourglass") {
-          w.binding(row, \.waiting).wrappedValue = nil
+          w.update(row.id) { $0.waiting = nil }
         })
       case .someday:
         actions.append(BoardAction(String(localized: "Clear Someday"), "circle.dashed") {
-          w.binding(row, \.someday).wrappedValue = nil
+          w.update(row.id) { $0.someday = nil }
         })
       }
       let header = condition == .deferred ? String(localized: "Complete this task first") : condition.title
@@ -1841,7 +1841,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     guard let w = model, let row = slot, w.editingRowID == row.id else { return }
     w.editingRowID = nil
     if w.highlighted == row.id { w.highlighted = nil }
-    if commit, !value.isEmpty, value != row.title { w.binding(row, \.title).wrappedValue = value }
+    if commit, !value.isEmpty, value != row.title { w.update(row.id) { $0.title = value } }
     state = TaskCellState(w, row)
     rebuild()
   }

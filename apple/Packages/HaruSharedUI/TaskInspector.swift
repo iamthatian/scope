@@ -509,8 +509,8 @@
             HaruDurationField(
               label: "Duration", minutes: row.estimate, placeholder: String(localized: "Set duration"),
               presets: [15, 30, 45, 60, 90, 120], popoverID: "task-duration-\(row.id)",
-              onClear: { w.binding(row, \.estimate).wrappedValue = nil },
-              onCommit: { w.binding(row, \.estimate).wrappedValue = $0 }
+              onClear: { w.update(row.id) { $0.estimate = nil } },
+              onCommit: { minutes in w.update(row.id) { $0.estimate = minutes } }
             )
             TaskFocusStart(w: w, row: row)
           }
@@ -592,7 +592,7 @@
           Text(verbatim: detail).font(.callout).foregroundStyle(.secondary)
         }
         if row.someday == true {
-          HaruButton("Clear Someday") { w.binding(row, \.someday).wrappedValue = nil }
+          HaruButton("Clear Someday") { w.update(row.id) { $0.someday = nil } }
         }
         // Optional configured properties
         if hasOptionalProperties {
@@ -605,7 +605,7 @@
                     .foregroundStyle(HaruColors.statusWaiting)
                   Spacer()
                   HaruButton("Clear") {
-                    w.binding(row, \.waiting).wrappedValue = nil
+                    w.update(row.id) { $0.waiting = nil }
                   }
                   .buttonStyle(.plain)
                   .font(.caption)
@@ -627,7 +627,7 @@
                   options: effortOptions,
                   popoverID: "task-effort-\(row.id)"
                 ) { chosen in
-                  w.binding(row, \.effort).wrappedValue = chosen == 0 ? nil : chosen
+                  w.update(row.id) { $0.effort = chosen == 0 ? nil : chosen }
                 }
               }
             }
@@ -667,14 +667,14 @@
                     searchable: milestoneOptions.count > 6,
                     popoverID: "task-milestone-\(row.id)"
                   ) { next in
-                    w.binding(row, \.milestoneID).wrappedValue = next
-                    if next == nil {
-                      w.binding(row, \.milestone).wrappedValue = nil
+                    w.update(row.id) {
+                      $0.milestoneID = next
+                      if next == nil { $0.milestone = nil }
                     }
                   }
                 } else {
                   HaruButton("Remove milestone") {
-                    w.binding(row, \.milestone).wrappedValue = nil
+                    w.update(row.id) { $0.milestone = nil }
                   }
                   .buttonStyle(.plain)
                   .font(.callout)
@@ -739,7 +739,7 @@
                 case .effort:
                   ForEach(effortScale, id: \.self) { value in
                     InspectorAction(title: String(localized: "\(value) pt"), symbol: "chart.bar") {
-                      w.binding(row, \.effort).wrappedValue = value
+                      w.update(row.id) { $0.effort = value }
                       pendingPropertyChoice = nil
                       showAddProperty = false
                     }
@@ -747,7 +747,7 @@
                 case .milestone:
                   ForEach(projectMilestones) { milestone in
                     InspectorAction(title: milestone.name, symbol: "diamond") {
-                      w.binding(row, \.milestoneID).wrappedValue = milestone.id
+                      w.update(row.id) { $0.milestoneID = milestone.id }
                       pendingPropertyChoice = nil
                       showAddProperty = false
                     }
@@ -772,13 +772,13 @@
                 }
                 if row.someday != true {
                   InspectorAction(title: String(localized: "Someday"), symbol: "circle.dashed") {
-                    w.binding(row, \.someday).wrappedValue = true
+                    w.update(row.id) { $0.someday = true }
                     showAddProperty = false
                   }
                 }
                 if row.waiting != true {
                   InspectorAction(title: String(localized: "Waiting"), symbol: "hourglass") {
-                    w.binding(row, \.waiting).wrappedValue = true
+                    w.update(row.id) { $0.waiting = true }
                     showAddProperty = false
                   }
                   .haruTooltip(String(localized: "Mark task as waiting"))
@@ -888,25 +888,20 @@
     }
 
     private var reminderPopover: some View {
-      let reminderBinding = w.binding(row, \.reminder)
-      let alertsBinding = w.binding(row, \.alertMinutes)
-      let snoozeBinding = w.binding(row, \.snoozedUntil)
-      return VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 12) {
         if let current = row.reminder {
           HaruDatePicker(
             label: "Reminder",
-            date: reminderBinding.wrappedValue ?? current,
+            date: (w.item(row.id) ?? row).reminder ?? current,
             includeTime: true,
             variant: .subtle,
             scale: .compact,
             popoverID: "task-reminder-date-\(row.id)",
             onClear: {
-              reminderBinding.wrappedValue = nil
-              alertsBinding.wrappedValue = nil
-              snoozeBinding.wrappedValue = nil
+              clearReminder()
             },
             onSelect: { next in
-              reminderBinding.wrappedValue = next
+              w.update(row.id) { $0.reminder = next }
             }
           )
 
@@ -929,17 +924,19 @@
               popoverID: "task-early-alerts-\(row.id)",
               allowNesting: true,
               onToggle: { minutes in
-                var values = Set(alertsBinding.wrappedValue ?? [])
-                if values.contains(minutes) { values.remove(minutes) } else { values.insert(minutes) }
-                alertsBinding.wrappedValue = values.isEmpty ? nil : values.sorted()
+                w.update(row.id) {
+                  var values = Set($0.alertMinutes ?? [])
+                  if values.contains(minutes) { values.remove(minutes) } else { values.insert(minutes) }
+                  $0.alertMinutes = values.isEmpty ? nil : values.sorted()
+                }
               },
-              onClear: { alertsBinding.wrappedValue = nil }
+              onClear: { w.update(row.id) { $0.alertMinutes = nil } }
             )
           }
 
           if let until = row.snoozedUntil, until > Date() {
             HaruButton("Cancel snooze (\(until.formatted(date: .omitted, time: .shortened)))") {
-              snoozeBinding.wrappedValue = nil
+              w.update(row.id) { $0.snoozedUntil = nil }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -948,9 +945,7 @@
           Divider()
           HStack {
             HaruButton("Clear reminder", role: .destructive) {
-              reminderBinding.wrappedValue = nil
-              alertsBinding.wrappedValue = nil
-              snoozeBinding.wrappedValue = nil
+              clearReminder()
               showReminderPicker = false
             }
             .buttonStyle(.plain)
@@ -984,10 +979,18 @@
       .frame(minWidth: 220)
     }
 
+    private func clearReminder() {
+      w.update(row.id) {
+        $0.reminder = nil
+        $0.alertMinutes = nil
+        $0.snoozedUntil = nil
+      }
+    }
+
     private func setNewReminder(_ date: Date, keepOpen: Bool = false) {
-      w.binding(row, \.reminder).wrappedValue = date
-      if defaultEarlyAlert > 0 && row.alertMinutes == nil {
-        w.binding(row, \.alertMinutes).wrappedValue = [defaultEarlyAlert]
+      w.update(row.id) {
+        $0.reminder = date
+        if defaultEarlyAlert > 0 && $0.alertMinutes == nil { $0.alertMinutes = [defaultEarlyAlert] }
       }
       if !keepOpen { showReminderPicker = false }
     }
@@ -999,7 +1002,7 @@
           if row.section != nil {
             let clear = String(localized: "Clear")
             NativeChoice(label: clear, title: clear, symbol: "xmark", tint: HaruColors.validationError, action: {
-              w.binding(row, \.section).wrappedValue = nil
+              w.update(row.id) { $0.section = nil }
               showSectionEditor = false
             })
           }
@@ -1014,7 +1017,7 @@
 
     private func commitSection() {
       let trimmed = sectionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-      w.binding(row, \.section).wrappedValue = trimmed.isEmpty ? nil : trimmed
+      w.update(row.id) { $0.section = trimmed.isEmpty ? nil : trimmed }
       showSectionEditor = false
     }
 

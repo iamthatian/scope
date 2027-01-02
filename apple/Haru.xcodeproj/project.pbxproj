@@ -33,9 +33,6 @@
 		AC0000000000000000000041 /* Share/Share.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000000 /* Share/Share.swift */; };
 		AC0000000000000000000042 /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
 		AC0000000000000000000043 /* HaruJournalCaptureShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AC000000000000000000003D /* HaruJournalCaptureShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		AC000000000000000000FF01 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
-		AC000000000000000000FF02 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
-		AC000000000000000000FF03 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
 		AD0000000000000000000019 /* Widgets/CaptureWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000000 /* Widgets/CaptureWidget.swift */; };
 		AD000000000000000000001A /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */; };
 		AD000000000000000000001B /* HaruNotesCaptureWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000015 /* HaruNotesCaptureWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -188,7 +185,6 @@
 		AC0000000000000000000015 /* HaruNotesCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC0000000000000000000029 /* HaruTasksCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruTasksCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC000000000000000000003D /* HaruJournalCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruJournalCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruSharedUI/HaruKeyboardFocus.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000000 /* Widgets/CaptureWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Widgets/CaptureWidget.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/OpenCaptureIntent.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000015 /* HaruNotesCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -259,7 +255,6 @@
 				CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */,
 				CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */,
 				AC0000000000000000000000 /* Share/Share.swift */,
-				AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */,
 				AD0000000000000000000000 /* Widgets/CaptureWidget.swift */,
 				000000000000000000000019 /* Apps/Tasks */,
 				000000000000000000000023 /* Apps/Notes */,
@@ -773,7 +768,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC0000000000000000000019 /* Share/Share.swift in Sources */,
-				AC000000000000000000FF01 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC000000000000000000001A /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -783,7 +777,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC000000000000000000002D /* Share/Share.swift in Sources */,
-				AC000000000000000000FF02 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC000000000000000000002E /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -793,7 +786,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC0000000000000000000041 /* Share/Share.swift in Sources */,
-				AC000000000000000000FF03 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC0000000000000000000042 /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

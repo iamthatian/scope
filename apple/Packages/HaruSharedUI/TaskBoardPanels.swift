@@ -1,6 +1,5 @@
 #if TASKS && os(macOS)
 import AppKit
-import SwiftUI
 
 final class BoardFlipped: NSView {
   override var isFlipped: Bool { true }
@@ -100,7 +99,7 @@ final class BoardPanelSurface: NSView {
   }
   override func updateLayer() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      layer?.backgroundColor = NSColor(HaruColors.surfacePopover).cgColor
+      layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
     }
   }
   override func viewDidChangeEffectiveAppearance() {
@@ -121,7 +120,7 @@ final class BoardPanelSurface: NSView {
   return surface
 }
 
-private final class BoardMenuItem: NSButton {
+final class BoardMenuItem: NSButton {
   var click: () -> Void = {}
   var onHover: (() -> Void)?
   var keyboardHighlighted = false {
@@ -173,7 +172,7 @@ private final class BoardMenuItem: NSButton {
     onHover?()
   }
   override func draw(_ dirtyRect: NSRect) {
-    layer?.backgroundColor = keyboardHighlighted ? NSColor(HaruColors.surfaceHover).cgColor : nil
+    layer?.backgroundColor = keyboardHighlighted ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : nil
     let enabled = isEnabled
     let inset = HaruMetrics.Menu.rowInset
     let side = HaruMetrics.Menu.iconSize
@@ -185,7 +184,7 @@ private final class BoardMenuItem: NSButton {
         respectFlipped: true, hints: nil)
       x += HaruMetrics.Menu.iconColumn
     } else if let symbolName {
-      let tint = symbolTint ?? NSColor(HaruColors.textPrimary)
+      let tint = symbolTint ?? NSColor.labelColor
       let config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
         .applying(.init(paletteColors: [tint]))
       if let symbolImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
@@ -206,7 +205,7 @@ private final class BoardMenuItem: NSButton {
     paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
       .font: font ?? NSFont.systemFont(ofSize: HaruMetrics.Menu.textSize),
-      .foregroundColor: enabled ? NSColor(HaruColors.textPrimary) : NSColor(HaruColors.textPrimary).withAlphaComponent(0.42),
+      .foregroundColor: enabled ? NSColor.labelColor : NSColor.labelColor.withAlphaComponent(0.42),
       .paragraphStyle: paragraph,
     ]
     let textHeight = ceil((title as NSString).size(withAttributes: attrs).height)
@@ -218,7 +217,7 @@ private final class BoardMenuItem: NSButton {
       let arrow = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
         .withSymbolConfiguration(
           NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            .applying(.init(paletteColors: [NSColor(HaruColors.textSecondary)]))
+            .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
         ) {
       let size = arrow.size
       arrow.draw(
@@ -229,7 +228,7 @@ private final class BoardMenuItem: NSButton {
     } else if showsSelection,
       let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: HaruMetrics.Menu.accessorySize, weight: .semibold)
-          .applying(.init(paletteColors: [NSColor(Kind.tasks.tint)]))) {
+          .applying(.init(paletteColors: [HaruColors.nativeAccent]))) {
       let size = check.size
       check.draw(
         in: CGRect(x: rtl ? inset + (side - size.width) / 2 : bounds.width - inset - (side + size.width) / 2, y: (bounds.height - size.height) / 2,
@@ -240,7 +239,7 @@ private final class BoardMenuItem: NSButton {
   }
 }
 
-/// Search field styled like SwiftUI `HaruSearchField` inside AppKit menus.
+/// Search field for AppKit menus.
 final class BoardSearchField: NSView, NSTextFieldDelegate {
   let field = NSTextField()
   private let icon = NSImageView()
@@ -252,6 +251,7 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
   }
   var onChange: ((String) -> Void)?
   var onSubmit: (() -> Void)?
+  var onCancel: (() -> Void)?
   var onKey: ((NSEvent) -> Bool)?
 
   override var isFlipped: Bool { true }
@@ -260,7 +260,7 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
     wantsLayer = true
     icon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
-    icon.contentTintColor = NSColor(HaruColors.textTertiary)
+    icon.contentTintColor = NSColor.tertiaryLabelColor
     addSubview(icon)
     field.isBordered = false
     field.drawsBackground = false
@@ -292,6 +292,10 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
   }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
     guard !textView.hasMarkedText() else { return false }
+    if commandSelector == #selector(NSResponder.cancelOperation(_:)), let onCancel {
+      if NSApp.currentEvent?.isARepeat != true { onCancel() }
+      return true
+    }
     if let event = NSApp.currentEvent, event.type == .keyDown,
       [53, 125, 126].contains(event.keyCode) {
       return onKey?(event) ?? false
@@ -368,9 +372,9 @@ final class HaruBoardPopup: NSView {
 
   override func draw(_ dirtyRect: NSRect) {
     let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-    NSColor(hovered || panel != nil ? HaruColors.surfaceHover : HaruColors.surfaceInput).setFill()
+    NSColor.labelColor.withAlphaComponent(hovered || panel != nil ? 0.08 : 0.04).setFill()
     path.fill()
-    NSColor(window?.firstResponder === self ? HaruColors.focusRing(accent: Kind.tasks.tint) : HaruColors.borderSubtle)
+    (window?.firstResponder === self ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor)
       .setStroke()
     path.lineWidth = hovered || panel != nil ? 1 : 0.75
     path.stroke()
@@ -382,7 +386,7 @@ final class HaruBoardPopup: NSView {
     paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
       .font: NSFont.systemFont(ofSize: 13),
-      .foregroundColor: NSColor(HaruColors.textPrimary),
+      .foregroundColor: NSColor.labelColor,
       .paragraphStyle: paragraph,
     ]
     let value = accessibilitySelected
@@ -394,7 +398,7 @@ final class HaruBoardPopup: NSView {
     if let raw = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil),
       let chevron = raw.withSymbolConfiguration(
         NSImage.SymbolConfiguration(pointSize: chevronSize, weight: .semibold)
-          .applying(.init(paletteColors: [NSColor(HaruColors.textSecondary)]))
+          .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
           .applying(.preferringMonochrome())) {
       let size = chevron.size
       chevron.draw(
@@ -459,7 +463,7 @@ final class HaruBoardPopup: NSView {
   private let headerLabel = NSTextField(labelWithString: "")
   private let footerSeparator = NSBox()
   private let footerLabel = NSTextField(labelWithString: "↑ ↓ Navigate   ↵ Apply   Esc Close")
-  private var dateController: NSHostingController<AnyView>?
+  private var dateController: BoardDateController?
   private var actions: [BoardAction] = []
   private var visibleItems: [BoardAction] = []
   private var itemButtons: [BoardMenuItem] = []
@@ -569,18 +573,7 @@ final class HaruBoardPopup: NSView {
   init(date: TaskDate?, apply: @escaping (TaskDate?) -> Void) {
     dateSelected = apply
     super.init()
-    root.wantsLayer = true
-    root.layerContentsRedrawPolicy = .onSetNeedsDisplay
-    root.needsDisplay = true
-    width = 310
-    let picker = TaskDateEditor(date) { [weak self] picked in self?.finish(picked) }
-    .background(HaruColors.surfacePopover)
-    .environment(\.haruAccent, Kind.tasks.tint)
-    .tint(Kind.tasks.tint)
-    .haruTooltipHost()
-    let controller = NSHostingController(rootView: AnyView(picker))
-    controller.sizingOptions = [.preferredContentSize]
-    dateController = controller
+    dateController = BoardDateController(date) { [weak self] picked in self?.finish(picked) }
   }
 
   private func finish(_ date: TaskDate?) {
@@ -601,7 +594,7 @@ final class HaruBoardPopup: NSView {
       let prompt = creationFailed ? String(localized: "Couldn’t assign label. Try again.") : String(localized: "Choose color for “\(name)”")
       items.append(BoardAction(prompt, enabled: false))
       items += TagColor.quick.map { color in
-        BoardAction(color.label, "circle.fill", symbolTint: boardColor(color.swiftUIColor)) { [weak self] in
+        BoardAction(color.label, "circle.fill", symbolTint: color.paletteColor.nativeColor) { [weak self] in
           guard let self else { return }
           if self.createLabel?(.init(name: name, colorID: color.id)) == true {
             self.returnToLabels(created: true)
@@ -803,8 +796,7 @@ final class HaruBoardPopup: NSView {
     if let dateController {
       dateController.view.appearance = view.effectiveAppearance
       popup.contentViewController = dateController
-      popup.contentSize = dateController.sizeThatFits(
-        in: CGSize(width: HaruCalendarMetrics.popoverWidth, height: 10_000))
+      popup.contentSize = dateController.view.frame.size
     } else {
       let controller = NSViewController()
       controller.view = root
@@ -838,6 +830,198 @@ final class HaruBoardPopup: NSView {
     let done = closed
     closed = nil
     done?()
+  }
+}
+
+private final class BoardDateController: NSViewController {
+  private var draft: TaskDateDraft
+  private let commit: (TaskDate?) -> Void
+  private let root = BoardPanelSurface()
+  private let query = BoardSearchField()
+  private let grid = CalendarButtons.Grid(frame: .zero)
+  private let month = NSDatePicker()
+  private let first = NSDatePicker()
+  private let last = NSDatePicker()
+  private let status = NSTextField(labelWithString: "")
+  private lazy var preview = BoardButton("") { [weak self] in self?.submit() }
+  private lazy var apply = NSButton(title: "Apply", target: self, action: #selector(submit))
+  private lazy var timed = NSButton(checkboxWithTitle: "Include time", target: self, action: #selector(toggleTime))
+
+  init(_ date: TaskDate?, commit: @escaping (TaskDate?) -> Void) {
+    draft = TaskDateDraft(date)
+    self.commit = commit
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func loadView() {
+    view = root
+    root.wantsLayer = true
+    let mode = NSSegmentedControl(labels: ["Date", "Range"], trackingMode: .selectOne,
+      target: self, action: #selector(changeDateMode))
+    mode.frame = CGRect(x: 10, y: 10, width: 290, height: 28)
+    mode.selectedSegment = draft.range ? 1 : 0
+    root.addSubview(mode)
+    query.placeholder = "Type a date…"
+    query.frame = CGRect(x: 12, y: 42, width: 286, height: 26)
+    query.onSubmit = { [weak self] in self?.submit() }
+    query.onChange = { [weak self] _ in self?.updateStatus() }
+    query.onKey = { [weak self] event in self?.navigate(event) ?? false }
+    root.onKeyDown = query.onKey
+    root.addSubview(query)
+    preview.frame = CGRect(x: 12, y: 68, width: 286, height: 22)
+    root.addSubview(preview)
+    month.datePickerElements = .yearMonth
+    month.datePickerStyle = .textFieldAndStepper
+    month.setAccessibilityLabel("Month and year")
+    month.target = self
+    month.action = #selector(changeMonth)
+    month.frame = CGRect(x: 12, y: 94, width: 132, height: 26)
+    root.addSubview(month)
+    let today = BoardButton("Today") { [weak self] in
+      self?.draft.selection.jumpToToday()
+      self?.updateGrid()
+    }
+    today.frame = CGRect(x: 166, y: 94, width: 58, height: 26)
+    root.addSubview(today)
+    for delta in [-1, 1] {
+      let button = BoardButton("", symbol: delta < 0 ? "chevron.left" : "chevron.right") { [weak self] in
+        self?.draft.selection.stepMonth(by: delta)
+        self?.draft.selection.focusedDate = nil
+        self?.updateGrid()
+      }
+      button.setAccessibilityLabel(delta < 0 ? "Previous month" : "Next month")
+      button.frame = CGRect(x: delta < 0 ? 234 : 268, y: 94, width: 30, height: 26)
+      root.addSubview(button)
+    }
+    root.addSubview(grid)
+    timed.state = draft.timed ? .on : .off
+    root.addSubview(timed)
+    for clock in [first, last] {
+      clock.datePickerElements = .hourMinute
+      clock.datePickerStyle = .textFieldAndStepper
+      clock.setAccessibilityLabel(clock === first ? "Start time" : "End time")
+      clock.target = self
+      clock.action = #selector(timeChanged)
+      root.addSubview(clock)
+    }
+    status.font = .systemFont(ofSize: 11)
+    status.textColor = .secondaryLabelColor
+    root.addSubview(status)
+    let clear = BoardButton("Clear") { [weak self] in self?.commit(nil) }
+    root.addSubview(clear)
+    apply.keyEquivalent = "\r"
+    root.addSubview(apply)
+    updateGrid()
+    let y = grid.frame.maxY + 8
+    timed.frame = CGRect(x: 12, y: y, width: 115, height: 26)
+    first.frame = CGRect(x: 129, y: y, width: 83, height: 26)
+    last.frame = CGRect(x: 215, y: y, width: 83, height: 26)
+    status.frame = CGRect(x: 12, y: y + 30, width: 286, height: 18)
+    clear.frame = CGRect(x: 12, y: y + 50, width: 68, height: 28)
+    apply.frame = CGRect(x: 210, y: y + 50, width: 90, height: 28)
+    root.setFrameSize(CGSize(width: 310, height: y + 90))
+  }
+
+  override func viewDidAppear() {
+    super.viewDidAppear()
+    query.focus()
+  }
+
+  @objc private func changeDateMode(_ mode: NSSegmentedControl) {
+    draft.range = mode.selectedSegment == 1
+    draft.pending = nil
+    draft.highlight()
+    updateGrid()
+  }
+
+  @objc private func toggleTime() {
+    draft.timed = timed.state == .on
+    updateStatus()
+  }
+
+  @objc private func timeChanged(_ sender: NSDatePicker) {
+    if sender === first { draft.first = sender.dateValue } else { draft.last = sender.dateValue }
+    updateStatus()
+  }
+
+  @objc private func changeMonth() {
+    draft.selection.visibleMonth = month.dateValue
+    draft.selection.focusedDate = nil
+    updateGrid()
+  }
+
+  private func navigate(_ event: NSEvent) -> Bool {
+    guard let step = [123: -1, 124: 1, 125: 7, 126: -7][Int(event.keyCode)] else {
+      if [36, 49].contains(event.keyCode), let day = draft.selection.focusedDate { pick(day); return true }
+      return false
+    }
+    draft.selection.moveFocus(byDays: step)
+    root.window?.makeFirstResponder(root)
+    updateGrid()
+    return true
+  }
+
+  private func pick(_ day: Date) {
+    query.field.stringValue = ""
+    draft.pick(day)
+    draft.selection.visibleMonth = CalendarMonth(date: day).date
+    draft.selection.focusedDate = nil
+    updateGrid()
+  }
+
+  private func updateGrid() {
+    let current = CalendarMonth(date: draft.selection.visibleMonth)
+    month.dateValue = current.date
+    let selected = draft.selection.selectedDate
+    let range = draft.selection.selectedRange
+    let items = current.days(fixedWeeks: true).map { day in
+      let edge = day == range?.lowerBound || day == range?.upperBound
+      return CalendarButtons.Item(title: String(Calendar.current.component(.day, from: day)),
+        label: day.formatted(date: .complete, time: .omitted),
+        value: day == range?.lowerBound ? "Range start" : day == range?.upperBound ? "Range end" : "",
+        selected: edge || day == selected, current: Calendar.current.isDateInToday(day),
+        outside: !current.contains(day), focused: day == draft.selection.focusedDate,
+        interior: !edge && range?.contains(day) == true) { [weak self] in self?.pick(day) }
+    }
+    let model = CalendarButtons(columns: 7, height: HaruCalendarMetrics.dayCellHeight,
+      gap: HaruCalendarMetrics.cellSpacing, weekdays: current.orderedVeryShortWeekdaySymbols,
+      names: current.orderedWeekdaySymbols, items: items)
+    grid.frame = CGRect(x: 12, y: 126, width: 286, height: model.total)
+    grid.apply(model, accent: Kind.tasks.tint, fill: Kind.tasks.tint, enabled: true,
+      rightToLeft: root.userInterfaceLayoutDirection == .rightToLeft)
+    first.dateValue = draft.first
+    last.dateValue = draft.last
+    updateStatus()
+  }
+
+  private var parsed: HaruParsedDate? {
+    HaruDateInputParser.parseDetailed(query.field.stringValue, reference: .now, calendar: .current)
+  }
+
+  private func updateStatus() {
+    first.isHidden = !draft.timed
+    last.isHidden = !draft.timed || !draft.range
+    status.stringValue = draft.range ? draft.value?.label
+      ?? (draft.pending == nil ? "End must follow start" : "Select end date") : ""
+    apply.isEnabled = !query.field.stringValue.isEmpty || draft.value != nil
+    preview.title = parsed.map { HaruDateInputParser.displayLabel(for: $0.date, includeTime: true, calendar: .current) } ?? ""
+    preview.isHidden = preview.title.isEmpty
+    preview.setAccessibilityLabel("Apply parsed date " + preview.title)
+  }
+
+  @objc private func submit() {
+    if let day = draft.selection.focusedDate, root.window?.firstResponder === root { pick(day); return }
+    let text = query.field.stringValue
+    if text.isEmpty {
+      if let date = draft.value { commit(date) }
+    } else if let value = InputPlan.read(text, .tasks, "capture", [])?.fields.taskDate {
+      commit(value)
+    } else if let parsed {
+      commit(TaskDate(parsed.date, timed: parsed.hasTime))
+    } else {
+      status.stringValue = "Could not interpret date."
+    }
   }
 }
 #endif

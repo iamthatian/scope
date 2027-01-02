@@ -129,7 +129,6 @@ struct DraftWritingView: View {
           files = projected.1
         }, onAttachFile: { [weak owner] in owner?.pickingFile = true },
         onDraw: { owner.insertBoard() }, draftRuns: media?.runs, library: w, record: nil, presenter: owner.presenter)
-        .focusedValue(\.writingEditor, owner.view)
     }
     .onAppear { [owner, editor, w] in
       owner.presenter.applyDraftCrop = { [weak editor, weak w] id, data, _, _ in

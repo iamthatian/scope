@@ -6,6 +6,7 @@ import AppKit
   @MainActor static func main() {
     _ = NSApplication.shared
     try! checkMigration()
+    checkPencilSheet()
     let box = SketchBoard.Mark(tool: .box, points: [.zero, CGPoint(x: 200, y: 100)], width: 3, color: 0)
     precondition(!box.hit(CGPoint(x: 100, y: 50), tolerance: 7))
     precondition(box.hit(CGPoint(x: 100, y: 2), tolerance: 7))
@@ -110,4 +111,47 @@ import AppKit
   precondition(SketchBoard.read(png("ordinary image")) == nil)
   precondition(SketchBoard.read(png("haru-canvas-v1:" + (try! JSONEncoder().encode(future)).base64EncodedString())) == nil)
   print("PASS shared document, stable legacy IDs, order, assets, pressure and unsupported versions")
+}
+
+@MainActor private func checkPencilSheet() {
+  let original = SketchBoard()
+  var saved: SketchBoard?
+  var cancelled = false
+  let editor = PencilSheet(board: original, save: { saved = SketchBoard.read($0) }, cancel: { cancelled = true })
+  let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: .borderless,
+                        backing: .buffered, defer: false)
+  window.contentView = editor
+  editor.layoutSubtreeIfNeeded()
+  let controls = editor.subviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
+  let buttons = controls.compactMap { $0 as? NSButton }
+  func press(_ name: String) {
+    guard let button = buttons.first(where: { $0.title == name || $0.toolTip == name }), button.isEnabled else {
+      fatalError("Missing enabled control \(name)")
+    }
+    button.performClick(nil)
+  }
+  func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat) -> NSEvent {
+    NSEvent.mouseEvent(with: type, location: editor.convert(CGPoint(x: x, y: y), to: nil),
+      modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+  }
+  editor.mouseDown(with: event(.leftMouseDown, x: 450, y: 300))
+  editor.mouseDragged(with: event(.leftMouseDragged, x: 520, y: 320))
+  editor.mouseUp(with: event(.leftMouseUp, x: 520, y: 320))
+  press(String(localized: "Save"))
+  guard let drawn = saved, drawn.marks.count == 1, let mark = drawn.marks.first else {
+    fatalError("Stroke was not saved")
+  }
+  precondition(mark.tool == .pen && mark.points.count == 2)
+  precondition(mark.points[0] == CGPoint(x: 640, y: 360))
+  precondition(mark.points[1].x > mark.points[0].x && mark.points[1].y > mark.points[0].y)
+  press(String(localized: "Undo"))
+  press(String(localized: "Save"))
+  precondition(saved == original)
+  press(String(localized: "Redo"))
+  press(String(localized: "Save"))
+  precondition(saved == drawn)
+  press(String(localized: "Cancel"))
+  precondition(cancelled)
+  print("PASS native whiteboard input, camera, undo, redo, save and cancel")
 }

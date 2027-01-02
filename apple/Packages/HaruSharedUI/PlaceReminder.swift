@@ -72,7 +72,7 @@
             }
             if row.placeAlert != nil {
               HaruButton("Remove reminder", role: .destructive) {
-                w.binding(row, \.placeAlert).wrappedValue = nil
+                w.update(row.id) { $0.placeAlert = nil }
                 draft.showing = false
               }
             }
@@ -83,9 +83,10 @@
             ToolbarItem(placement: .confirmationAction) {
               HaruButton("Save") {
                 if let pin = draft.pin {
-                  w.binding(row, \.placeAlert).wrappedValue = PlaceAlert(
+                  let alert = PlaceAlert(
                     latitude: pin.latitude, longitude: pin.longitude, radius: draft.radius,
                     leaving: draft.leaving)
+                  w.update(row.id) { $0.placeAlert = alert }
                   draft.showing = false
                 }
               }.disabled(!draft.authorized || draft.pin == nil)

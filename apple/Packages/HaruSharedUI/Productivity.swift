@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+  import UIKit
+#endif
 
 private typealias ProductivityState<T> = SwiftUI.State<T>
 
@@ -147,16 +150,44 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
         counts.append(count)
       }
       return PhoneMatrixViewport(sections: sections, columns: columns, compact: compact,
-        highlighted: hovered, content: { item in
+        highlighted: hovered, content: { item, reused in
           switch item {
           case .header(let index):
-            return AnyView(header(index, visibleCount: counts[index], compact: compact))
+            let header = reused as? PhoneTaskHeader ?? PhoneTaskHeader()
+            header.title.text = headings[index]
+            header.title.font = .preferredFont(forTextStyle: compact ? .subheadline : .headline)
+            let color = UIColor(colors[index])
+            header.title.textColor = compact ? color : .label
+            header.icon.isHidden = compact
+            header.icon.image = UIImage(systemName: "circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9))
+            header.icon.tintColor = color
+            header.count.text = counts[index].formatted()
+            header.subtitle.isHidden = false
+            header.subtitle.text = compact
+              ? ["Important · Due", "Important · Later", "Low priority · Due", "Low priority · Later"][index]
+              : rules[index]
+            header.empty.isHidden = counts[index] != 0
+            header.add.isHidden = !w.canCapture
+            header.add.accessibilityLabel = "Add to " + headings[index]
+            header.addAction = {
+              w.openComposer(TaskCreationContext(origin: .listGroup,
+                projectId: w.group.isEmpty ? nil : w.group, priority: index < 2 ? 2 : 1))
+              if index.isMultiple(of: 2) { w.composer.setTaskDate(TaskDate(.now)) }
+            }
+            return header
           case .task(let id):
-            guard let (index, task) = records[id] else { return AnyView(EmptyView()) }
-            return AnyView(matrixRow(task, in: index, compact: compact, isSuppressed: hidden.contains(id)))
+            guard let (index, task) = records[id] else { return UIView() }
+            let row = reused as? PhoneMatrixRow ?? PhoneMatrixRow()
+            row.menu = { taskActions(task, in: index) }
+            row.dragRows = { dragRows(task) }
+            row.scope = dragScope
+            row.suppressed = hidden.contains(id)
+            row.update(w: w, task: task, compact: compact, open: open)
+            return row
           case .gap:
-            return AnyView(DropInsertionGapView(indentLevel: 0, leadingBase: 0,
-              height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))))
+            let gap = reused as? PhoneTaskGap ?? PhoneTaskGap()
+            gap.height = max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))
+            return gap
           }
         }, hover: { index in
           if let index, hovered == index { return true }
@@ -175,109 +206,23 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
         })
     }
 
-    private func header(_ i: Int, visibleCount: Int, compact: Bool) -> some View {
-      VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          if !compact { Circle().fill(colors[i]).frame(width: 9, height: 9) }
-          Text(headings[i]).font(compact ? .subheadline.bold() : .headline).foregroundStyle(
-            compact ? colors[i] : Color.primary)
-          Text(visibleCount, format: .number).foregroundStyle(.secondary)
-          Spacer()
-          if w.canCapture {
-            Button {
-              let ctx = TaskCreationContext(
-                origin: .listGroup,
-                projectId: w.group.isEmpty ? nil : w.group,
-                priority: i < 2 ? 2 : 1
-              )
-              w.openComposer(ctx)
-              if i.isMultiple(of: 2) {
-                w.composer.setTaskDate(TaskDate(.now))
-              }
-            } label: {
-              Image(systemName: "plus").frame(width: 32, height: 32)
-            }
-            .haruTooltip("Add to " + headings[i]).accessibilityLabel("Add to " + headings[i])
-          }
-        }
-        Text(
-          compact
-            ? [
-              "Important · Due", "Important · Later", "Low priority · Due", "Low priority · Later",
-            ][i]
-            : rules[i]
-        )
-        .font(.caption).foregroundStyle(.secondary)
-        if visibleCount == 0 { Text("No tasks").foregroundStyle(.secondary).padding(.vertical) }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .buttonStyle(.plain)
-    }
-
-    private func matrixRow(_ task: Todo, in i: Int, compact: Bool, isSuppressed: Bool) -> some View {
-      let dates = TaskDates(row: task, scope: w.scope)
-      return HStack(alignment: .firstTextBaseline, spacing: compact ? 5 : 8) {
-        TaskStateControl(w: w, row: task, size: 16, hitTarget: 26)
-        PhoneMatrixRow(w: w, task: task, compact: compact, open: open)
-          .alignmentGuide(.firstTextBaseline) { dimensions in
-            min(dimensions.height, UIFont.preferredFont(forTextStyle: compact ? .subheadline : .body).ascender)
-          }
-        .haruTooltip(task.name)
-        .haruContextMenu { taskActions(task, in: i) }
-        if !compact {
-          HaruActionPopover {
-            taskActions(task, in: i)
-          } label: {
-            Image(systemName: "ellipsis").frame(width: 28, height: 32)
-          }
-          .haruTooltip("Move or edit " + task.name).fixedSize()
-            .accessibilityLabel("Move or edit " + task.name)
-        }
-      }
-      .padding(.vertical, 4)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-      .sourceDragSource(
-        payload: { dragRows(task).map(\.referenceText).joined(separator: "\n") },
-        onBegin: { size in
-          let rows = dragRows(task)
-          drag.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
-            itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
-        },
-        onEnd: { drag.endDrag(committed: $0) },
-        preview: { size in
-          MatrixTaskRowPreview(
-            name: task.name,
-            summary: dates.summary,
-            summaryOverdue: dates.overdue,
-            project: task.collectionID.flatMap { w.group == $0 ? nil : w.catalog.label($0) },
-            compact: compact,
-            showsMenu: !compact,
-            measured: size)
-        }
-      )
-      .frame(height: isSuppressed ? 1 : nil)
-      .clipped()
-      .opacity(isSuppressed ? 0 : 1)
-      .buttonStyle(.plain)
-    }
-
     private func dragRows(_ task: Todo) -> [Todo] {
       guard w.selecting, w.selection.contains(task.id) else { return [task] }
       return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
     }
 
-    @ViewBuilder private func taskActions(_ task: Todo, in i: Int) -> some View {
-      HaruButton(task.pinned ? "Unpin" : "Pin") {
-        w.binding(task, \.pinned).wrappedValue.toggle()
+    private func taskActions(_ task: Todo, in i: Int) -> UIMenu {
+      let destinations = headings.indices.filter { $0 != i }.map { j in
+        UIAction(title: headings[j]) { _ in move([task], to: j) }
       }
-      HaruButton("Due today") { w.change([task], "deadline", .date(.now)) }
-      HaruButton("Clear deadline") { w.change([task], "deadline") }
-      Section("Move to") {
-        ForEach(headings.indices, id: \.self) { j in
-          if i != j { HaruButton(verbatim: headings[j]) { move([task], to: j) } }
-        }
-      }
+      return UIMenu(children: [
+        UIAction(title: task.pinned ? String(localized: "Unpin") : String(localized: "Pin")) { _ in
+          w.update(task.id) { $0.pinned.toggle() }
+        },
+        UIAction(title: String(localized: "Due today")) { _ in w.change([task], "deadline", .date(.now)) },
+        UIAction(title: String(localized: "Clear deadline")) { _ in w.change([task], "deadline") },
+        UIMenu(title: String(localized: "Move to"), children: destinations),
+      ])
     }
     @discardableResult
     func move(_ tasks: [Todo], to i: Int) -> Bool {

@@ -1,6 +1,12 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension MarkdownBundle: FileDocument {
+  static var readableContentTypes: [UTType] { [.folder] }
+  init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
+  func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { folder() }
+}
+
 private final class ExchangeState: ObservableObject {
   @Published var destination: UUID?
   @Published var migrating = false

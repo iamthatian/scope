@@ -1,18 +1,16 @@
-import SwiftUI
 import UIKit
 
 /// A reused cell retains its labels and controls. Menus and property editors
 /// are created on demand, outside the scroll and sizing paths.
-final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate, UIDropInteractionDelegate {
+final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate, UIDropInteractionDelegate, UIEditMenuInteractionDelegate {
   private weak var library: AppModel?
   private var rowID: UUID?
-  private var environment = EnvironmentValues()
+  private weak var tooltip: TooltipCoordinator?
   private var open: ((UUID) -> Void)?
-  private var menu: ((Row, Binding<Bool>) -> AnyView)?
+  private lazy var actions = UIEditMenuInteraction(delegate: self)
   private var card = false
   private var selecting = false
   private var inset: CGFloat = 0
-  private let presenter = PhoneRowPresenter()
   private let detail = UIControl()
   private let title = UILabel()
   private let preview = UILabel()
@@ -39,6 +37,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     private let completion = UIButton(type: .system)
     private let subtasks = UIButton(type: .system)
     private let strip = PhonePropertyStrip.Strip()
+    private let propertyEditor = PhoneTaskPropertyEditor()
     private var controls: [PropertyControl] = []
     private var expanded = false
     private var active: TaskLinePriority?
@@ -98,6 +97,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     drag.isEnabled = true
     detail.addInteraction(drag)
     contentView.addInteraction(UIDropInteraction(delegate: self))
+    contentView.addInteraction(actions)
     let hold = UILongPressGestureRecognizer(target: self, action: #selector(showActions(_:)))
     contentView.addGestureRecognizer(hold)
     let click = UITapGestureRecognizer(target: self, action: #selector(showActions(_:)))
@@ -130,13 +130,13 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   override func prepareForReuse() {
     super.prepareForReuse()
     fittedLabels.removeAll(keepingCapacity: true)
-    presenter.dismiss()
     clearHover()
     rowID = nil
     dragArea = .zero
     open = nil
-    menu = nil
+    actions.dismissMenu()
     #if TASKS
+      propertyEditor.dismiss()
       controls.removeAll(keepingCapacity: true)
       expanded = false
       active = nil
@@ -149,11 +149,17 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
-    if window == nil { presenter.dismiss(); clearHover() }
+    if window == nil {
+      actions.dismissMenu()
+      clearHover()
+      #if TASKS
+        propertyEditor.dismiss()
+      #endif
+    }
     #if NOTES
       // A prefetched cell may return without prepareForReuse or another bind.
       if window != nil, needsText, let library, let row = library.item(rowID) {
-        bind(library, row: row, card: card, environment: environment, open: open, menu: menu)
+        bind(library, row: row, card: card, enabled: detail.isEnabled, tooltip: tooltip, open: open)
       }
     #endif
   }
@@ -169,11 +175,38 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   }
 
   private func presentActions() -> Bool {
-    guard let row = library?.item(rowID), !row.trashed || selecting, let menu else { return false }
-    presenter.show(from: contentView, rect: contentView.bounds, environment: environment, allowNesting: true) {
-      menu(row, $0)
-    }
+    guard let row = library?.item(rowID), !row.trashed || selecting else { return false }
+    actions.presentEditMenu(with: .init(identifier: row.id as NSUUID,
+      sourcePoint: CGPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)))
     return true
+  }
+
+  func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                           suggestedActions: [UIMenuElement]) -> UIMenu? {
+    guard let w = library, let row = w.item(rowID), configuration.identifier as? UUID == row.id,
+          !row.trashed || selecting else { return nil }
+    let selected = selecting && w.selection.contains(row.id)
+    let toggle = UIAction(title: selected ? String(localized: "Deselect") : String(localized: "Select"),
+      image: UIImage(systemName: "checkmark.square")) { _ in w.toggleSelection(row.id, in: w.visible) }
+    if selecting {
+      let range = UIAction(title: String(localized: "Select through here"),
+        image: UIImage(systemName: "arrow.up.and.down")) { _ in w.selectRange(to: row.id, in: w.visible) }
+      return UIMenu(children: [range, toggle])
+    }
+    var items: [UIMenuElement] = []
+    #if TASKS
+      let closed = row.completed != nil || row.canceled != nil
+      items.append(UIAction(title: closed ? String(localized: "Reopen") : String(localized: "Complete"),
+        image: UIImage(systemName: closed ? "arrow.uturn.backward.circle" : "checkmark.circle")) { _ in w.toggle(row) })
+      items.append(UIMenu(title: String(localized: "Change status"), image: UIImage(systemName: "circle.dashed"),
+        children: w.availableStages(for: row).map { option in
+          UIAction(title: option.name) { _ in w.change([row], "stage", .stage(option)) }
+        }))
+    #endif
+    items.append(toggle)
+    items.append(UIAction(title: String(localized: "Move to Trash"), image: UIImage(systemName: "trash"),
+      attributes: .destructive) { _ in w.trash(row) })
+    return UIMenu(children: items)
   }
 
   @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
@@ -195,12 +228,12 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     if card { contentView.backgroundColor = UIColor.label.withAlphaComponent(0.045) }
     let id = UUID()
     tooltipID = id
-    environment.haruTooltipCoordinator?.request(id: id, content: .init(title: label), anchorRect: target.convert(target.bounds, to: window))
+    tooltip?.request(id: id, content: .init(title: label), anchorRect: target.convert(target.bounds, to: window))
   }
 
   private func clearHover() {
     guard let id = tooltipID else { return }
-    environment.haruTooltipCoordinator?.invalidateTrigger(id: id)
+    tooltip?.invalidateTrigger(id: id)
     tooltipID = nil
     contentView.backgroundColor = .clear
   }
@@ -257,13 +290,14 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     }
   }
 
-  func bind(_ library: AppModel, row: Row, card: Bool, environment: EnvironmentValues,
-            open: ((UUID) -> Void)?, menu: ((Row, Binding<Bool>) -> AnyView)?) {
+  func bind(_ library: AppModel, row: Row, card: Bool, enabled: Bool, tooltip: TooltipCoordinator?,
+            open: ((UUID) -> Void)?) {
     fittedLabels.removeAll(keepingCapacity: true)
     if rowID != row.id || selecting != library.selecting || self.card != card {
-      presenter.dismiss()
+      actions.dismissMenu()
       clearHover()
       #if TASKS
+        propertyEditor.dismiss()
         expanded = false
         active = nil
       #endif
@@ -273,14 +307,13 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     #endif
     self.library = library
     self.open = open
-    self.menu = menu
     self.card = card
-    self.environment = environment
+    self.tooltip = tooltip
     selecting = library.selecting
     rowID = row.id
     let selected = selecting && library.selection.contains(row.id)
     let accent = UIColor(library.kind.tint)
-    let accessible = environment.dynamicTypeSize.isAccessibilitySize
+    let accessible = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
     var color = UIColor.clear
     inset = 0
     #if TASKS
@@ -294,7 +327,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     detail.backgroundColor = card
       ? (cardSelected ? accent.withAlphaComponent(0.16) : UIColor(HaruColors.secondaryTone(opacity: 0.08)))
       : .clear
-    detail.isEnabled = environment.isEnabled
+    detail.isEnabled = enabled
     detail.accessibilityIdentifier = "haru.row.\(row.id)"
     detail.accessibilityTraits = selected || cardSelected ? [.button, .selected] : .button
     detail.accessibilityCustomActions = (row.trashed && !selecting) ? [] : [
@@ -390,26 +423,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   #if TASKS
     @objc private func toggleTask() {
       guard let library, let row = library.item(rowID), !row.trashed else { return }
-      let presentation = library.statePresentation(for: row)
-      switch presentation.interaction {
-      case .toggleCompletion:
-        library.toggle(row)
-      case .selectWorkflowStatus:
-        presenter.dismiss()
-        presenter.show(from: completion, rect: completion.bounds, environment: environment) { shown in
-          TaskStatusPickerPopover(
-            stages: library.availableStages(for: row),
-            currentStageID: presentation.stage?.id,
-            onSelect: { stage in
-              shown.wrappedValue = false
-              if presentation.stage?.id != stage.id {
-                library.change([row], "stage", .stage(stage))
-              }
-            },
-            onDismiss: { shown.wrappedValue = false }
-          )
-        }
-      }
+      if library.statePresentation(for: row).interaction == .toggleCompletion { library.toggle(row) }
     }
 
     @objc private func toggleSubtasks() {
@@ -424,8 +438,21 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       completion.setPreferredSymbolConfiguration(.init(font: font(.title2)), forImageIn: .normal)
       completion.setImage(UIImage(systemName: statePresentation.symbol), for: .normal)
       completion.tintColor = statePresentation.tint == .secondary ? .secondaryLabel : UIColor(statePresentation.tint)
-      completion.isEnabled = !row.trashed && environment.isEnabled
+      completion.isEnabled = !row.trashed && detail.isEnabled
       completion.accessibilityLabel = statePresentation.accessibilityLabel
+      completion.showsMenuAsPrimaryAction = statePresentation.interaction == .selectWorkflowStatus
+      completion.menu = completion.showsMenuAsPrimaryAction ? UIMenu(children: [
+        UIDeferredMenuElement.uncached { [weak w, id = row.id] finish in
+          guard let w, let current = w.item(id) else { finish([]); return }
+          let selected = w.statePresentation(for: current).stage?.id
+          finish(w.availableStages(for: current).map { stage in
+            let image = UIImage(systemName: stage.symbol)?.withTintColor(UIColor(stage.tint), renderingMode: .alwaysOriginal)
+            return UIAction(title: stage.name, image: image, state: selected == stage.id ? .on : .off) { _ in
+              if selected != stage.id { w.change([current], "stage", .stage(stage)) }
+            }
+          })
+        }
+      ]) : nil
       if let counts = w.plan.children?[row.id.uuidString], counts.count == 2 {
         subtasks.isHidden = false
         let face = font(.caption1, mono: true)
@@ -461,12 +488,11 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       let properties = w.listProperties
       strip.isHidden = row.trashed || properties.isEmpty
       guard !strip.isHidden else { controls.removeAll(); return }
-      var env = environment
-      env.isEnabled = env.isEnabled && !w.selecting && !Privacy.shared.locked
+      let enabled = detail.isEnabled && !w.selecting && !Privacy.shared.locked
       let source = TaskInlineProperties(w: w, row: row, properties: properties, inList: true)
       controls = PhonePropertyStrip.configure(strip, source: source, expanded: expanded,
-        active: active, environment: env) { [weak self] key, rect in self?.property(key, rect: rect) }
-      if let active, !controls.contains(where: { $0.id == active }) { presenter.dismiss() }
+        active: active, enabled: enabled, tooltip: tooltip) { [weak self] key, rect in self?.property(key, rect: rect) }
+      if let active, !controls.contains(where: { $0.id == active }) { propertyEditor.dismiss() }
     }
 
     private func property(_ key: TaskLinePriority, rect: CGRect) {
@@ -478,18 +504,18 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
         setNeedsLayout()
         return
       }
-      guard let control = controls.first(where: { $0.id == key }) else { return }
+      guard controls.contains(where: { $0.id == key }) else { return }
       active = key
       configureStrip(library, row)
       var anchor = rect
       if effectiveUserInterfaceLayoutDirection == .rightToLeft {
         anchor.origin.x += strip.bounds.width - anchor.width
       }
-      presenter.show(from: strip, rect: anchor, environment: environment, onDismiss: { [weak self] in
+      propertyEditor.show(key, library: library, row: row, from: strip, rect: anchor) { [weak self] in
         guard let self, let library = self.library, let row = library.item(self.rowID) else { return }
         self.active = nil
         self.configureStrip(library, row)
-      }, content: control.content)
+      }
     }
   #endif
 
@@ -591,7 +617,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       let left = rtl ? extent - x - w : x
       view.frame = CGRect(x: pixel(left), y: pixel(y), width: max(0, w), height: max(0, h))
     }
-    let accessible = environment.dynamicTypeSize.isAccessibilitySize
+    let accessible = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
     var left: CGFloat = card ? 0 : 16
     var margin: CGFloat = 8
     if #available(iOS 26, *) { margin = 15 }

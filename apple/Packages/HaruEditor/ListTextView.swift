@@ -763,10 +763,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     layoutRevision &+= 1
   }
 
-  // Ask AppKit for the document-specific editing commands, but let the
-  // hosting editor render them alongside the Haru writing actions.
-  var showContextActions: ((NSPoint, NSMenu?) -> Void)?
-
   /// Visual-only placeholder drawn with the same text origin, font and first-line
   /// paragraph geometry as a typed character. Never part of storage.
   var placeholder: String? {
@@ -776,10 +772,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
   }
 
   override func menu(for event: NSEvent) -> NSMenu? {
-    let commands = super.menu(for: event)
-    guard let showContextActions else { return commands }
-    showContextActions(convert(event.locationInWindow, from: nil), commands)
-    return nil
+    writingMenu(including: super.menu(for: event))
   }
 
   func selectEmbed(id: String) {

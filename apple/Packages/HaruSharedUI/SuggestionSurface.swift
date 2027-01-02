@@ -764,27 +764,23 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
 }
 
 #if os(macOS)
-struct SuggestionAnchorView: NSViewRepresentable {
-  let host: SuggestionHost
+struct PresentationAnchorView: NSViewRepresentable {
+  let update: (Anchor) -> Void
 
   final class Anchor: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 
-  func makeNSView(context: Context) -> Anchor {
-    let view = Anchor()
-    host.view = view
-    return view
-  }
+  func makeNSView(context: Context) -> Anchor { Anchor() }
 
   func updateNSView(_ view: Anchor, context: Context) {
-    host.view = view
+    update(view)
   }
 }
 #else
-struct SuggestionAnchorView: UIViewRepresentable {
-  let host: SuggestionHost
+struct PresentationAnchorView: UIViewRepresentable {
+  let update: (Anchor) -> Void
 
   final class Anchor: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
@@ -793,12 +789,11 @@ struct SuggestionAnchorView: UIViewRepresentable {
   func makeUIView(context: Context) -> Anchor {
     let view = Anchor()
     view.isUserInteractionEnabled = false
-    host.view = view
     return view
   }
 
   func updateUIView(_ view: Anchor, context: Context) {
-    host.view = view
+    update(view)
   }
 }
 #endif

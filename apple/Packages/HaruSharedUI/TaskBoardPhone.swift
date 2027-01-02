@@ -1,35 +1,13 @@
 #if TASKS && os(iOS)
   import SwiftUI
-
-  // The last child is the scroll viewport. The horizontal stack supplies
-  // both dimensions, so scrolling content never determines column size.
-  private struct BoardColumnLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-      proposal.replacingUnspecifiedDimensions()
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-      let width = max(0, bounds.width - 20)
-      var y = bounds.minY + 10
-      let header = ProposedViewSize(width: width, height: nil)
-      for view in subviews.dropLast() {
-        let height = view.sizeThatFits(header).height
-        view.place(at: CGPoint(x: bounds.minX + 10, y: y), proposal: header)
-        y += height + 12
-      }
-      subviews.last?.place(at: CGPoint(x: bounds.minX + 10, y: y),
-        proposal: ProposedViewSize(width: width, height: max(0, bounds.maxY - 10 - y)))
-    }
-  }
+  import UIKit
 
   struct TaskBoard: View, BoardOperations {
     @Environment(\.taskInspectorInset) private var inspectorInset
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var w: TaskList
     let open: (Todo) -> Void
-    @PlanningState private var quickAddColumn: String?
-    @PlanningState private var expandedHiddenColumns = true
-    @PlanningState private var firstColumn: String?
+    @PlanningState var expandedHiddenColumns = true
+    @PlanningState var firstColumn: String?
     let embedded: Bool
     @StateObject private var data: BoardData
 
@@ -60,11 +38,10 @@
       get { data.projection }
       nonmutating set { data.projection = newValue }
     }
-    private var cards: [String: [BoardSlot]] { projection.cards }
-    @PlanningState var targetedColumnID: String?
-    @PlanningState var targetedCardID: UUID?
+    var cards: [String: [BoardSlot]] { projection.cards }
+    @PlanningState private var suppressed = Set<UUID>()
     @PlanningState var dropDestination: TaskDropDestination?
-    private var dragScope: DropPresentationID {
+    var dragScope: DropPresentationID {
       DropPresentationID(paneID: ObjectIdentifier(w), surface: "board")
     }
     private struct Input: Equatable {
@@ -117,13 +94,15 @@
           let width =
             available < 500
             ? max(230, available - 32) : max(260, min(300, (available + 12) / count - 12))
-          PhoneBoardColumns(columns: visible, hasHidden: !concealed.isEmpty,
-            width: width, first: $firstColumn) { target in
-            if let target {
-              return AnyView(column(target, list: cards[target.id] ?? []).frame(width: width))
+          PhoneBoardColumns(columns: visible, concealed: concealed,
+            width: width, first: $firstColumn, board: self, expanded: expandedHiddenColumns,
+            destination: dropDestination, suppressed: suppressed)
+            .onReceive(DragSessionCoordinator.shared.$stateRevision) { _ in
+              let drag = DragSessionCoordinator.shared
+              let next = drag.suppressedSourceTaskIDs(in: dragScope)
+              if suppressed != next { suppressed = next }
+              if !drag.isDragging && dropDestination != nil { dropDestination = nil }
             }
-            return AnyView(hiddenColumns(concealed, cards: cards).frame(width: width))
-          }
             .onChange(of: firstColumn) {
               if let firstColumn { w.boardColumns[w.viewPlaceKey] = firstColumn }
             }
@@ -146,7 +125,6 @@
       }.padding(2).background(Paper())
         .background {
           Refresh(w: w, embedded: embedded, input: Input(w)) { old, new in
-            if old?.grouping != new?.grouping, quickAddColumn != nil { quickAddColumn = nil }
             guard let new, data.loaded != new || projection.expires <= Date()
               || (old == nil && (w.attentionDrilldown != nil || w.filter.grouping == "Status"))
             else { return }
@@ -154,280 +132,141 @@
           }
         }
     }
-    private func hiddenColumns(_ concealed: [Column], cards: [String: [BoardSlot]]) -> some View {
-      VStack(alignment: .leading, spacing: 12) {
-        Button {
-          withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
-            expandedHiddenColumns.toggle()
-          }
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "chevron.right")
-              .font(.caption)
-              .rotationEffect(.degrees(expandedHiddenColumns ? 90 : 0))
-            Text("Hidden columns").font(.headline)
-            Text("\(concealed.count)").foregroundStyle(.secondary)
-          }
-          .frame(minHeight: 28)
-          .contentShape(Rectangle())
+  }
+
+  extension TaskBoard {
+    func menu(_ row: Todo, within cards: [BoardSlot], column: Column) -> UIMenu {
+      func action(_ name: LocalizedStringResource, _ perform: @escaping () -> Void) -> UIAction {
+        UIAction(title: String(localized: name)) { _ in perform() }
+      }
+      func group(_ name: LocalizedStringResource, _ actions: [UIMenuElement]) -> UIMenu {
+        UIMenu(title: String(localized: name), children: actions)
+      }
+      func tool(_ name: LocalizedStringResource, _ tool: TaskTool) -> UIAction {
+        action(name) { w.present(tool, [row]) }
+      }
+      if row.trashed { return UIMenu(children: [action("Restore") { w.trash(row) }]) }
+      let closed = row.completed != nil || row.canceled != nil
+      var items = [UIMenuElement]()
+      if w.canRequestFocus(for: row.id) { items.append(action("Start focus") { w.requestFocus(for: row.id) }) }
+      if row.recurrence != nil && !closed { items.append(action("Track as habit") { w.trackHabit(row) }) }
+      items.append(tool("Add connection…", .related))
+      let current = w.stage(row).id
+      items.append(group("Status", w.availableStages(for: row).map { stage in
+        UIAction(title: stage.name, image: UIImage(systemName: stage.symbol),
+          state: stage.id == current ? .on : .off) { _ in w.change([row], "stage", .stage(stage)) }
+      }))
+      items.append(group("Priority", [TaskPriorityGlyph.high, .medium, .low, .none].map { priority in
+        UIAction(title: priority.title, state: (row.priority ?? 0) == priority.rawValue ? .on : .off) { _ in
+          if priority == .none { w.change([row], "priority") }
+          else { w.change([row], "priority", .number(priority.rawValue)) }
         }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Hidden columns"))
-        if expandedHiddenColumns {
-          ScrollView {
-            LazyVStack(spacing: 9) {
-              ForEach(concealed) { c in
-                Button {
-                  w.hiddenBoardColumnIDs.remove(c.id)
-                  firstColumn = c.id
-                } label: {
-                  HStack {
-                    if let stage = c.stage { Image(systemName: stage.symbol).foregroundStyle(stage.tint) }
-                    Text(c.title).lineLimit(2)
-                    Spacer()
-                    Text("\(cards[c.id]?.count ?? 0)").monospacedDigit().foregroundStyle(.secondary)
-                    Image(systemName: "eye").foregroundStyle(.secondary)
-                  }
-                  .padding(10)
-                  .background(HaruColors.primaryTone(opacity: 0.045), in: .rect(cornerRadius: 8))
-                  .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(String(localized: "Show column"), description: c.title)
-                .accessibilityHint("Show column")
-              }
-            }
-          }.scrollIndicators(.hidden)
+      }))
+      let calendar = Calendar.current
+      let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now)
+      var dates = [action("Today") { w.change([row], "schedule", .date(.now)) }]
+      if let tomorrow { dates.append(action("Tomorrow") { w.change([row], "schedule", .date(tomorrow)) }) }
+      if let next = calendar.date(byAdding: .day, value: 7, to: .now) {
+        dates.append(action("Next week") { w.change([row], "schedule", .date(next)) })
+      }
+      dates.append(tool("Choose date…", .schedule))
+      dates.append(action("Clear date") { w.change([row], "schedule") })
+      items.append(group("Due date", dates))
+      var labels = w.catalog.groups(.tag).map { tag in
+        let applied = row.tagIDs?.contains(tag.id) == true
+        return UIAction(title: w.catalog.label(tag.id), state: applied ? .on : .off) { _ in
+          w.organize([row], applied ? "untag" : "tag", name: tag.id)
         }
       }
-      .padding(10)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    func column(_ c: Column, list: [BoardSlot]) -> some View {
-      let active = DragSessionCoordinator.shared.activeTaskIDSet
-      let destination = dropDestination?.containerID == c.id ? dropDestination : nil
-      let properties = w.boardProperties
-      let lane = lanes
-      let groups = lane == "None" ? [:] : Dictionary(grouping: list) { slot -> String in
-        let r = slot.task
-        switch lane {
-        case "Priority": return ["No priority", "Low", "Medium", "High"][r.priority ?? 0]
-        case "Project": return r.collectionID.map { w.catalog.label($0) } ?? "Inbox"
-        default: return ""
+      labels.append(tool("Choose labels…", .tag))
+      items.append(group("Labels", labels))
+      let projects = w.catalog.groups(.project).map { project in
+        UIAction(title: project.name) { _ in w.change([row], "project", .project(project.id)) }
+      }
+      items.append(group("Project", [action("Inbox") { w.change([row], "project") }] + projects))
+      let notes = w.linkedNotes(for: row)
+      var properties: [UIMenuElement] = [tool("Add pull request…", .github)]
+      if notes.isEmpty {
+        properties.append(action("Add document") { w.openNewDocumentInNotes(for: row) })
+      } else {
+        var documents = [action("New document in Notes") { w.openNewDocumentInNotes(for: row) }]
+        for note in notes {
+          documents.append(action("Open note \(note.id.uuidString.prefix(8))") { w.openNoteInNotes(note) })
+        }
+        properties.append(group("Document", documents))
+      }
+      properties.append(tool("Rename…", .rename))
+      items.append(group("More properties", properties))
+      let child = tool("Sub-issue…", .child)
+      if !w.canAddSubtask(to: row.id) { child.attributes = .disabled }
+      items.append(group("Create related", [
+        tool("Issue…", .createRelated), child, tool("Parent issue…", .createParent),
+        tool("Blocked issue…", .createBlocked), tool("Blocking issue…", .createBlocking),
+      ]))
+      var relationships = [tool("Parent of…", .parentOf), tool("Sub-issue of…", .parent)]
+      if row.parentID != nil { relationships.append(action("Remove parent") { w.change([row], "parent") }) }
+      relationships += [tool("Related to…", .related), tool("Blocked by…", .require),
+        tool("Blocking…", .blocks), tool("Duplicate of…", .merge)]
+      items.append(group("Mark as", relationships))
+      var copy = [UIAction]()
+      if w.catalog.identifier(for: row) != nil {
+        copy.append(action("Copy identifier") { w.copyIdentifier(row) })
+        copy.append(action("Copy identifier with title") { w.copyIdentifier(row, withTitle: true) })
+      }
+      copy += [
+        action("Copy link") { w.copyLinks([row]) }, action("Copy title") { w.copyTitles([row]) },
+        action("Copy as Markdown") { w.copyMarkdown([row]) }, action("Copy ID") { w.copyIDs([row]) },
+      ]
+      items.append(group("Copy", copy))
+      items.append(group("Convert to", [
+        tool("Project…", .promote),
+        action("Template…") { w.template(row.id.uuidString, revision: row.revision, saving: true) },
+        action("Recurring task…") { w.repeatTask = row },
+      ]))
+      items.append(action("Make a copy…") { w.duplicate(row) })
+      var openActions = [action("Open") { open(row) }, tool("Quick preview", .preview),
+        tool("Connections", .graph), tool("Activity", .history)]
+      for note in notes { openActions.append(action("Open note in Notes") { w.openNoteInNotes(note) }) }
+      if let ref = GitHubReference(row.githubURL ?? "") {
+        openActions.append(action("Open on GitHub") { UIApplication.shared.open(ref.url) })
+      }
+      items.append(group("Open", openActions))
+      items.append(action(row.pinned ? "Remove favorite" : "Favorite") { w.togglePinned([row]) })
+      items.append(action(row.isSubscribed ? "Unsubscribe" : "Subscribe") { w.toggleSubscribed([row]) })
+      var reminders = [
+        action("In 1 hour") { w.setReminder([row], to: Date().addingTimeInterval(3600)) },
+        action("In 3 hours") { w.setReminder([row], to: Date().addingTimeInterval(10800)) },
+      ]
+      if let tomorrow, let morning = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
+        reminders.append(action("Tomorrow at 9:00 AM") { w.setReminder([row], to: morning) })
+      }
+      if let monday = calendar.nextDate(after: .now, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 2),
+        matchingPolicy: .nextTime) {
+        reminders.append(action("Next week (Mon 9:00 AM)") { w.setReminder([row], to: monday) })
+      }
+      reminders.append(tool("Choose date & time…", .reminder))
+      if row.reminder != nil {
+        reminders += [
+          action("Snooze 10 min") { w.change([row], "snooze", .number(10)) },
+          action("Snooze 1 hour") { w.change([row], "snooze", .number(60)) },
+          action("Clear reminder") { w.setReminder([row], to: nil) },
+        ]
+      }
+      items.append(group("Remind me", reminders))
+      items.append(action(closed ? "Reopen" : "Complete") { w.toggle(row) })
+      if w.filter.sort == nil, let index = cards.firstIndex(where: { $0.id == row.id }) {
+        if index > 0 {
+          items.append(action("Move up") { _ = move(row, within: cards, column: column.id, to: index - 1) })
+        }
+        if index + 1 < cards.count {
+          items.append(action("Move down") { _ = move(row, within: cards, column: column.id, to: index + 1) })
         }
       }
-      var items = [PhoneBoardRows.Item]()
-      var positions = [UUID: (String, Int)]()
-      let groupedCards = lane == "None" ? ["": list] : groups
-      for key in groupedCards.keys.sorted() {
-        if !key.isEmpty { items.append(.lane(key)) }
-        for (index, slot) in (groupedCards[key] ?? []).enumerated() {
-          positions[slot.id] = (key, index)
-          if destination?.beforeID == slot.id { items.append(.gap) }
-          items.append(.task(slot.id))
-          if destination?.beforeID == nil && destination?.afterID == slot.id { items.append(.gap) }
-        }
-      }
-      if let destination, destination.anchorID == nil { items.append(.gap) }
-      if items.isEmpty && targetedColumnID == c.id { items.append(.empty) }
-      return BoardColumnLayout {
-        HStack {
-          if let s = c.stage { Image(systemName: s.symbol).foregroundStyle(s.tint) }
-          Text(c.title).font(.headline).lineLimit(2)
-          // Animating the initial 0 → count change rasterizes glyphs on
-          // every scroll while the column is loading on macOS.
-          Text("\(list.count)")
-            .font(.callout.monospacedDigit())
-            .foregroundStyle(.secondary)
-              .contentTransition(reduceMotion ? .identity : .numericText(value: Double(list.count)))
-              .animation(HaruMotion.taskChange(reduceMotion: reduceMotion), value: list.count)
-          Spacer()
-          HaruActionPopover {
-            HaruButton("Hide column", systemImage: "eye.slash") {
-              if quickAddColumn == c.id { quickAddColumn = nil }
-              w.hiddenBoardColumnIDs.insert(c.id)
-              expandedHiddenColumns = true
-            }
-          } label: {
-            Image(systemName: "ellipsis").frame(width: 24, height: 26).contentShape(Rectangle())
-          }
-          .accessibilityLabel("Column options")
-          .haruTooltip(String(localized: "Column options"))
-          if w.canCapture && !["done", "canceled"].contains(c.stage?.category ?? "")
-            && (c.stage == nil
-              || (w.currentProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard).contains(where: {
-                $0.id == c.id
-              }))
-          {
-            Button {
-                w.openComposer(columnContext(c))
-            } label: {
-              Image(systemName: "plus").padding(6)
-            }.buttonStyle(.plain)
-            .haruTooltip("Add to " + c.title).accessibilityLabel("Add to " + c.title)
-          }
-        }
-        .frame(minHeight: 28)
-        if list.isEmpty && targetedColumnID != c.id {
-          Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          PhoneBoardRows(items: items) { item in
-            switch item {
-            case .task(let id):
-              guard let (lane, index) = positions[id], let cards = groupedCards[lane] else { return AnyView(EmptyView()) }
-              return AnyView(card(cards[index].task, within: cards, column: c,
-                properties: properties, isSource: active.contains(id)))
-            case .lane(let name):
-              return AnyView(Text(name).font(.caption.bold()).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading))
-            case .gap: return AnyView(boardPlaceholder())
-            case .empty:
-              return AnyView(RoundedRectangle(cornerRadius: 10).strokeBorder(
-                HaruColors.secondaryTone(opacity: 0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 4])
-              ).frame(height: 56).accessibilityLabel("Empty column"))
-            }
-          }
-        }
-      }
-        .clipped()
-        .background(HaruColors.primaryTone(opacity: 0.025), in: .rect(cornerRadius: 12))
-        .overlay(
-          RoundedRectangle(cornerRadius: 12)
-            .stroke(Color.clear, lineWidth: 0.75)
-        )
-        .haruSpatialStringDrop { values, _ in
-          let destination = dropDestination?.containerID == c.id
-            ? dropDestination! : boardDestination(c)
-          let ok = commitBoardDrop(values, to: destination, column: c)
-          if DragSessionCoordinator.shared.localPayload == nil {
-            DragSessionCoordinator.shared.endDrag(committed: ok)
-          }
-          return ok
-        } isTargeted: { targeted in
-          withAnimation(DragSessionCoordinator.shared.activeTaskIDs.isEmpty
-            ? HaruMotion.taskFeedback(reduceMotion: reduceMotion) : nil) {
-            if targeted {
-              targetedColumnID = c.id
-              targetedCardID = nil
-              dropDestination = boardDestination(c)
-            } else if targetedColumnID == c.id, targetedCardID == nil {
-              targetedColumnID = nil
-              if dropDestination?.containerID == c.id {
-                dropDestination = nil
-              }
-            }
-          }
-        } validate: {
-          let active = DragSessionCoordinator.shared.activeTaskIDs
-          // External providers are only readable asynchronously; commit still
-          // validates the whole payload. Local drags are preflighted here.
-          return active.isEmpty || w.boardCanMove(active, column: c)
-        }
-    }
-
-    private func boardPlaceholder() -> some View {
-      DropInsertionGapView(
-        indentLevel: 0,
-        leadingBase: 0,
-        height: max(56, DragSessionCoordinator.shared.draggedItemHeight ?? 64)
-      )
-      .padding(.bottom, 6)
-      .allowsHitTesting(false)
-      .accessibilityHidden(true)
-    }
-
-    private func cardBody(_ r: Todo, stage: Stage?, properties: Set<TaskPropertyKey>) -> some View {
-      let closed = r.completed != nil || r.canceled != nil
-      let source = TaskInlineProperties(w: w, row: r, properties: properties, columnStage: stage)
-      return surface(PhoneBoardCard(source: source) { open(r) }, isClosed: closed)
-    }
-
-    private func surface<Content: View>(_ content: Content, isClosed: Bool) -> some View {
-      content
-      // Shadow the card silhouette. Shadowing the whole stack rasterizes
-      // every label and chip into the effect layer as cards scroll.
-      .background {
-        RoundedRectangle(cornerRadius: 10)
-          .fill(Paper())
-          .shadow(color: HaruColors.blackOverlay(opacity: 0.04), radius: 2, y: 1)
-      }
-      .overlay(
-        RoundedRectangle(cornerRadius: 10)
-          .stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 0.75)
-      )
-      .opacity(isClosed ? 0.62 : 1)
-      .animation(HaruMotion.taskFeedback(reduceMotion: reduceMotion), value: isClosed)
-    }
-
-    private func actions(_ r: Todo, within cards: [BoardSlot], column c: Column) -> TaskContextMenu {
-      let index = (w.filter.sort == nil && cards.count > 1)
-        ? cards.firstIndex(where: { $0.id == r.id })
-        : nil
-      return TaskContextMenu(
-        w: w,
-        row: r,
-        targets: [r],
-        onOpen: { w.selected = r.id },
-        onMoveUp: index.flatMap { i in i > 0 ? { _ = move(r, within: cards, column: c.id, to: i - 1) } : nil },
-        onMoveDown: index.flatMap { i in
-          i + 1 < cards.count ? { _ = move(r, within: cards, column: c.id, to: i + 1) } : nil
-        }
-      )
-    }
-
-    private func standardCard(_ r: Todo, slot: Todo, within cards: [BoardSlot], column c: Column,
-      properties: Set<TaskPropertyKey>, isSource: Bool) -> some View {
-      SourceSizedDragSource(
-        payload: { slot.referenceText },
-        onBegin: { size in
-          DragSessionCoordinator.shared.beginTaskDrag(ids: [slot.id],
-            itemHeight: size.height, itemWidth: size.width, sourceKind: .boardCard,
-            sourceScope: dragScope)
-        },
-        onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) },
-        preview: { size in
-          // The floating card is the same board card (properties, subtasks,
-          // priority and lifecycle state), not a compact title pill.
-          cardBody(r, stage: c.stage, properties: properties)
-            .frame(width: size.width > 1 ? size.width : nil,
-              height: size.height > 1 ? size.height : nil, alignment: .topLeading)
-            .clipped()
-        }
-      ) {
-        cardBody(r, stage: c.stage, properties: properties)
-      }
-      .haruContextMenu { actions(r, within: cards, column: c) }
-      // Keep the dragged card mounted as the UIKit drag source but remove
-      // its footprint from the layout while the gesture is active.
-      .frame(height: isSource ? 0 : nil)
-      .clipped()
-      .opacity(isSource ? 0 : 1)
-    }
-
-    func card(_ slot: Todo, within cards: [BoardSlot], column c: Column,
-              properties: Set<TaskPropertyKey>, isSource: Bool) -> some View {
-      standardCard(slot, slot: slot, within: cards, column: c, properties: properties, isSource: isSource)
-      .haruSpatialStringDrop { values, _ in
-        let destination = boardDestination(c, beforeCardID: slot.id)
-        let ok = commitBoardDrop(values, to: destination, column: c)
-        if DragSessionCoordinator.shared.localPayload == nil {
-          DragSessionCoordinator.shared.endDrag(committed: ok)
-        }
-        return ok
-      } isTargeted: { targeted in
-        if DragSessionCoordinator.shared.activeTaskIDSet.contains(slot.id) { return }
-        if targeted {
-          targetedCardID = slot.id
-          targetedColumnID = c.id
-          dropDestination = boardDestination(c, beforeCardID: slot.id)
-        } else if targetedCardID == slot.id {
-          targetedCardID = nil
-          if dropDestination?.containerID == c.id {
-            dropDestination = nil
-          }
-        }
-      }
+      if row.canceled == nil { items.append(action("Cancel task") { w.change([row], "cancel") }) }
+      let delete = action("Delete") { w.change([row], "trash") }
+      delete.attributes = .destructive
+      items.append(delete)
+      return UIMenu(children: items)
     }
   }
 #endif

@@ -2136,7 +2136,9 @@ struct EditorBenchmark {
     let hosting = NSHostingView(
       rootView: TaskDetails(
         w: library, row: initialRow,
-        text: library.binding(initialRow, \.body),
+        text: .init(
+          get: { (library.item(initialRow.id) ?? initialRow).body },
+          set: { library.replacePlainText($0, for: initialRow.id) }),
         query: "", focusTitle: {}))
     hosting.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
     window.contentView = hosting
@@ -2468,7 +2470,9 @@ struct EditorBenchmark {
       let host2 = NSHostingView(
         rootView: TaskDetails(
           w: reopened, row: durable,
-          text: reopened.binding(durable, \.body),
+          text: .init(
+            get: { (reopened.item(durable.id) ?? durable).body },
+            set: { reopened.replacePlainText($0, for: durable.id) }),
           query: "", focusTitle: {}))
       host2.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
       win2.contentView = host2
@@ -2715,7 +2719,9 @@ struct EditorBenchmark {
         rootView: ScrollView {
           TaskDetails(
             w: caretLib, row: row,
-            text: caretLib.binding(row, \.body),
+            text: .init(
+              get: { (caretLib.item(row.id) ?? row).body },
+              set: { caretLib.replacePlainText($0, for: row.id) }),
             query: "", focusTitle: {})
         })
       host.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)

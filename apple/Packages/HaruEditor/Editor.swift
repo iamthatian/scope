@@ -61,10 +61,7 @@ struct WritingView: NSViewRepresentable {
     view.projection.bind(to: library, record: record)
     let scroll = WritingScrollView()
     scroll.tooltipCoordinator = context.environment.haruTooltipCoordinator
-    scroll.toolbarTint = library.kind.tint
-    view.showContextActions = { [weak view] point, commands in
-      view?.presentContextActions(at: point, commands: commands)
-    }
+    scroll.toolbarTint = NSColor(library.kind.tint)
     let suggestions = context.coordinator.suggestions
     suggestions.storage = view.textStorage
     suggestions.textAtCaret = { [weak view] in
@@ -947,7 +944,6 @@ struct WritingView: NSViewRepresentable {
             onDraw: { owner.insertBoard() },
             library: w, record: row.id,
             presenter: owner.presenter)
-            .focusedValue(\.writingEditor, owner.view)
           if !query.isEmpty && !w.filter.titleOnly {
             OccurrenceControls { owner.view.navigate(query, backward: $0) }
               .buttonStyle(.borderless)
@@ -1018,13 +1014,21 @@ struct WritingView: NSViewRepresentable {
       )
       VStack(alignment: .leading, spacing: 18) {
         #if NOTES
-          TaskTitleField(text: w.binding(row, \.title), editing: $titleFocused,
+          TaskTitleField(
+            text: .init(
+              get: { (w.item(row.id) ?? row).title },
+              set: { title in w.update(row.id) { $0.title = title } }),
+            editing: $titleFocused,
             size: NSFont.preferredFont(forTextStyle: .largeTitle).pointSize, completed: false,
             placeholder: "Add title", accessibilityTitle: "Add title", bold: true,
             submit: { owner.view.window?.makeFirstResponder(owner.view) })
         #endif
         WritingView(
-          view: owner.view, bodyText: w.binding(row, \.body), embeds: snapshot.embeds,
+          view: owner.view,
+          bodyText: .init(
+            get: { (w.item(row.id) ?? row).body },
+            set: { w.replacePlainText($0, for: row.id) }),
+          embeds: snapshot.embeds,
           snapshot: snapshot,
           focus: w.focusBody == row.id,
           journal: journal, placeholder: prompt,
@@ -1037,7 +1041,6 @@ struct WritingView: NSViewRepresentable {
           library: w, record: row.id,
           presenter: owner.presenter
         )
-        .focusedValue(\.writingEditor, owner.view)
         .frame(maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
           if owner.findSession.isPresented {

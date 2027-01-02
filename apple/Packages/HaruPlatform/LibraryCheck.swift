@@ -1,13 +1,13 @@
 #if os(macOS) && HARU_APP_GROUPS && !HARU_LIVE_TEST
-  import SwiftUI
+  import AppKit
   import LocalAuthentication
   import os
   import Darwin
 
   // Xcode's dogfood scheme runs the signed app in its own sandbox to prepare
   // the library before the GUI opens. No content or account identifiers in logs.
-  @main enum SignedHaru {
-    @MainActor static func main() {
+  enum LibraryCheck {
+    @MainActor static func handleCommand() -> Bool {
       if CommandLine.arguments.dropFirst().first == "--dry-run-v3" {
         do {
           let dryRun = try dryRunCurrentLibrary()
@@ -16,7 +16,7 @@
           fputs("V3 migration failed: \(error.localizedDescription)\n", stderr)
           exit(1)
         }
-        return
+        return true
       }
       if CommandLine.arguments.dropFirst().first == "--inspect-v3" {
         do {
@@ -29,7 +29,7 @@
           fputs("V3 inspection failed: \(error.localizedDescription)\n", stderr)
           exit(1)
         }
-        return
+        return true
       }
       if CommandLine.arguments.dropFirst().first == "--verify-keychain" {
         do {
@@ -39,15 +39,14 @@
           print("Keychain check failed", error.localizedDescription)
           exit(1)
         }
-        return
+        return true
       }
       if CommandLine.arguments.dropFirst().first == "--haru-automation-v1" {
         AutomationHost.run()
-        return
+        return true
       }
       guard CommandLine.arguments.dropFirst().first == "--check-library" else {
-        Application.main()
-        return
+        return false
       }
       do {
         let kind = Product.kind
@@ -74,6 +73,7 @@
         print("Library check failed:", error.localizedDescription)
         exit(1)
       }
+      return true
     }
 
     private struct DryRunResult {

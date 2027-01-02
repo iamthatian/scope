@@ -2312,7 +2312,10 @@
         OccurrenceControls { session.find(library.query, backward: $0) }
       }
       PhoneText(
-        library: library, record: row.id, session: session, text: library.binding(row, \.body),
+        library: library, record: row.id, session: session,
+        text: .init(
+          get: { (library.item(row.id) ?? row).body },
+          set: { library.replacePlainText($0, for: row.id) }),
         embeds: row.embeds ?? [], presenter: presenter, attachImages: attachImages
       ) {
         view in

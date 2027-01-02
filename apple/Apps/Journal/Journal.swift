@@ -738,7 +738,7 @@ struct JournalEditorPane: View {
               ),
               onDismiss: { editingDate = false },
               onSelect: { date in
-                w.binding(row, \.date).wrappedValue = date
+                w.update(row.id) { $0.date = date }
                 w.day = date
               }
             )

@@ -145,17 +145,19 @@ private struct Fixture: View {
           else { write("FAIL board priority"); return }
           // A cell-hosted popover need not be presented by the window root.
           // Verify the real editor appears and its selection updates this card.
-          var editor: ComposerPriorityPopover?
-          ComposerPriorityPopover.didPresent = { editor = $0 }
-          defer { ComposerPriorityPopover.didPresent = nil }
           priority.sendActions(for: .touchUpInside)
+          var editor: UITableView?
           for _ in 0..<60 {
+            editor = get(window).first { $0.accessibilityIdentifier == "haru.priority.choices" } as? UITableView
             if editor != nil { break }
             try? await Task.sleep(for: .milliseconds(100))
           }
           guard let editor else { write("FAIL board editor"); return }
           try? await Task.sleep(for: .milliseconds(500))
-          editor.onSelect(3)
+          let high = IndexPath(row: 0, section: 0)
+          guard let label = editor.cellForRow(at: high)?.contentConfiguration as? UIListContentConfiguration,
+                label.text == TaskPriorityGlyph.high.title else { write("FAIL board priority options"); return }
+          editor.delegate?.tableView?(editor, didSelectRowAt: high)
           for _ in 0..<30 {
             if w.item(id)?.priority == 3 { break }
             try? await Task.sleep(for: .milliseconds(100))

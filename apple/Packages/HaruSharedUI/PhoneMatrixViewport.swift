@@ -11,7 +11,7 @@ struct PhoneMatrixViewport: UIViewRepresentable {
   let columns: Int
   let compact: Bool
   let highlighted: Int?
-  let content: (Item) -> AnyView
+  let content: PhoneTaskCells<Item>.Content
   let hover: (Int?) -> Bool
   let drop: (Int, [String]) -> Bool
 
@@ -26,27 +26,29 @@ struct PhoneMatrixViewport: UIViewRepresentable {
   }
 
   func updateUIView(_ view: UICollectionView, context: Context) {
-    context.coordinator.update(self, in: view, environment: context.environment)
+    context.coordinator.update(self, in: view)
   }
 
   @MainActor final class Coordinator: NSObject, UIDropInteractionDelegate {
     let cells = PhoneTaskCells<Item>()
     private var current: PhoneMatrixViewport?
-    private var environment = EnvironmentValues()
+    private var typeSize: UIContentSizeCategory?
+    private var style: UIUserInterfaceStyle?
 
-    func update(_ next: PhoneMatrixViewport, in view: UICollectionView, environment: EnvironmentValues) {
+    func update(_ next: PhoneMatrixViewport, in view: UICollectionView) {
       guard let layout = view.collectionViewLayout as? PhoneMatrixLayout else { return }
       let changed = current?.sections != next.sections
       let resized = layout.columns != next.columns || layout.compact != next.compact
-        || self.environment.dynamicTypeSize != environment.dynamicTypeSize
-      let restyle = layout.highlighted != next.highlighted || self.environment.colorScheme != environment.colorScheme
+        || typeSize != view.traitCollection.preferredContentSizeCategory
+      let restyle = layout.highlighted != next.highlighted || style != view.traitCollection.userInterfaceStyle
       layout.columns = next.columns
       layout.compact = next.compact
       layout.highlighted = next.highlighted
-      layout.paperColor = UIColor(HaruColors.surfaceBase)
-      layout.borderColor = UIColor(HaruColors.primaryTone(opacity: 0.07))
-      layout.accent = UIColor(HaruColors.accent)
-      self.environment = environment
+      layout.paperColor = .systemBackground
+      layout.borderColor = UIColor.label.withAlphaComponent(0.07)
+      layout.accent = HaruColors.nativeAccent
+      typeSize = view.traitCollection.preferredContentSizeCategory
+      style = view.traitCollection.userInterfaceStyle
       current = next
       if resized || changed { layout.resetMeasurements() }
       if restyle {
@@ -54,7 +56,7 @@ struct PhoneMatrixViewport: UIViewRepresentable {
           decoration.setNeedsLayout()
         }
       }
-      cells.update(view, sections: next.sections, environment: environment, content: next.content)
+      cells.update(view, sections: next.sections, content: next.content)
     }
 
     private func target(_ interaction: UIDropInteraction, _ session: UIDropSession) -> Int? {

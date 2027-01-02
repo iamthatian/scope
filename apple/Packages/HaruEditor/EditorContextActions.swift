@@ -1,110 +1,122 @@
-import SwiftUI
+import AppKit
+
+@MainActor final class WritingMenuItem: NSMenuItem, NSMenuItemValidation {
+  private var run: (() -> Void)?
+  private var available: (() -> Bool)?
+
+  convenience init(_ title: String, symbol: String, run: @escaping () -> Void) {
+    self.init(title: title, action: #selector(invoke), keyEquivalent: "")
+    target = self
+    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    self.run = run
+  }
+
+  @objc private func invoke() {
+    if validateMenuItem(self) { run?() }
+  }
+
+  func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { available?() ?? true }
+
+  static func styles(_ actions: [WritingAction], shortcuts: Bool = false,
+    enabled: (() -> Bool)? = nil, perform: @escaping (WritingAction) -> Void) -> [NSMenuItem] {
+    actions.map { action in
+      let item = WritingMenuItem(action.title, symbol: action.symbol) { perform(action) }
+      if let shade = HighlightShade(rawValue: action.marker) {
+        item.image = item.image?.withSymbolConfiguration(.init(paletteColors: [shade.color]))
+      }
+      if shortcuts, !action.key.isEmpty {
+        item.keyEquivalent = action.key
+        item.keyEquivalentModifierMask = action.key == "k" ? [.option, .command]
+          : action.shifted ? [.shift, .command] : .command
+      }
+      item.available = enabled
+      return item
+    }
+  }
+
+  static func group(_ title: String, symbol: String, items: [NSMenuItem]) -> NSMenuItem {
+    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    let menu = NSMenu(title: title)
+    items.forEach { menu.addItem($0) }
+    item.submenu = menu
+    return item
+  }
+}
+
+/// Resolve the command target at dispatch, including after a key-window change.
+@MainActor enum WritingCommands {
+  private static var editor: ListTextView? {
+    guard let window = NSApp.keyWindow, !window.interaction.blocked,
+      window.parent?.interaction.blocked != true, !Privacy.shared.locked,
+      let editor = window.firstResponder as? ListTextView, editor.isEditable, !editor.hasMarkedText()
+    else { return nil }
+    return editor
+  }
+
+  static func makeMenuItem() -> NSMenuItem {
+    func items(_ actions: [WritingAction]) -> [NSMenuItem] {
+      WritingMenuItem.styles(actions, shortcuts: true, enabled: { editor != nil }) { editor?.applyStyle($0) }
+    }
+    let menu = NSMenu(title: "Format")
+    items(WritingAction.inline).forEach { menu.addItem($0) }
+    menu.addItem(WritingMenuItem.group("Highlight color", symbol: "highlighter", items: items(WritingAction.colors)))
+    for group in [WritingAction.paragraphs, WritingAction.lists] {
+      menu.addItem(.separator())
+      items(group).forEach { menu.addItem($0) }
+    }
+    let item = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
+    item.submenu = menu
+    return item
+  }
+}
 
 extension ListTextView {
-  func presentContextActions(at point: NSPoint, commands: NSMenu?) {
-    guard let window else { return }
-    window.makeFirstResponder(self)
+  func writingMenu(including commands: NSMenu?) -> NSMenu? {
+    window?.makeFirstResponder(self)
     linkPopover?.close()
-    let popover = NSPopover()
-    popover.behavior = .transient
-    let actions = HaruActionList(close: { [weak popover] in popover?.close() }) {
-      if self.richEditing, self.isEditable, !self.sourceMode, self.attach != nil, !self.hasMarkedText() {
-        if let raw = NSPasteboard.general.string(forType: .string), let url = WebBookmark.url(raw) {
-          HaruButton("Paste as bookmark", systemImage: "rectangle.and.paperclip") {
-            self.insertBookmark(url, label: "")
-          }
-        }
-        if let storage = self.textStorage, self.selectedRange().length > 0,
-          let url = WebBookmark.url((storage.string as NSString).substring(with: self.selectedRange())) {
-          HaruButton("Show as bookmark", systemImage: "bookmark") {
-            self.insertBookmark(url, label: "")
-          }
-        }
+    var items: [NSMenuItem] = []
+    if richEditing, isEditable, !sourceMode, attach != nil, !hasMarkedText() {
+      if let raw = NSPasteboard.general.string(forType: .string), let url = WebBookmark.url(raw) {
+        items.append(WritingMenuItem("Paste as bookmark", symbol: "rectangle.and.paperclip") { [weak self] in
+          self?.insertBookmark(url, label: "")
+        })
       }
-      if self.copyParagraphLink != nil {
-        HaruButton("Copy paragraph link", systemImage: "link") { self.copyParagraphLink?() }
-      }
-      if !self.sourceMode && self.isEditable && !self.hasMarkedText() {
-        HaruActionGroup("Highlight color", systemImage: "highlighter") {
-          ForEach(WritingAction.colors) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { self.applyStyle(action) }
-          }
-        }
-        HaruActionGroup("Text styles", systemImage: "bold.italic.underline") {
-          ForEach(WritingAction.inline) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { self.applyStyle(action) }
-          }
-        }
-      }
-      if let commands {
-        Divider()
-        EditorSystemActions(commands: commands)
+      if let storage = textStorage, selectedRange().length > 0,
+        let url = WebBookmark.url((storage.string as NSString).substring(with: selectedRange())) {
+        items.append(WritingMenuItem("Show as bookmark", symbol: "bookmark") { [weak self] in
+          self?.insertBookmark(url, label: "")
+        })
       }
     }
-    popover.contentViewController = NSHostingController(rootView: actions.background(HaruColors.surfacePopover).haruTooltipHost())
-    popover.show(relativeTo: NSRect(origin: point, size: NSSize(width: 1, height: 1)), of: self, preferredEdge: .maxY)
+    if copyParagraphLink != nil {
+      items.append(WritingMenuItem("Copy paragraph link", symbol: "link") { [weak self] in self?.copyParagraphLink?() })
+    }
+    if !sourceMode, isEditable, !hasMarkedText() {
+      for (title, symbol, group) in [("Highlight color", "highlighter", WritingAction.colors),
+        ("Text styles", "bold.italic.underline", WritingAction.inline)] {
+        items.append(WritingMenuItem.group(title, symbol: symbol,
+          items: WritingMenuItem.styles(group) { [weak self] in self?.applyStyle($0) }))
+      }
+    }
+    guard !items.isEmpty else { return commands }
+    let menu = commands ?? NSMenu()
+    if menu.numberOfItems > 0 { items.append(.separator()) }
+    for item in items.reversed() { menu.insertItem(item, at: 0) }
+    return menu
   }
 }
 
-/// Render editor dropdown commands in the same list as context actions.
-/// AppKit still owns the selectors, checked state and represented objects.
-@MainActor final class EditorDropdown: NSObject, NSPopoverDelegate {
-  private let panel = NSPopover()
-  var isShown: Bool { panel.isShown }
-  private var dismissed: (() -> Void)?
+@MainActor final class EditorDropdown {
+  private(set) var isShown = false
 
   func show(_ menu: NSMenu, from button: NSButton, onDismiss: (() -> Void)? = nil) {
-    if panel.isShown { panel.close(); return }
-    guard button.window != nil else { onDismiss?(); return }
-    dismissed = onDismiss
+    defer { onDismiss?() }
+    guard button.window != nil, !isShown else { return }
+    isShown = true
+    defer { isShown = false }
     menu.autoenablesItems = false
-    let actions = HaruActionList(close: { [weak self] in self?.panel.close() }) {
-      EditorSystemActions(commands: menu)
-    }
-    let host = NSHostingController(rootView: actions.background(HaruColors.surfacePopover).haruTooltipHost())
-    panel.delegate = self
-    panel.behavior = .transient
-    panel.animates = false
-    panel.contentViewController = host
-    panel.contentSize = host.view.fittingSize
-    panel.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
-  }
-
-  func popoverDidClose(_ notification: Notification) {
-    let callback = dismissed
-    dismissed = nil
-    callback?()
-  }
-}
-
-/// Keep AppKit's validation, target and represented object for text services.
-private struct EditorSystemActions: View {
-  let commands: NSMenu
-
-  var body: some View {
-    ForEach(commands.items, id: \.self) { item in
-      if !item.isHidden && !item.isAlternate {
-        if item.isSeparatorItem {
-          Divider()
-        } else if let submenu = item.submenu {
-          HaruActionGroup(item.title) {
-            AnyView(EditorSystemActions(commands: submenu))
-          }
-          .disabled(!item.isEnabled)
-        } else if !item.title.isEmpty {
-          Button {
-            let index = commands.index(of: item)
-            if index >= 0 { commands.performActionForItem(at: index) }
-          } label: {
-            if item.state == .on {
-              Label(item.title, systemImage: "checkmark")
-            } else {
-              Text(item.title)
-            }
-          }
-          .disabled(!item.isEnabled || item.action == nil)
-        }
-      }
-    }
+    let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+    menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
   }
 }

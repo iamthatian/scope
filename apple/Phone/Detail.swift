@@ -43,7 +43,7 @@ struct PhoneDetail: View {
               scale: .compact,
               popoverID: "phone-journal-date-\(row.id)"
             ) { date in
-              w.binding(row, \.date).wrappedValue = date
+              w.update(row.id) { $0.date = date }
               w.day = date
             }
 
@@ -78,12 +78,16 @@ struct PhoneDetail: View {
                 }
                 .onDisappear { titleDraft.flush(for: row.id, in: w) }
             #else
-              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
+              TaskTitleField(
+                text: .init(
+                  get: { (w.item(row.id) ?? row).title },
+                  set: { title in w.update(row.id) { $0.title = title } }),
+                editing: $editingTitle,
                 placeholder: "Add title", accessibilityTitle: "Add title", style: .title1)
             #endif
             NativeChoice(label: row.pinned ? "Unpin" : "Pin", title: "",
               symbol: row.pinned ? "pin.fill" : "pin", action: {
-                w.binding(row, \.pinned).wrappedValue = !row.pinned
+                w.update(row.id) { $0.pinned = !row.pinned }
               }).frame(width: 44)
             .haruTooltip(row.pinned ? "Unpin" : "Pin").accessibilityLabel(row.pinned ? "Unpin" : "Pin")
           }
@@ -101,7 +105,7 @@ struct PhoneDetail: View {
                   kind: w.kind, catalog: w.catalog,
                   collection: Binding(
                     get: { w.item(id)?.collectionID }, set: { w.assign(row, to: $0) }),
-                  tags: w.tags(for: row), managing: $w.managing)
+                  tags: Binding(get: { w.item(row.id)?.tagIDs }, set: { w.setTags($0, for: row.id) }), managing: $w.managing)
               }
             }.padding(.vertical, 12)
           }.foregroundStyle(.secondary)

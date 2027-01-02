@@ -4,6 +4,13 @@ import UIKit
 // Exercise the production controllers and collection layouts without opening a library.
 final class AppModel: ObservableObject {
   func item(_ id: UUID) -> UUID? { id }
+  var selectedHabit: String? = "Walk"
+}
+
+struct HabitPhonePage: View {
+  let w: AppModel
+  let record: String
+  var body: some View { Text(record) }
 }
 
 struct PhoneDetail: View {
@@ -16,6 +23,7 @@ struct PhoneDetail: View {
 
 @main
 struct PhoneWorkspaceSmoke: App {
+  @SwiftUI.State private var windowSource = PhoneWindowSource()
   @StateObject private var model = AppModel()
   @SwiftUI.State private var path = [UUID]()
   @SwiftUI.State private var tab = 0
@@ -26,16 +34,19 @@ struct PhoneWorkspaceSmoke: App {
     WindowGroup {
       PhoneTabs(selection: $tab, tabs: [
         PhoneTab(0, "Library", "book") {
-          PhoneWorkspace(w: model, path: $path, habitID: $habit, habitPage: { AnyView(Text($0)) }) {
+          PhoneWorkspace(w: model, path: $path, habitID: $habit) {
             Text("Library").navigationTitle("Library")
           }
         },
         PhoneTab(1, "Calendar", "calendar") { Text("Calendar") },
       ], hideBar: compact && !path.isEmpty)
+        .environment(\.phoneWindowSource, windowSource)
         .environment(\.horizontalSizeClass, compact ? .compact : .regular)
         .task {
           let id = UUID()
           try? await Task.sleep(for: .seconds(1))
+          guard let window = windowSource.window, let tabs = find(UITabBarController.self),
+            tabs.view.window === window, window.windowScene != nil else { return finish("FAIL scene ownership") }
           if ProcessInfo.processInfo.arguments.contains("--popover-only") {
             guard let tabs = find(UITabBarController.self), await checkGraphPopover(in: tabs) else {
               return finish("FAIL graph popover")
@@ -149,8 +160,10 @@ struct PhoneWorkspaceSmoke: App {
     let cells = PhoneTaskCells<Int>()
     cells.install(in: collection)
     let sections = [Array(0..<500), [500, 501], [502], [503]]
-    cells.update(collection, sections: sections, environment: EnvironmentValues()) { id in
-      AnyView(Text("Row \(id)").frame(height: id == 0 ? 112 : 48))
+    cells.update(collection, sections: sections) { id, reused in
+      let row = reused as? PhoneTaskGap ?? PhoneTaskGap()
+      row.height = id == 0 ? 112 : 48
+      return row
     }
     collection.layoutIfNeeded()
     collection.layoutIfNeeded()
@@ -175,7 +188,7 @@ struct PhoneWorkspaceSmoke: App {
   }
 
   private func find<T: UIViewController>(_ type: T.Type, matching: (T) -> Bool = { _ in true }) -> T? {
-    var queue = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
+    var queue = [windowSource.window?.rootViewController].compactMap { $0 }
     while let current = queue.popLast() {
       if let item = current as? T, matching(item) { return item }
       queue.append(contentsOf: current.children)

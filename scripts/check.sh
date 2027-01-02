@@ -2,6 +2,7 @@
 set -eu
 root="${0:A:h:h}"
 cd "$root"
+python3 scripts/check-native-ui.py
 python3 scripts/check-localization.py
 python3 scripts/check-interaction.py
 cargo test --workspace --locked --offline

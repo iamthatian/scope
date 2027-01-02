@@ -126,20 +126,15 @@ struct SearchActions<Record: Entity>: View {
     }
   }
 
-  struct TaskFilterPopover: View {
-    @ObservedObject var w: TaskList
-    var onDismiss: (() -> Void)? = nil
-    @SwiftUI.State private var category: String?
-    @SwiftUI.State private var search = ""
-    @Environment(\.dismiss) private var dismiss
-
-    private struct Option: Identifiable {
+  @MainActor struct TaskFilterOptions {
+    let w: TaskList
+    struct Option: Identifiable {
       let id: String
       let title: String
       var rule: TaskRule?
     }
 
-    private var categories: [Option] {
+    var categories: [Option] {
       [
         Option(id: "status", title: "Status"), Option(id: "priority", title: "Priority"),
         Option(id: "tag", title: "Label"), Option(id: "collectionID", title: "List"),
@@ -149,7 +144,7 @@ struct SearchActions<Record: Entity>: View {
       ]
     }
 
-    private func values(_ field: String) -> [Option] {
+    func values(_ field: String) -> [Option] {
       func choice(_ title: String, _ value: String = "", op: String = "is", exclude: Bool = false) -> Option {
         Option(id: "\(op):\(value):\(exclude)", title: title,
                rule: TaskRule(field: field, op: op, value: value, exclude: exclude))
@@ -175,6 +170,25 @@ struct SearchActions<Record: Entity>: View {
         return w.catalog.groups(field == "tag" ? .tag : .project).map { choice(w.catalog.label($0.id), $0.id) }
       }
     }
+
+    func isSelected(_ option: Option, _ conditions: [TaskList.FilterCondition]) -> Bool {
+      if let rule = option.rule {
+        return conditions.contains { $0.values.contains { $0.semanticallyEquals(rule) } }
+      }
+      return conditions.contains { $0.id == option.id }
+    }
+  }
+
+  struct TaskFilterPopover: View {
+    @ObservedObject var w: TaskList
+    var onDismiss: (() -> Void)? = nil
+    @SwiftUI.State private var category: String?
+    @SwiftUI.State private var search = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private typealias Option = TaskFilterOptions.Option
+    private var choices: TaskFilterOptions { TaskFilterOptions(w: w) }
+    private var categories: [Option] { choices.categories }
 
     private func back() {
       if category == nil { close() }
@@ -209,7 +223,7 @@ struct SearchActions<Record: Entity>: View {
     }
 
     var body: some View {
-      let options = (category.map(values) ?? categories).filter {
+      let options = (category.map(choices.values) ?? categories).filter {
         search.isEmpty || $0.title.localizedStandardContains(search)
       }
       let conditions = w.filterConditions
@@ -245,7 +259,7 @@ struct SearchActions<Record: Entity>: View {
         }
         let results = options.map { option in
           PickerResults.Result(id: option.id, title: option.title, detail: nil,
-            icon: isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil,
+            icon: choices.isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil,
             taskPriorityGlyph: category == "priority" ? TaskPriorityGlyph(priority: Int(option.rule?.value ?? "")) : nil)
         }
         PickerResults(results: results, placeholder: category == nil ? "Add filter" : "Search values",
@@ -273,13 +287,6 @@ struct SearchActions<Record: Entity>: View {
       #if os(macOS)
         .onExitCommand(perform: back)
       #endif
-    }
-
-    private func isSelected(_ option: Option, _ conditions: [TaskList.FilterCondition]) -> Bool {
-      if let rule = option.rule {
-        return conditions.contains { $0.values.contains { $0.semanticallyEquals(rule) } }
-      }
-      return conditions.contains { $0.id == option.id }
     }
   }
 
@@ -487,9 +494,9 @@ struct SearchActions<Record: Entity>: View {
   }
 #endif
 
-struct ActiveFilters<Record: Entity>: View {
-  @ObservedObject var w: Library<Record>
-  private var names: [String] {
+extension Library {
+  var activeFilterLabels: [String] {
+    let w = self
     let f = w.filter
     var result: [String] = []
     if !f.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -511,8 +518,12 @@ struct ActiveFilters<Record: Entity>: View {
     if let grouping = f.grouping { result.append(w.kind.groupingDisplayName(grouping)) }
     return result
   }
+}
+
+struct ActiveFilters<Record: Entity>: View {
+  @ObservedObject var w: Library<Record>
   var body: some View {
-    let labels = names
+    let labels = w.activeFilterLabels
     if !labels.isEmpty {
       HStack {
         Button {

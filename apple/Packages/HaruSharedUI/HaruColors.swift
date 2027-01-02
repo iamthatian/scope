@@ -29,44 +29,45 @@ enum HaruColors {
   // MARK: - Dynamic Color Helper
 
   #if os(macOS)
-    private static func dynamic(light: NSColor, dark: NSColor) -> Color {
-      Color(
-        nsColor: NSColor(name: nil) { appearance in
-          appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        }
-      )
-    }
-
-    private static func dynamic(
-      light: (CGFloat, CGFloat, CGFloat, CGFloat),
-      dark: (CGFloat, CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-      dynamic(
-        light: NSColor(srgbRed: light.0, green: light.1, blue: light.2, alpha: light.3),
-        dark: NSColor(srgbRed: dark.0, green: dark.1, blue: dark.2, alpha: dark.3)
-      )
+    typealias Native = NSColor
+    private static func adaptive(light: Native, dark: Native) -> Native {
+      NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+      }
     }
   #else
-    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
-      Color(
-        uiColor: UIColor { traits in
-          traits.userInterfaceStyle == .dark ? dark : light
-        }
-      )
-    }
-
-    private static func dynamic(
-      light: (CGFloat, CGFloat, CGFloat, CGFloat),
-      dark: (CGFloat, CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-      dynamic(
-        light: UIColor(red: light.0, green: light.1, blue: light.2, alpha: light.3),
-        dark: UIColor(red: dark.0, green: dark.1, blue: dark.2, alpha: dark.3)
-      )
+    typealias Native = UIColor
+    private static func adaptive(light: Native, dark: Native) -> Native {
+      UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light }
     }
   #endif
 
+  private static func dynamic(light: Native, dark: Native) -> Color {
+    Color(adaptive(light: light, dark: dark))
+  }
+
+  private typealias Components = (CGFloat, CGFloat, CGFloat, CGFloat)
+
+  private static func adaptive(light: Components, dark: Components) -> Native {
+    func native(_ rgba: Components) -> Native {
+      #if os(macOS)
+      NSColor(srgbRed: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
+      #else
+      UIColor(red: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
+      #endif
+    }
+    return adaptive(light: native(light), dark: native(dark))
+  }
+
+  private static func dynamic(light: Components, dark: Components) -> Color {
+    Color(adaptive(light: light, dark: dark))
+  }
+
   static func dynamicHex(light: UInt32, dark: UInt32, alpha: CGFloat = 1) -> Color {
+    Color(nativeHex(light: light, dark: dark, alpha: alpha))
+  }
+
+  static func nativeHex(light: UInt32, dark: UInt32, alpha: CGFloat = 1) -> Native {
     func components(_ hex: UInt32) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
       (
         CGFloat((hex >> 16) & 0xFF) / 255.0,
@@ -75,7 +76,7 @@ enum HaruColors {
         alpha
       )
     }
-    return dynamic(light: components(light), dark: components(dark))
+    return adaptive(light: components(light), dark: components(dark))
   }
 
   // MARK: - Text
@@ -272,7 +273,8 @@ enum HaruColors {
   // MARK: - Accent & Semantic Status
 
   /// Shared interactive accent for selection, controls, and navigation.
-  static let accent = dynamicHex(light: 0x5193ED, dark: 0xB8BAB8)
+  static let nativeAccent = nativeHex(light: 0x5193ED, dark: 0xB8BAB8)
+  static let accent = Color(nativeAccent)
 
   /// Ink-safe fill for primary actions with white labels (stronger contrast variant of accent in light mode).
   static var primaryAction: Color {
@@ -358,23 +360,6 @@ enum HaruColors {
   static var mediaCropBackdrop: Color { Color.black.opacity(0.55) }
   static var mediaToastSurface: Color { Color.black.opacity(0.82) }
 
-  /// Elevated surface used by the shared tooltip bubble.
-  static var tooltipSurface: Color {
-    #if os(macOS)
-      dynamic(
-        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.99),
-        dark: NSColor(srgbRed: 0.195, green: 0.200, blue: 0.212, alpha: 0.985)
-      )
-    #else
-      Color(uiColor: .secondarySystemBackground)
-    #endif
-  }
-
-  /// Soft shadow behind floating tooltip surfaces.
-  static func tooltipShadow(colorScheme: ColorScheme) -> Color {
-    Color.black.opacity(colorScheme == .dark ? 0.18 : 0.11)
-  }
-
   /// Ink-safe accent background for white foreground text (e.g., primary buttons).
   static func primaryFill(for kind: Kind) -> Color { kind.stamp }
 
@@ -414,15 +399,17 @@ enum HaruColors {
     )
   }
 
-  static var dataSage: Color {
-    dynamic(
+  static var dataSage: Color { Color(nativeDone) }
+  static var nativeDone: Native {
+    adaptive(
       light: (0.24, 0.54, 0.35, 1.0),
       dark: (0x8A / 255.0, 0xC4 / 255.0, 0x9B / 255.0, 1.0)
     )
   }
 
-  static var dataCoral: Color {
-    dynamic(
+  static var dataCoral: Color { Color(nativeOverdue) }
+  static var nativeOverdue: Native {
+    adaptive(
       light: (0.79, 0.28, 0.27, 1.0),
       dark: (0xF1 / 255.0, 0x7F / 255.0, 0x7D / 255.0, 1.0)
     )
@@ -435,8 +422,9 @@ enum HaruColors {
     )
   }
 
-  static var dataApricot: Color {
-    dynamic(
+  static var dataApricot: Color { Color(nativeBlocked) }
+  static var nativeBlocked: Native {
+    adaptive(
       light: (0.77, 0.42, 0.18, 1.0),
       dark: (0xE5 / 255.0, 0xAA / 255.0, 0x85 / 255.0, 1.0)
     )
@@ -584,32 +572,33 @@ enum HaruPaletteColor: String, CaseIterable, Identifiable {
   }
 
   /// Adaptive solid color calibrated for both light and dark Scope surfaces.
-  var color: Color {
+  var color: Color { Color(nativeColor) }
+  var nativeColor: HaruColors.Native {
     switch self {
-    case .red: HaruColors.dynamicHex(light: 0xEF5760, dark: 0xED7779)
-    case .coral: HaruColors.dynamicHex(light: 0xF47D70, dark: 0xF18F87)
-    case .terracotta: HaruColors.dynamicHex(light: 0xD88560, dark: 0xCC8B72)
-    case .orange: HaruColors.dynamicHex(light: 0xFFAA48, dark: 0xEDA66C)
-    case .peach: HaruColors.dynamicHex(light: 0xFFB594, dark: 0xF0BD9E)
-    case .gold: HaruColors.dynamicHex(light: 0xEAB84A, dark: 0xD8AA58)
-    case .yellow: HaruColors.dynamicHex(light: 0xF6D426, dark: 0xEACB73)
-    case .olive: HaruColors.dynamicHex(light: 0xB6BB68, dark: 0xB6BC78)
-    case .lime: HaruColors.dynamicHex(light: 0xA4CA50, dark: 0xB3CF83)
-    case .sage: HaruColors.dynamicHex(light: 0x91B99A, dark: 0xA2BD9B)
-    case .green: HaruColors.dynamicHex(light: 0x55BF79, dark: 0x7CC695)
-    case .forest: HaruColors.dynamicHex(light: 0x459B74, dark: 0x629D80)
-    case .mint: HaruColors.dynamicHex(light: 0x66CDB0, dark: 0x9DDCC3)
-    case .teal: HaruColors.dynamicHex(light: 0x42B7A9, dark: 0x75C7BF)
-    case .cyan: HaruColors.dynamicHex(light: 0x42B9D9, dark: 0x80C7DE)
-    case .sky: HaruColors.dynamicHex(light: 0x62B8F2, dark: 0x91C4EF)
-    case .blue: HaruColors.dynamicHex(light: 0x5193ED, dark: 0x83A9E9)
-    case .indigo: HaruColors.dynamicHex(light: 0x7779D9, dark: 0x9296DF)
-    case .lavender: HaruColors.dynamicHex(light: 0xAF9BE9, dark: 0xBAAFE7)
-    case .purple: HaruColors.dynamicHex(light: 0xA87BD9, dark: 0xBC93DA)
-    case .mauve: HaruColors.dynamicHex(light: 0xC58FB8, dark: 0xC49EBC)
-    case .pink: HaruColors.dynamicHex(light: 0xEF8BB4, dark: 0xE6A4C5)
-    case .brown: HaruColors.dynamicHex(light: 0xB8997D, dark: 0xB59A82)
-    case .gray: HaruColors.dynamicHex(light: 0xA0A5AF, dark: 0xA4A6AE)
+    case .red: HaruColors.nativeHex(light: 0xEF5760, dark: 0xED7779)
+    case .coral: HaruColors.nativeHex(light: 0xF47D70, dark: 0xF18F87)
+    case .terracotta: HaruColors.nativeHex(light: 0xD88560, dark: 0xCC8B72)
+    case .orange: HaruColors.nativeHex(light: 0xFFAA48, dark: 0xEDA66C)
+    case .peach: HaruColors.nativeHex(light: 0xFFB594, dark: 0xF0BD9E)
+    case .gold: HaruColors.nativeHex(light: 0xEAB84A, dark: 0xD8AA58)
+    case .yellow: HaruColors.nativeHex(light: 0xF6D426, dark: 0xEACB73)
+    case .olive: HaruColors.nativeHex(light: 0xB6BB68, dark: 0xB6BC78)
+    case .lime: HaruColors.nativeHex(light: 0xA4CA50, dark: 0xB3CF83)
+    case .sage: HaruColors.nativeHex(light: 0x91B99A, dark: 0xA2BD9B)
+    case .green: HaruColors.nativeHex(light: 0x55BF79, dark: 0x7CC695)
+    case .forest: HaruColors.nativeHex(light: 0x459B74, dark: 0x629D80)
+    case .mint: HaruColors.nativeHex(light: 0x66CDB0, dark: 0x9DDCC3)
+    case .teal: HaruColors.nativeHex(light: 0x42B7A9, dark: 0x75C7BF)
+    case .cyan: HaruColors.nativeHex(light: 0x42B9D9, dark: 0x80C7DE)
+    case .sky: HaruColors.nativeHex(light: 0x62B8F2, dark: 0x91C4EF)
+    case .blue: HaruColors.nativeHex(light: 0x5193ED, dark: 0x83A9E9)
+    case .indigo: HaruColors.nativeHex(light: 0x7779D9, dark: 0x9296DF)
+    case .lavender: HaruColors.nativeHex(light: 0xAF9BE9, dark: 0xBAAFE7)
+    case .purple: HaruColors.nativeHex(light: 0xA87BD9, dark: 0xBC93DA)
+    case .mauve: HaruColors.nativeHex(light: 0xC58FB8, dark: 0xC49EBC)
+    case .pink: HaruColors.nativeHex(light: 0xEF8BB4, dark: 0xE6A4C5)
+    case .brown: HaruColors.nativeHex(light: 0xB8997D, dark: 0xB59A82)
+    case .gray: HaruColors.nativeHex(light: 0xA0A5AF, dark: 0xA4A6AE)
     }
   }
 

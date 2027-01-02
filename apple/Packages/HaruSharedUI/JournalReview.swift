@@ -83,7 +83,7 @@
           }
 
           if let excerpt = w.excerpt(entry.id) {
-            excerpt
+            Text(excerpt)
               .font(.callout)
               .foregroundStyle(.secondary)
               .lineLimit(2)

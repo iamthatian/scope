@@ -1,4 +1,7 @@
+import Foundation
+#if os(iOS)
 import SwiftUI
+#endif
 
 extension Kind {
   var linkPlaceholder: String {
@@ -45,6 +48,7 @@ extension Library {
   }
 }
 
+#if os(iOS)
 struct LinkPickerView: View {
   let targets: [LinkTarget]
   var placeholder: String = "Search or paste URL…"
@@ -52,7 +56,6 @@ struct LinkPickerView: View {
   let onCancel: () -> Void
 
   @State private var query = ""
-  @State private var selectedIndex = 0
   @FocusState private var focused: Bool
 
   private enum Choice: Identifiable {
@@ -120,11 +123,9 @@ struct LinkPickerView: View {
         TextField(placeholder, text: $query)
           .textFieldStyle(.plain)
           .focused($focused)
-          #if os(iOS)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-          #endif
-          .onSubmit { commit(selectedIndex) }
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .onSubmit { commit(0) }
         if !query.isEmpty {
           Button {
             query = ""
@@ -155,46 +156,25 @@ struct LinkPickerView: View {
         .frame(maxWidth: .infinity, minHeight: 100)
         .padding(16)
       } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(spacing: 2) {
-              ForEach(currentChoices.indices, id: \.self) { index in
-                let choice = currentChoices[index]
-                let isSelected = index == selectedIndex
-                Button {
-                  commitChoice(choice)
-                } label: {
-                  row(for: choice, selected: isSelected)
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(String(localized: "Insert link"))
-                .id(index)
+        ScrollView {
+          LazyVStack(spacing: 2) {
+            ForEach(currentChoices.indices, id: \.self) { index in
+              let choice = currentChoices[index]
+              let isSelected = index == 0
+              Button {
+                commitChoice(choice)
+              } label: {
+                row(for: choice, selected: isSelected)
               }
+              .buttonStyle(.plain)
+              .haruTooltip(String(localized: "Insert link"))
+              .id(index)
             }
-            .padding(6)
           }
-          .onChange(of: selectedIndex) {
-            proxy.scrollTo(selectedIndex)
-          }
+          .padding(6)
         }
       }
     }
-    #if os(macOS)
-      .frame(width: 320, height: 280)
-      .onKeyPress(.downArrow) {
-        move(1)
-        return .handled
-      }
-      .onKeyPress(.upArrow) {
-        move(-1)
-        return .handled
-      }
-      .onKeyPress(.escape) {
-        onCancel()
-        return .handled
-      }
-    #endif
-    .onChange(of: query) { selectedIndex = 0 }
     .onAppear { focused = true }
   }
 
@@ -230,12 +210,6 @@ struct LinkPickerView: View {
     .background(.tint.opacity(selected ? 0.16 : 0), in: .rect(cornerRadius: 7))
   }
 
-  private func move(_ delta: Int) {
-    let count = choices.count
-    guard count > 0 else { return }
-    selectedIndex = (selectedIndex + delta + count) % count
-  }
-
   private func commit(_ index: Int) {
     let current = choices
     if current.indices.contains(index) {
@@ -254,6 +228,7 @@ struct LinkPickerView: View {
     }
   }
 }
+#endif
 
 extension String {
   func localizedCaseInsensitiveHasPrefix(_ prefix: String) -> Bool {

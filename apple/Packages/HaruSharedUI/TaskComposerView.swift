@@ -1236,9 +1236,6 @@
   }
 
   struct ComposerPriorityPopover: View {
-    #if HARU_BENCH && os(iOS)
-      @MainActor static var didPresent: ((ComposerPriorityPopover) -> Void)?
-    #endif
     let selected: Int?
     let onSelect: (Int?) -> Void
 
@@ -1251,9 +1248,6 @@
       }
       .padding(8)
       .frame(width: 170)
-      #if HARU_BENCH && os(iOS)
-        .onAppear { Self.didPresent?(self) }
-      #endif
     }
 
     private func priorityRow(_ glyph: TaskPriorityGlyph) -> some View {

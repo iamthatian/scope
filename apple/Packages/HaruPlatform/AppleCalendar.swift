@@ -1,5 +1,7 @@
 #if TASKS || JOURNAL
-  import SwiftUI
+  import Combine
+  import CoreGraphics
+  import Foundation
   import EventKit
 
   // Presentations own their dates and results. EventKit authorization and

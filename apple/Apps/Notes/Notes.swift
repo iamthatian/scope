@@ -38,7 +38,7 @@ struct Product: View {
     } else {
       if targets.count == 1 {
         HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
-          w.binding(row, \.pinned).wrappedValue.toggle()
+          w.update(row.id) { $0.pinned.toggle() }
         }
       }
       HaruActionGroup("Move to Folder", systemImage: "folder") {
@@ -598,7 +598,7 @@ struct Product: View {
           HaruButton("Note details", systemImage: "info.circle") { w.inspecting = row }
         }
         HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
-          w.binding(row, \.pinned).wrappedValue.toggle()
+          w.update(row.id) { $0.pinned.toggle() }
         }
         Divider()
         HaruButton("Move “\(row.name)” to Trash", role: .destructive) { w.trash(row) }

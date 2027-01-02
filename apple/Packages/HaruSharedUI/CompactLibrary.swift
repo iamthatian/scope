@@ -147,7 +147,7 @@ struct CompactItem: View {
         #endif
       }
       if let excerpt = w.excerpt(row.id) {
-        excerpt.lineLimit(w.kind == .journal ? 4 : 2).font(.subheadline).foregroundStyle(.secondary)
+        Text(excerpt).lineLimit(w.kind == .journal ? 4 : 2).font(.subheadline).foregroundStyle(.secondary)
       } else {
         #if NOTES
           let preview = row.listPreview(matching: w.query)

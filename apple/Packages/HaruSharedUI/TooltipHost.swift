@@ -2,94 +2,57 @@ import SwiftUI
 
 #if os(macOS)
   import AppKit
+#else
+  import UIKit
 #endif
 
-private struct TooltipBubbleSizeKey: PreferenceKey {
-  static let defaultValue: CGSize = .zero
-  static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
-    let next = nextValue()
-    if next != .zero {
-      value = next
-    }
-  }
-}
-
-/// Window-level SwiftUI overlay that renders the active tooltip above all clipped scroll views,
-/// split-view sidebars, and toolbars without stealing keyboard focus or blocking underlying clicks.
-struct TooltipHostOverlay: View {
+/// The same transparent presentation anchor carries window-local suggestions and tooltips.
+private struct TooltipHostOverlay: View {
   let coordinator: TooltipCoordinator
-
-  @SwiftUI.State private var measuredSize: CGSize = .zero
+  @Environment(\.haruCommandRegistry) private var registry
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.layoutDirection) private var direction
+  #if os(iOS)
+  @Environment(\.dynamicTypeSize) private var typeSize
+  #endif
 
   var body: some View {
     GeometryReader { proxy in
-      // Embedded editor hosting views can extend under the window title bar.
-      // Solve in the same space as the triggers, then position locally in this overlay.
       let bounds = proxy.frame(in: .global)
-      ZStack(alignment: .topLeading) {
-        #if os(macOS)
-          MacTooltipWindowRegistrar(coordinator: coordinator, container: bounds)
-            .frame(width: bounds.width, height: bounds.height)
-            .allowsHitTesting(false)
-        #endif
-        if let request = coordinator.phase.visibleRequest {
+      let request = coordinator.phase.visibleRequest
+      let item = request?.content.resolved(using: registry ?? .shared)
+      let dark = scheme == .dark
+      let highContrast = contrast == .increased
+      let rtl = direction == .rightToLeft
+      let animate = !reduceMotion
+      #if os(iOS)
+      let _ = typeSize
+      #endif
+      PresentationAnchorView { anchor in
+        let layer: TooltipOverlay
+        if let existing = anchor.subviews.first as? TooltipOverlay {
+          layer = existing
+        } else {
+          layer = TooltipOverlay(frame: anchor.bounds)
           #if os(macOS)
-            MacTooltipOverlay(request: request, container: bounds, coordinator: coordinator)
-              .frame(width: bounds.width, height: bounds.height)
-              .transition(.opacity)
-              .id(request.id)
+          layer.autoresizingMask = [.width, .height]
           #else
-          let effectiveSize = measuredSize == .zero
-            ? CGSize(width: TooltipStyle.maxWidth, height: TooltipStyle.estimatedHeight)
-            : measuredSize
-          let resolved = TooltipPlacementSolver.resolve(
-            anchorRect: request.anchorRect,
-            tooltipSize: effectiveSize,
-            containerBounds: bounds,
-            preferred: request.content.preferredPlacement
-          )
-
-          TooltipBubble(
-            content: request.content,
-            onHoverChanged: { hovering in
-              coordinator.setBubbleHovered(hovering)
-            }
-          )
-          .background(
-            GeometryReader { bubbleProxy in
-              Color.clear.preference(key: TooltipBubbleSizeKey.self, value: bubbleProxy.size)
-            }
-          )
-          .opacity(measuredSize == .zero ? 0 : 1)
-          .position(resolved.center(in: bounds))
-          .transition(.opacity)
-          .id(request.id)
+          layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
           #endif
+          anchor.addSubview(layer)
         }
+        layer.update(coordinator: coordinator, request: request, item: item, container: bounds,
+          dark: dark, contrast: highContrast, rtl: rtl, animate: animate)
       }
-      .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
-      .onAppear {
-        coordinator.updateContainerBounds(bounds)
-      }
-      .onChange(of: bounds) { _, newBounds in
-        coordinator.updateContainerBounds(newBounds)
-      }
-    }
-    .onPreferenceChange(TooltipBubbleSizeKey.self) { size in
-      if size != .zero, size != measuredSize {
-        measuredSize = size
+      .frame(width: bounds.width, height: bounds.height)
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+      .onChange(of: bounds, initial: true) { _, current in
+        coordinator.updateContainerBounds(current)
       }
     }
-    .onChange(of: coordinator.phase.visibleRequest?.id) { _, _ in
-      measuredSize = .zero
-    }
-    .animation(
-      coordinator.phase.isVisible
-        ? .easeOut(duration: reduceMotion ? 0.01 : coordinator.policy.fadeInDuration)
-        : .easeOut(duration: reduceMotion ? 0.01 : coordinator.policy.fadeOutDuration),
-      value: coordinator.phase.visibleRequest?.id
-    )
   }
 }
 
@@ -338,148 +301,186 @@ extension NSView {
     super.viewWillMove(toWindow: newWindow)
   }
 }
-
-/// Keeps the window's `TooltipCoordinator` registered for AppKit views even while no tooltip is visible.
-private struct MacTooltipWindowRegistrar: NSViewRepresentable {
-  let coordinator: TooltipCoordinator
-  let container: CGRect
-
-  func makeNSView(context: Context) -> Anchor { Anchor() }
-  func updateNSView(_ view: Anchor, context: Context) {
-    view.update(coordinator: coordinator, container: container)
-  }
-  static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.unregister() }
-
-  final class Anchor: NSView {
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    private weak var coordinator: TooltipCoordinator?
-    private weak var registeredWindow: NSWindow?
-    private var container: CGRect = .zero
-
-    func update(coordinator: TooltipCoordinator, container: CGRect) {
-      self.coordinator = coordinator
-      self.container = container
-      sync()
-    }
-
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      sync()
-    }
-
-    func unregister() {
-      if let registeredWindow, let coordinator {
-        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator, overlay: self)
-      }
-      registeredWindow = nil
-    }
-
-    private func sync() {
-      if let registeredWindow, registeredWindow !== window, let coordinator {
-        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator, overlay: self)
-        self.registeredWindow = nil
-      }
-      if let window, let coordinator {
-        HaruWindowTooltips.register(window: window, coordinator: coordinator, overlay: self, container: container)
-        registeredWindow = window
-      }
-    }
-  }
-}
-
-/// Measure and position only the active bubble. The overlay is transparent to
-/// hit testing, including clicks through the area occupied by its shadow.
-private struct MacTooltipOverlay: NSViewRepresentable {
-  let request: TooltipRequest
-  let container: CGRect
-  let coordinator: TooltipCoordinator
-
-  func makeNSView(context: Context) -> Overlay { Overlay() }
-  func updateNSView(_ view: Overlay, context: Context) {
-    let maxWidth = min(TooltipStyle.maxWidth, max(1, container.width - 16))
-    let colorScheme = context.environment.colorScheme
-    let content = TooltipBubble(content: request.content)
-      .environment(\.haruCommandRegistry, context.environment.haruCommandRegistry)
-      .environment(\.colorScheme, colorScheme)
-      .padding(Overlay.margin)
-    view.place(
-      AnyView(content),
-      request: request,
-      container: container,
-      maxWidth: maxWidth,
-      colorScheme: colorScheme,
-      coordinator: coordinator
-    )
-  }
-
-  final class Overlay: NSView {
-    static let margin = TooltipStyle.shadowRadius * 2
-    private var bubble: NSHostingView<AnyView>?
-    /// `sizingOptions = []` keeps the rendered host manually positioned, but
-    /// leaves `NSHostingView.fittingSize` at zero. A controller answers
-    /// `sizeThatFits(in:)` for the proposed width instead.
-    private var sizer: NSHostingController<AnyView>?
-    private var area: NSTrackingArea?
-    private weak var coordinator: TooltipCoordinator?
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func place(
-      _ content: AnyView,
-      request: TooltipRequest,
-      container: CGRect,
-      maxWidth: CGFloat,
-      colorScheme: ColorScheme,
-      coordinator: TooltipCoordinator
-    ) {
-      self.coordinator = coordinator
-      let host: NSHostingView<AnyView>
-      if let bubble {
-        host = bubble
-        host.rootView = content
-      } else {
-        host = NSHostingView(rootView: content)
-        host.sizingOptions = []
-        bubble = host
-        addSubview(host)
-      }
-      host.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
-      let pad = Self.margin
-      let measure: NSHostingController<AnyView>
-      if let sizer {
-        measure = sizer
-        measure.rootView = content
-      } else {
-        measure = NSHostingController(rootView: content)
-        sizer = measure
-      }
-      let fitted = measure.sizeThatFits(in: CGSize(width: maxWidth + 2 * pad, height: 10_000))
-      let tooltipSize = CGSize(
-        width: min(maxWidth, max(1, ceil(fitted.width - 2 * pad))),
-        height: max(1, ceil(fitted.height - 2 * pad))
-      )
-      let result = TooltipPlacementSolver.resolve(
-        anchorRect: request.anchorRect,
-        tooltipSize: tooltipSize,
-        containerBounds: container,
-        preferred: request.content.preferredPlacement
-      )
-      let rect = result.frame.offsetBy(dx: -container.minX, dy: -container.minY)
-      let hostFrame = rect.insetBy(dx: -pad, dy: -pad)
-      if host.frame != hostFrame { host.frame = hostFrame }
-      host.layoutSubtreeIfNeeded()
-      if area?.rect != rect {
-        if let area { removeTrackingArea(area) }
-        let next = NSTrackingArea(rect: rect, options: [.activeInKeyWindow, .mouseEnteredAndExited],
-          owner: self, userInfo: nil)
-        addTrackingArea(next)
-        area = next
-      }
-    }
-
-    override func mouseEntered(with event: NSEvent) { coordinator?.setBubbleHovered(true) }
-    override func mouseExited(with event: NSEvent) { coordinator?.setBubbleHovered(false) }
-  }
-}
 #endif
+
+#if os(macOS)
+private typealias TooltipSurface = NSView
+#else
+private typealias TooltipSurface = UIView
+#endif
+
+/// Presentation is local to the registered anchor. Only the small bubble draws,
+/// and the pointer continues to reach the underlying window during fade-out.
+private final class TooltipOverlay: TooltipSurface {
+  private weak var coordinator: TooltipCoordinator?
+  private var container = CGRect.zero
+  private var activeID: AnyHashable?
+  private var bubble: Drawing?
+  private var hoverRect = CGRect.null
+
+  #if os(macOS)
+  private var area: NSTrackingArea?
+  private weak var registeredWindow: NSWindow?
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if let registeredWindow, registeredWindow !== next, let coordinator {
+      HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator, overlay: self)
+      self.registeredWindow = nil
+    }
+    super.viewWillMove(toWindow: next)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    register()
+  }
+
+  private func register() {
+    guard let window, let coordinator else { return }
+    HaruWindowTooltips.register(window: window, coordinator: coordinator, overlay: self, container: container)
+    registeredWindow = window
+  }
+
+  override func mouseEntered(with event: NSEvent) { coordinator?.setBubbleHovered(true) }
+  override func mouseExited(with event: NSEvent) { coordinator?.setBubbleHovered(false) }
+  #else
+  private lazy var hover = UIHoverGestureRecognizer(target: self, action: #selector(moved))
+  private var inside = false
+
+  override func willMove(toWindow newWindow: UIWindow?) {
+    if window !== newWindow { hover.view?.removeGestureRecognizer(hover) }
+    super.willMove(toWindow: newWindow)
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    trackHover()
+  }
+
+  private func trackHover() {
+    if hoverRect.isNull || window == nil {
+      hover.view?.removeGestureRecognizer(hover)
+      inside = false
+    } else if hover.view !== window {
+      hover.cancelsTouchesInView = false
+      window?.addGestureRecognizer(hover)
+    }
+  }
+
+  @objc private func moved(_ gesture: UIHoverGestureRecognizer) {
+    let hovering = (gesture.state == .began || gesture.state == .changed)
+      && hoverRect.contains(gesture.location(in: self))
+    guard hovering != inside else { return }
+    inside = hovering
+    coordinator?.setBubbleHovered(hovering)
+  }
+  #endif
+
+  private func track(_ rect: CGRect) {
+    guard rect != hoverRect else { return }
+    hoverRect = rect
+    #if os(macOS)
+    if let area { removeTrackingArea(area); self.area = nil }
+    guard !rect.isNull else { return }
+    let next = NSTrackingArea(rect: rect, options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil)
+    addTrackingArea(next)
+    area = next
+    #else
+    trackHover()
+    #endif
+  }
+
+  func update(coordinator: TooltipCoordinator, request: TooltipRequest?, item: HaruTooltipContent?,
+    container: CGRect, dark: Bool, contrast: Bool, rtl: Bool, animate: Bool) {
+    #if os(macOS)
+    if let previous = self.coordinator, previous !== coordinator, let registeredWindow {
+      HaruWindowTooltips.unregister(window: registeredWindow, coordinator: previous, overlay: self)
+    }
+    #endif
+    self.coordinator = coordinator
+    self.container = container
+    #if os(macOS)
+    register()
+    #else
+    isUserInteractionEnabled = false
+    backgroundColor = .clear
+    #endif
+
+    if activeID != request?.id, let old = bubble {
+      bubble = nil
+      activeID = nil
+      track(.null)
+      old.dismiss(duration: animate ? coordinator.policy.fadeOutDuration : 0)
+    }
+    guard let request, let item else { return }
+    let layout = TooltipBubble(item, maxWidth: container.width - 2 * TooltipPlacementSolver.defaultEdgeInset,
+      dark: dark, contrast: contrast, rtl: rtl)
+    let position = TooltipPlacementSolver.resolve(anchorRect: request.anchorRect, tooltipSize: layout.size,
+      containerBounds: container, preferred: item.preferredPlacement)
+    let rect = position.frame.offsetBy(dx: -container.minX, dy: -container.minY)
+    let drawing = bubble ?? Drawing(frame: .zero)
+    drawing.frame = rect.insetBy(dx: -TooltipBubble.margin, dy: -TooltipBubble.margin)
+    drawing.layoutData = layout
+    #if os(macOS)
+    drawing.wantsLayer = true
+    drawing.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    drawing.needsDisplay = true
+    #else
+    drawing.backgroundColor = .clear
+    drawing.overrideUserInterfaceStyle = dark ? .dark : .light
+    drawing.setNeedsDisplay()
+    #endif
+    if drawing.superview == nil {
+      addSubview(drawing)
+      if animate { drawing.reveal(duration: coordinator.policy.fadeInDuration) }
+    }
+    bubble = drawing
+    activeID = request.id
+    track(rect)
+  }
+
+  private final class Drawing: TooltipSurface {
+    var layoutData: TooltipBubble?
+    private let origin = CGPoint(x: TooltipBubble.margin, y: TooltipBubble.margin)
+
+    #if os(macOS)
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+      guard let context = NSGraphicsContext.current?.cgContext else { return }
+      layoutData?.draw(in: context, at: origin)
+    }
+    #else
+    override func draw(_ rect: CGRect) {
+      guard let context = UIGraphicsGetCurrentContext() else { return }
+      layoutData?.draw(in: context, at: origin)
+    }
+    #endif
+
+    func reveal(duration: TimeInterval) {
+      #if os(macOS)
+      alphaValue = 0
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = duration
+        animator().alphaValue = 1
+      }
+      #else
+      alpha = 0
+      UIView.animate(withDuration: duration) { self.alpha = 1 }
+      #endif
+    }
+
+    func dismiss(duration: TimeInterval) {
+      guard duration > 0 else { removeFromSuperview(); return }
+      #if os(macOS)
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = duration
+        animator().alphaValue = 0
+      } completionHandler: { [weak self] in self?.removeFromSuperview() }
+      #else
+      UIView.animate(withDuration: duration, animations: { self.alpha = 0 }) { _ in self.removeFromSuperview() }
+      #endif
+    }
+  }
+}

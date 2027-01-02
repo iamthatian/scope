@@ -1,4 +1,9 @@
-import SwiftUI
+import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 enum SuggestionKey { case up, down, accept, cancel }
 
@@ -175,23 +180,6 @@ extension WritingAction {
     }) { return nil }
     return Writing.Edit(anchor: nil, body: edited, location: range.location + opening.utf16.count,
                         length: value.utf16.count)
-  }
-}
-
-struct HighlightChoices: View {
-  let perform: (WritingAction) -> Void
-  var body: some View {
-    ForEach(WritingAction.colors) { action in
-      Button { perform(action) } label: {
-        if let shade = HighlightShade(rawValue: action.marker) {
-          Label { Text(verbatim: action.title) } icon: {
-            Image(systemName: "circle.fill").foregroundStyle(Color(shade.color))
-          }
-        } else {
-          Label("Remove highlight", systemImage: "eraser")
-        }
-      }
-    }
   }
 }
 

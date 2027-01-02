@@ -13,6 +13,8 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
   #if JOURNAL
     @Published var secret: PrivateDraft?
   #endif
+  fileprivate let viewer = ImagePresentation()
+  fileprivate let cropEditor = ImagePresentation()
   @Published var lightbox: ImageViewerRequest?
   var applyDraftCrop: ((String, Data, Int, Int) throws -> Void)?
   @Published var cropping: ImageViewerRequest?
@@ -82,22 +84,23 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
     cropping = request
   }
 
-  func copyImage(data: Data, library: Library<Record>) {
+  @discardableResult func copyImage(data: Data, library: Library<Record>) -> Bool {
     guard let image = ImageTransform.fullImage(data) else {
       library.error = "This image could not be read."
-      return
+      return false
     }
     #if os(macOS)
       let board = NSPasteboard.general
       board.clearContents()
       guard board.writeObjects([NSImage(cgImage: image, size: .zero)]) else {
         library.error = "This image could not be copied."
-        return
+        return false
       }
     #else
       UIPasteboard.general.image = UIImage(cgImage: image)
     #endif
     library.feedback.success("Image copied")
+    return true
   }
 
   func saveCopy(key: String, name: String, library: Library<Record>, rowID: UUID, supplied: Data? = nil) {
@@ -264,12 +267,15 @@ enum AttachmentFactory {
   }
 }
 
-private struct AttachmentGallery<Record: Entity>: View {
-  let presenter: AttachmentPresenter<Record>
+private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
+  #if os(iOS)
+    @Environment(\.phoneWindowSource) private var windowSource
+  #endif
+  @ObservedObject var presenter: AttachmentPresenter<Record>
   let library: Library<Record>
-  @State var request: ImageViewerRequest
+  let rowID: UUID
 
-  private var images: [AttachmentRecord] {
+  private func images(_ request: ImageViewerRequest) -> [AttachmentRecord] {
     guard let row = library.item(request.rowID), let files = row.attachments else { return [] }
     var seen = Set<String>()
     let embedded = (row.embeds ?? []).sorted { $0.offset < $1.offset }.compactMap { files[$0.id] }
@@ -277,87 +283,94 @@ private struct AttachmentGallery<Record: Entity>: View {
     return (embedded + all).filter { $0.kind == .image && seen.insert($0.id).inserted }
   }
 
-  private func navigate(_ file: AttachmentRecord) {
-    do {
-      let bytes = try library.file(file.key, for: request.rowID)
-      request = ImageViewerRequest(recordID: file.id, rowID: request.rowID,
-        key: file.key, name: file.name, data: bytes)
-    } catch { library.error = error.localizedDescription }
-  }
-
-  private func copyLink() {
-    let link = "haru-file:" + request.key
-    #if os(macOS)
-      let board = NSPasteboard.general
-      board.clearContents()
-      guard board.setString(link, forType: .string) else { return }
-    #else
-      UIPasteboard.general.string = link
-    #endif
-    library.feedback.post(.linkCopied())
-  }
-
-  var body: some View {
-    let files = images
+  private func showImage(_ request: ImageViewerRequest) {
+    let files = images(request)
     let index = files.firstIndex { $0.id == request.recordID } ?? files.firstIndex { $0.key == request.key }
     let previous = index.flatMap { $0 > 0 ? files[$0 - 1] : nil }
     let next = index.flatMap { $0 + 1 < files.count ? files[$0 + 1] : nil }
-    ImageLightboxView(
-      request: request,
-      onCopy: { presenter.copyImage(data: request.data, library: library) },
-      onCrop: request.recordID.map { _ in
-        { presenter.beginCrop(request) }
+    let actions = ViewerActions(
+      copy: { [weak presenter, weak library] in
+        if let library, let presenter, presenter.copyImage(data: request.data, library: library) {
+          presenter.viewer.confirm(String(localized: "Image copied"))
+        }
       },
-      onLink: copyLink,
-      onDownload: {
+      crop: request.recordID == nil ? nil : { [weak presenter] in presenter?.beginCrop(request) },
+      link: { [weak presenter, weak library] in
+        let link = "haru-file:" + request.key
+        #if os(macOS)
+          let board = NSPasteboard.general
+          board.clearContents()
+          guard board.setString(link, forType: .string) else { return }
+        #else
+          UIPasteboard.general.string = link
+        #endif
+        library?.feedback.post(.linkCopied())
+        presenter?.viewer.confirm(String(localized: "Link copied"))
+      },
+      download: { [weak presenter, weak library] in
+        guard let library, let presenter else { return }
+        #if os(iOS)
+          presenter.lightbox = nil
+        #endif
         presenter.saveCopy(key: request.key, name: request.name, library: library,
           rowID: request.rowID, supplied: request.data)
       },
-      onPrevious: previous.map { file in { navigate(file) } },
-      onNext: next.map { file in { navigate(file) } },
-      onClose: { presenter.lightbox = nil },
-      panelID: presenter.lightbox?.id
+      previous: previous.map { file in { [weak presenter, weak library] in
+        guard let library else { return }
+        presenter?.presentPreview(key: file.key, name: file.name, library: library, rowID: request.rowID, recordID: file.id)
+      } },
+      next: next.map { file in { [weak presenter, weak library] in
+        guard let library else { return }
+        presenter?.presentPreview(key: file.key, name: file.name, library: library, rowID: request.rowID, recordID: file.id)
+      } },
+      close: { [weak presenter] in presenter?.lightbox = nil }
     )
-    .id(request.id)
+    present(request, actions, using: presenter.viewer)
   }
-}
 
-private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
-  @ObservedObject var presenter: AttachmentPresenter<Record>
-  let library: Library<Record>
-  let rowID: UUID
+  private func showCrop(_ request: ImageViewerRequest) {
+    let actions = ViewerActions(apply: { [weak presenter, weak library] data, width, height in
+      guard let presenter, let library else { return }
+      if let recordID = request.recordID {
+        do {
+          if let apply = presenter.applyDraftCrop {
+            try apply(recordID, data, width, height)
+          } else if library.item(request.rowID)?.attachments?[recordID]?.key == request.key {
+            try library.replaceAttachment(recordID, bytes: data, width: width, height: height, in: request.rowID)
+          } else { throw CocoaError(.fileWriteFileExists) }
+        } catch { library.error = error.localizedDescription; return }
+      }
+      presenter.cropping = nil
+      if presenter.lightbox?.key == request.key { presenter.lightbox = nil }
+    }, close: { [weak presenter] in presenter?.cropping = nil })
+    present(request, actions, using: presenter.cropEditor)
+  }
+
+  private func present(_ request: ImageViewerRequest, _ actions: ViewerActions, using session: ImagePresentation) {
+    #if os(macOS)
+      guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+    #else
+      guard let window = windowSource?.window else {
+        if session === presenter.viewer { presenter.lightbox = nil }
+        else { presenter.cropping = nil }
+        library.error = String(localized: "Unable to open image.")
+        return
+      }
+    #endif
+    session.show(request, actions: actions, in: window)
+  }
 
   func body(content: Content) -> some View {
     content
-      .imagePresentation($presenter.lightbox, fullWindow: true) { request in
-        AttachmentGallery(presenter: presenter, library: library, request: request)
-          .haruFeedbackHost(library.feedback)
-          #if !os(macOS)
-          .haruTooltipHost()
-          #endif
+      .onChange(of: presenter.lightbox?.id, initial: true) {
+        if let request = presenter.lightbox { showImage(request) } else { presenter.viewer.close() }
       }
-      .imagePresentation($presenter.cropping) { request in
-        ImageCropSheet(
-          request: request,
-          onApply: { data, width, height in
-            if let recordID = request.recordID {
-              do {
-                if let apply = presenter.applyDraftCrop {
-                  try apply(recordID, data, width, height)
-                } else if library.item(request.rowID)?.attachments?[recordID]?.key == request.key {
-                  try library.replaceAttachment(
-                    recordID, bytes: data, width: width, height: height, in: request.rowID)
-                } else { throw CocoaError(.fileWriteFileExists) }
-              } catch { library.error = error.localizedDescription; return }
-            }
-            if presenter.lightbox?.key == request.key { presenter.lightbox = nil }
-            presenter.cropping = nil
-          },
-          onCancel: { presenter.cropping = nil }
-        )
-        #if !os(macOS)
-        .haruTooltipHost()
-        #endif
+      .onChange(of: presenter.cropping?.id, initial: true) {
+        if let request = presenter.cropping { showCrop(request) } else { presenter.cropEditor.close() }
+      }
+      .onDisappear {
+        presenter.cropEditor.close()
+        presenter.viewer.close()
       }
       .fileExporter(
         isPresented: $presenter.saving,

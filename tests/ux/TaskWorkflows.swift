@@ -2261,10 +2261,10 @@ import SwiftUI
     await another.refresh(w) { _, _ in (merged, "test-etag") }
     precondition(w.item(pr.id)?.revision == revision && w.item(pr.id)?.completed == nil)
     let old = w.item(pr.id)!
-    w.binding(old, \.githubURL).wrappedValue = "https://github.com/example/project/pull/25"
+    w.update(old.id) { $0.githubURL = "https://github.com/example/project/pull/25" }
     precondition(!watcher.accept("merged", for: old, in: w))
     precondition(w.item(pr.id)?.githubWatch == nil && w.item(pr.id)?.githubState == nil)
-    w.binding(w.item(next.id)!, \.taskDate).wrappedValue = TaskDate(.now)
+    w.update(next.id) { $0.taskDate = TaskDate(.now) }
     precondition(w.item(next.id)?.pinned == true)
     precondition(w.change([w.item(next.id)!], "priority", .number(3)))
     precondition(w.item(next.id)?.focusStart != nil)

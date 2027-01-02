@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 /// Preferred side relative to the anchor control where a tooltip should be placed.
 enum TooltipPlacement: Hashable, Sendable {

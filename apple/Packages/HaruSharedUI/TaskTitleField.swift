@@ -658,7 +658,7 @@ struct EntryTitleField: View {
       guard let current = w.item(row.id), !current.trashed else { return }
       let trimmed = value.trimmingCharacters(in: .newlines)
       let title = trimmed.isEmpty ? nil : trimmed
-      if current.title != title { w.binding(current, \.title).wrappedValue = title }
+      if current.title != title { w.update(current.id) { $0.title = title } }
     })
     #if os(macOS)
     TaskTitleField(text: text, editing: $editing, size: 28, completed: false,

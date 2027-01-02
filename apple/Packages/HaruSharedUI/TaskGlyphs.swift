@@ -165,6 +165,14 @@
     let accessibilityHint: String
     let tooltip: String
 
+    #if os(iOS)
+    var nativeTint: UIColor {
+      if isCompleted { return HaruColors.nativeDone }
+      guard !isCanceled, let stage, glyph.isWorkflow || stage.category != "ready" else { return .secondaryLabel }
+      return HaruPaletteColor(rawValue: stage.color.lowercased())?.nativeColor ?? HaruColors.nativeAccent
+    }
+    #endif
+
     /// Completion controls use subtle accent ring/fill hover styling rather than
     /// previewing a completed checkmark before the user acts.
     var showsCompletionPreviewOnHover: Bool {

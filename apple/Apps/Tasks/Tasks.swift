@@ -1235,7 +1235,7 @@ struct TaskDetailView: View {
           row.pinned ? "Unpin" : "Pin",
           systemImage: row.pinned ? "pin.slash" : "pin"
         ) {
-          w.binding(row, \.pinned).wrappedValue.toggle()
+          w.update(row.id) { $0.pinned.toggle() }
         }
         HaruActionGroup("Relationships", systemImage: "link") {
           HaruButton("Blocked by…", systemImage: "hand.raised") { w.present(.require, [row]) }
@@ -1344,7 +1344,11 @@ struct TaskDetailView: View {
 
           // Description & inline attachments
           TaskDetails(
-            w: w, row: row, text: w.binding(row, \.body), query: w.query,
+            w: w, row: row,
+            text: .init(
+              get: { (w.item(row.id) ?? row).body },
+              set: { w.replacePlainText($0, for: row.id) }),
+            query: w.query,
             focusTitle: { titleFocusRequest += 1 },
             findSession: findSession
           )

@@ -1,3 +1,4 @@
+import Combine
 import AVKit
 import AVFoundation
 import ImageIO
@@ -121,46 +122,10 @@ import SwiftUI
     }
   }
 
-  private final class HaruAttachmentHostView<Content: View>: NSHostingView<Content> {
-    weak var presentation: AttachmentPresentation?
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-      if let presentation, newWindow !== window {
-        presentation.capture?.releasePress(self)
-        presentation.owner?.unbind(presentation)
-      }
-      super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      if let presentation, window != nil { presentation.owner?.bind(presentation) }
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func scrollWheel(with event: NSEvent) {
-      let consume = HaruDocumentScrollCoordinator.shared.shouldEmbeddedViewConsume(
-        event,
-        view: self,
-        policy: .image,
-        canScrollHorizontally: false
-      )
-      if consume {
-        super.scrollWheel(with: event)
-      } else {
-        HaruDocumentScrollCoordinator.shared.forwardToDocument(event, from: self)
-      }
-    }
-  }
 #endif
 
 @MainActor
 final class HaruAttachmentViewProvider: NativeAttachmentViewProvider {
-  #if os(iOS)
-    private var host: UIHostingController<InlineAttachmentCard>?
-  #endif
-
   override func loadView() {
     HaruEditorTrace.count("attachment.loadView")
     guard let embed = textAttachment as? HaruEmbedAttachment else {
@@ -183,24 +148,11 @@ final class HaruAttachmentViewProvider: NativeAttachmentViewProvider {
     let container = media ? MediaPreviewContainer(frame: .zero) : nil
     container?.fraction = { [weak embed] in embed?.displayFraction ?? 1 }
     let binding = AttachmentPresentation()
-    let card = InlineAttachmentCard(attachment: embed, container: container, presentation: binding)
+    let content = InlineMediaView(attachment: embed, container: container, presentation: binding)
     #if os(macOS)
-      let hosting = HaruAttachmentHostView(rootView: card.focusEffectDisabled())
-      hosting.identifier = NSUserInterfaceItemIdentifier("HaruAttachmentHost")
-      if media || embed.kindRaw == "bookmark" || embed.kindRaw == "pdf" { hosting.sizingOptions = [] }
-      embed.mediaHost = hosting
-      hosting.presentation = binding
-      binding.host = hosting
-      embed.attachmentPresentation = binding
       if let editor {
         binding.bind(to: editor.attachmentMembership, editor: editor, attachment: embed, offset: occurrence)
       }
-      let content: NSView = hosting
-    #else
-      let controller = UIHostingController(rootView: card)
-      controller.view.backgroundColor = .clear
-      host = controller
-      let content: UIView = controller.view
     #endif
     #if os(macOS)
     if reusable {
@@ -434,6 +386,850 @@ extension HaruEmbedAttachment {
   var pdfCacheKey: MediaCacheKey {
     MediaCacheKey(scope: cacheScope, assetKey: mediaKey, pixelSize: 156)
   }
+}
+
+#if os(macOS)
+typealias MediaButtonBase = NSButton
+private typealias MediaLabel = NSTextField
+private typealias MediaSlider = NSSlider
+#else
+typealias MediaButtonBase = UIButton
+private typealias MediaLabel = UILabel
+private typealias MediaSlider = UISlider
+#endif
+
+final class MediaButton: MediaButtonBase {
+  var performAction: (() -> Void)?
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    #if os(macOS)
+      isBordered = false
+      target = self
+      action = #selector(invoke)
+      imagePosition = .imageOnly
+    #else
+      addTarget(self, action: #selector(invoke), for: .touchUpInside)
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+  @objc private func invoke() { performAction?() }
+  func show(_ text: String, symbol: String? = nil) {
+    #if os(macOS)
+      image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: text) }
+      imagePosition = symbol == nil ? .noImage : .imageOnly
+      title = symbol == nil ? text : ""
+      toolTip = text
+      setAccessibilityLabel(text)
+      #if HARU_BENCH
+        identifier = NSUserInterfaceItemIdentifier("EmbedTest." + text)
+      #endif
+    #else
+      setImage(symbol.flatMap { UIImage(systemName: $0) }, for: .normal)
+      setTitle(symbol == nil ? text : nil, for: .normal)
+      setTitleColor(tintColor, for: .normal)
+      titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+      accessibilityLabel = text
+    #endif
+  }
+}
+
+private final class AttachmentCaption: MediaLabel {
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    #if os(macOS)
+      isEditable = false
+      isBordered = false
+      drawsBackground = false
+      lineBreakMode = .byTruncatingTail
+    #else
+      isUserInteractionEnabled = false
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+  #if os(macOS)
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  #endif
+  func display(_ text: String, strike: Bool = false) {
+    let value = NSAttributedString(string: text, attributes: strike ? [.strikethroughStyle: 1] : [:])
+    #if os(macOS)
+      attributedStringValue = value
+    #else
+      attributedText = value
+    #endif
+  }
+}
+
+final class InlineMediaView: PlatformView {
+  let attachment: HaruEmbedAttachment
+  private let presentation: AttachmentPresentation
+  private weak var container: MediaPreviewContainer?
+  private let title = AttachmentCaption(), detail = AttachmentCaption(), transcript = AttachmentCaption()
+  private let main = MediaButton(), expand = MediaButton(), fetch = MediaButton()
+  private let slider = MediaSlider()
+  private let bitmap = MediaPreviewImage.Canvas(frame: .zero)
+  private var buttons = [MediaButton]()
+  private var handles = [PlatformView]()
+  private var image: CGImage?
+  private var pdfThumb: CGImage?
+  private var pdfPages: Int?
+  private var unavailable = false
+  private var loadedBytes: Data?
+  private let audio = InlineAudioPlayer()
+  private var observers = Set<AnyCancellable>()
+  private var loading: Task<Void, Never>?
+  private var video: InlineVideoSession?
+  private let hostID = UUID()
+  private var originalFraction: CGFloat?
+  private var resizeWidth: CGFloat = 0
+  private var fetchFailed = false
+  private var reader: PlatformView?
+  private var hovering = false
+  #if os(macOS)
+    private var tracking: NSTrackingArea?
+    private let pointer = HaruImagePointerView()
+    private lazy var playerView = AVPlayerView()
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    private var backing: CALayer { layer! }
+  #else
+    private lazy var playerController = AVPlayerViewController()
+    private var playerView: UIView { playerController.view }
+    private var backing: CALayer { layer }
+  #endif
+
+  init(attachment: HaruEmbedAttachment, container: MediaPreviewContainer? = nil,
+       presentation: AttachmentPresentation) {
+    self.attachment = attachment
+    self.presentation = presentation
+    self.container = container
+    super.init(frame: .zero)
+    #if os(macOS)
+      wantsLayer = true
+      identifier = NSUserInterfaceItemIdentifier("HaruAttachmentHost")
+      attachment.mediaHost = self
+      attachment.attachmentPresentation = presentation
+      presentation.host = self
+      slider.target = self
+      slider.action = #selector(seek)
+      slider.controlSize = .small
+      detail.textColor = .secondaryLabelColor
+      transcript.textColor = .secondaryLabelColor
+      transcript.maximumNumberOfLines = 2
+      NotificationCenter.default.publisher(for: InteractionContext.interrupted).sink { [weak self] note in
+        guard let self, note.object as? NSWindow === self.window else { return }
+        self.hovering = false
+        self.finishResize(cancel: true)
+        self.refresh()
+      }.store(in: &observers)
+    #else
+      slider.addTarget(self, action: #selector(seek), for: .valueChanged)
+      slider.accessibilityLabel = String(localized: "Playback position")
+      detail.textColor = .secondaryLabel
+      transcript.textColor = .secondaryLabel
+      transcript.numberOfLines = 2
+      addInteraction(UIContextMenuInteraction(delegate: self))
+      let tap = UITapGestureRecognizer(target: self, action: #selector(activate))
+      tap.delegate = self
+      addGestureRecognizer(tap)
+      if attachment.kindRaw == "image" {
+        let double = UITapGestureRecognizer(target: self, action: #selector(preview))
+        double.numberOfTapsRequired = 2
+        double.delegate = self
+        tap.require(toFail: double)
+        addGestureRecognizer(double)
+      }
+    #endif
+    title.font = .systemFont(ofSize: 14, weight: .medium)
+    detail.font = .systemFont(ofSize: 12)
+    transcript.font = .systemFont(ofSize: 12)
+    bitmap.install()
+    for control in [bitmap, title, detail, transcript, main, slider, fetch, expand] as [PlatformView] {
+      addSubview(control)
+    }
+    main.performAction = { [weak self] in self?.mainAction() }
+    expand.performAction = { [weak self] in self?.expandAction() }
+    fetch.performAction = { [weak self] in self?.fetchPreview() }
+    unavailable = attachment.isUnavailable
+    if attachment.kindRaw == "image" {
+      image = HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey)
+      if image == nil { HaruEditorTrace.count("media.placeholderShown") }
+      installImage()
+    } else if attachment.kindRaw == "pdf" {
+      if let cached = HaruMediaPresentationCache.shared.cachedPDF(for: attachment.pdfCacheKey) {
+        pdfThumb = cached.0
+        pdfPages = cached.1
+      }
+    } else if attachment.kindRaw == "video" {
+      let key = MediaCacheKey(scope: attachment.cacheScope, assetKey: attachment.mediaKey, pixelSize: 0)
+      if attachment.videoSession?.key != key { attachment.videoSession = InlineVideoSession(key: key) }
+      video = attachment.videoSession
+      #if os(macOS)
+        playerView.controlsStyle = .inline
+      #endif
+      addSubview(playerView)
+      expand.removeFromSuperview()
+      addSubview(expand)
+      video?.$player.sink { [weak self] player in
+        #if os(macOS)
+          self?.playerView.player = player
+        #else
+          self?.playerController.player = player
+        #endif
+        self?.playerView.isHidden = player == nil
+      }.store(in: &observers)
+      video?.$unavailable.sink { [weak self] failed in
+        self?.unavailable = failed
+        self?.refresh()
+      }.store(in: &observers)
+    } else if attachment.kindRaw == "audio" {
+      audio.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
+        self?.refreshAudio()
+      }.store(in: &observers)
+    } else if attachment.kindRaw == "entity" {
+      EntityEmbedStore.shared.$revision.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        self?.refresh()
+      }.store(in: &observers)
+    }
+    if container != nil {
+      for side: CGFloat in [-1, 1] {
+        let handle = ResizeGrip(frame: .zero)
+        handle.card = self
+        handle.side = side
+        addSubview(handle)
+        handles.append(handle)
+      }
+    }
+    presentation.$selected.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.refresh()
+    }.store(in: &observers)
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private func installImage() {
+    #if os(macOS)
+      pointer.mediaHost = self
+      pointer.onSelect = { [weak self] in self?.selectAttachment() }
+      pointer.onPreview = { [weak self] in self?.preview() }
+      pointer.opensBoard = isBoard
+      pointer.onMove = { [weak self] point, finished in
+        guard let self, self.presentation.editable else { return }
+        self.attachment.onMove?(self.image, point, finished)
+      }
+      addSubview(pointer)
+    #endif
+    attachment.previewOrigin = { [weak self] in
+      guard let self, let window = self.window else { return nil }
+      let rect = self.bitmap.convert(self.bitmap.bounds, to: nil)
+      #if os(macOS)
+        guard let root = window.contentView else { return nil }
+        let content = root.convert(root.bounds, to: nil)
+        guard content.intersects(rect) else { return nil }
+        return CGRect(x: rect.minX - content.minX, y: content.maxY - rect.maxY, width: rect.width, height: rect.height)
+      #else
+        return window.bounds.intersects(rect) ? rect : nil
+      #endif
+    }
+    func add(_ symbol: String, _ label: String, _ action: @escaping () -> Void) {
+      let button = MediaButton()
+      button.show(label, symbol: symbol)
+      button.performAction = action
+      #if os(macOS)
+        button.wantsLayer = true
+        button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        button.contentTintColor = .white
+      #else
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        button.tintColor = .white
+      #endif
+      buttons.append(button)
+      addSubview(button)
+    }
+    if !isBoard {
+      add("doc.on.doc", "Copy image") { [weak self] in self?.attachment.onCopy?() }
+      if attachment.onCrop != nil {
+        add("crop", "Crop image") { [weak self] in self?.attachment.onCrop?() }
+      }
+      add("arrow.up.left.and.arrow.down.right", "Fullscreen") { [weak self] in self?.preview() }
+      add("arrow.down.circle", "Download") { [weak self] in self?.attachment.onSaveCopy?() }
+    }
+  }
+
+  private func mounted(_ visible: Bool) {
+    if !visible {
+      loading?.cancel()
+      loading = nil
+      audio.pause()
+      video?.detach(hostID)
+      finishResize(cancel: true)
+      #if os(macOS)
+        presentation.capture?.releasePress(self)
+        presentation.owner?.unbind(presentation)
+        if let web = reader as? WKWebView { web.pauseAllMediaPlayback() }
+      #else
+        if video != nil { playerController.willMove(toParent: nil); playerController.removeFromParent() }
+      #endif
+      #if HARU_BENCH
+        MediaLoadProbe.event?(attachment.title, "card.disappear")
+      #endif
+      return
+    }
+    #if HARU_BENCH
+      MediaLoadProbe.event?(attachment.title, "card.appear")
+    #endif
+    #if os(macOS)
+      presentation.owner?.bind(presentation)
+    #else
+      if video != nil, playerController.parent == nil {
+        var ancestor: UIResponder? = self
+        while let current = ancestor, !(current is UIViewController) { ancestor = current.next }
+        if let parent = ancestor as? UIViewController {
+          parent.addChild(playerController)
+          playerController.didMove(toParent: parent)
+        }
+      }
+    #endif
+    video?.attach(hostID, to: attachment)
+    loading = Task { [weak self] in
+      guard let self else { return }
+      if self.attachment.kindRaw == "bookmark", self.attachment.bookmark == nil {
+        if let data = await self.fetchBytes(), !Task.isCancelled { self.attachment.bookmark = WebBookmark.read(data) }
+      } else { await self.loadMedia() }
+      guard !Task.isCancelled else { return }
+      self.unavailable = self.unavailable || self.attachment.isUnavailable
+      self.refresh()
+      self.updateReader()
+    }
+  }
+
+  #if os(macOS)
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); mounted(window != nil) }
+    override func layout() { super.layout(); arrange() }
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
+        owner: self, userInfo: nil)
+      tracking = area
+      addTrackingArea(area)
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = presentation.permitsHover; refresh() }
+    override func mouseExited(with event: NSEvent) { hovering = false; refresh() }
+    override func mouseDown(with event: NSEvent) { activate() }
+    override func scrollWheel(with event: NSEvent) {
+      let owner = HaruDocumentScrollCoordinator.shared
+      if owner.shouldEmbeddedViewConsume(event, view: self, policy: .image, canScrollHorizontally: false) {
+        super.scrollWheel(with: event)
+      } else { owner.forwardToDocument(event, from: self) }
+    }
+  #else
+    override func didMoveToWindow() { super.didMoveToWindow(); mounted(window != nil) }
+    override func layoutSubviews() { super.layoutSubviews(); arrange() }
+  #endif
+
+  private var entity: EntityRef? {
+    attachment.kindRaw == "entity" ? EntityRef.fromEmbedID(attachment.embedID) : nil
+  }
+  private var isBoard: Bool {
+    #if TASKS && os(macOS)
+      attachment.title.hasSuffix(".haru.png")
+    #else
+      false
+    #endif
+  }
+  private func refresh() {
+    let kind = attachment.kindRaw
+    let media = kind == "image" || kind == "video"
+    let selected = presentation.selected || originalFraction != nil
+    let accent = PlatformColor.systemBlue
+    backing.cornerRadius = entity == nil ? 10 : 4
+    backing.borderColor = selected ? accent.cgColor : PlatformColor.gray.withAlphaComponent(0.25).cgColor
+    backing.borderWidth = selected ? 2 : (media && !isBoard ? 0 : 0.5)
+    backing.backgroundColor = media ? nil : PlatformColor.gray.withAlphaComponent(0.08).cgColor
+    title.isHidden = media && !unavailable
+    detail.isHidden = title.isHidden || entity != nil
+    title.display(attachment.title)
+    detail.display(attachment.subtitle.isEmpty ? "File" : attachment.subtitle)
+    transcript.isHidden = true
+    slider.isHidden = true
+    fetch.isHidden = true
+    main.isHidden = kind == "image"
+    main.isEnabled = true
+    main.show("Preview attachment", symbol: kind == "video" ? "arrow.up.left.and.arrow.down.right" : "eye")
+    expand.isHidden = true
+    bitmap.isHidden = true
+    #if os(macOS)
+      pointer.isHidden = unavailable
+      let reveal = hovering
+    #else
+      let reveal = hovering || selected
+    #endif
+    for handle in handles {
+      handle.isHidden = !presentation.editable || attachment.onResize == nil || !(reveal || originalFraction != nil)
+    }
+    for button in buttons {
+      button.isHidden = !reveal || originalFraction != nil || unavailable
+        || (!presentation.editable && buttons.count == 4 && button === buttons[1])
+    }
+    if unavailable {
+      detail.display("Attachment unavailable · waiting for sync")
+      main.isHidden = false
+      main.show("Preview attachment", symbol: "icloud.and.arrow.down")
+    } else if let ref = entity {
+      let snap = EntityEmbedStore.shared.snapshot(for: ref)
+      title.font = .systemFont(ofSize: attachment.fontSize)
+      title.display(snap.title, strike: snap.completed && !snap.locked)
+      let tint: PlatformColor = ref.domain == .tasks ? .systemBlue : ref.domain == .notes ? .systemOrange : .systemPurple
+      title.textColor = snap.trashed || snap.unavailable ? .gray : tint
+      backing.backgroundColor = tint.withAlphaComponent(selected ? 0.18 : 0.08).cgColor
+      var icon = ref.domain.symbol
+      var label = snap.title
+      if snap.locked { icon = "lock.fill" }
+      else if snap.trashed { icon = "trash" }
+      else if snap.unavailable { icon = "exclamationmark.triangle" }
+      else if ref.domain == .tasks {
+        icon = snap.canceled ? "xmark.circle" : snap.completed ? "checkmark.circle.fill" : "circle"
+        label = (snap.completed ? "Reopen " : "Complete ") + snap.title
+        main.isEnabled = !snap.canceled
+      }
+      main.show(label, symbol: icon)
+    } else if kind == "video" {
+      main.isHidden = true
+      expand.show("Expand video", symbol: "arrow.up.left.and.arrow.down.right")
+      expand.isHidden = false
+    } else if kind == "audio" {
+      refreshAudio()
+      if let text = attachment.transcript, !text.isEmpty {
+        transcript.display(text)
+        transcript.isHidden = false
+      }
+      expand.show("Preview attachment", symbol: "eye")
+      expand.isHidden = false
+    } else if kind == "sealed" {
+      detail.display("Encrypted private text")
+      main.show("Unlock private text…", symbol: "lock.open")
+    } else if kind == "bookmark" || kind == "pdf" {
+      if let bookmark = attachment.bookmark {
+        title.display(bookmark.metadata?.title ?? bookmark.title)
+        detail.display(bookmark.detail ?? bookmark.url.host ?? "")
+        fetch.isHidden = bookmark.metadata != nil
+        fetch.show(fetchFailed ? "Retry preview" : "Load preview")
+      } else if kind == "pdf" {
+        detail.display(["PDF", pdfPages.map { $0 == 1 ? "1 page" : "\($0) pages" },
+          attachment.subtitle.isEmpty ? nil : attachment.subtitle].compactMap { $0 }.joined(separator: " · "))
+      }
+      #if os(macOS)
+        expand.isHidden = attachment.onReflow == nil
+        expand.show(attachment.expanded ? "Close" : (kind == "pdf" ? "Read" : "Embed"))
+      #endif
+    }
+    if !unavailable, let preview = image ?? pdfThumb ?? (attachment.expanded ? nil : attachment.bookmark?.thumbnail) {
+      bitmap.display(MediaPreviewImage(image: preview, fill: kind != "image"))
+      bitmap.isHidden = false
+    }
+    #if os(macOS)
+      needsLayout = true
+    #else
+      setNeedsLayout()
+    #endif
+  }
+
+  private func arrange() {
+    let width = bounds.width, height = bounds.height
+    if !unavailable && (attachment.kindRaw == "image" || attachment.kindRaw == "video") {
+      let rect = bounds.insetBy(dx: 6, dy: 6)
+      bitmap.frame = rect
+      if video != nil {
+        playerView.frame = rect
+        expand.frame = CGRect(x: width - 44, y: 12, width: 32, height: 32)
+      }
+      #if os(macOS)
+        pointer.frame = rect
+      #endif
+      for (index, button) in buttons.enumerated() {
+        button.frame = CGRect(x: width - 12 - CGFloat(buttons.count - index) * 28, y: 12, width: 28, height: 28)
+      }
+      for (index, handle) in handles.enumerated() {
+        handle.frame = CGRect(x: index == 0 ? 0 : width - 14, y: height / 2 - 25, width: 14, height: 50)
+      }
+      return
+    }
+    if entity != nil {
+      let side = min(height, ceil(attachment.fontSize * 1.35))
+      main.frame = CGRect(x: 2, y: (height - side) / 2, width: side, height: side)
+      title.frame = CGRect(x: side + 6, y: 0, width: max(0, width - side - 10), height: height)
+      return
+    }
+    let audio = attachment.kindRaw == "audio"
+    let y: CGFloat = audio ? 26 : min(42, height / 2)
+    var left: CGFloat = 10
+    var right = width - 8
+    if !bitmap.isHidden {
+      let w: CGFloat = attachment.kindRaw == "pdf" ? 44 : 72
+      bitmap.frame = CGRect(x: left, y: y - 28, width: w, height: 56)
+      left += w + 10
+    }
+    if !expand.isHidden {
+      let size: CGFloat = audio ? 28 : 58
+      right -= size
+      expand.frame = CGRect(x: right, y: y - 16, width: size, height: 32)
+    }
+    if !fetch.isHidden {
+      right -= 100
+      fetch.frame = CGRect(x: right, y: y - 16, width: 100, height: 32)
+    }
+    if audio {
+      main.frame = CGRect(x: left, y: y - 16, width: 32, height: 32)
+      left += 38
+    } else {
+      right -= 28
+      main.frame = CGRect(x: right, y: y - 16, width: 28, height: 32)
+    }
+    title.frame = CGRect(x: left, y: y - 20, width: max(0, right - left), height: 20)
+    detail.frame = CGRect(x: left, y: y + 2, width: max(0, right - left), height: 17)
+    slider.frame = CGRect(x: 12, y: 49, width: max(0, width - 24), height: 24)
+    transcript.frame = CGRect(x: 12, y: 76, width: max(0, width - 24), height: 32)
+    reader?.frame = CGRect(x: 8, y: 90, width: max(0, width - 16), height: max(0, height - 98))
+  }
+
+  private func selectAttachment() {
+    #if os(macOS)
+      if presentation.editor != nil { presentation.select(); return }
+    #endif
+    attachment.onSelect?()
+  }
+  @objc private func activate() {
+    if let ref = entity {
+      let snap = EntityEmbedStore.shared.snapshot(for: ref)
+      if snap.locked { Task { await EntityEmbedStore.shared.unlockJournal() }; return }
+      if snap.unavailable { selectAttachment(); return }
+    }
+    if unavailable || attachment.kindRaw == "image" {
+      selectAttachment()
+      #if os(iOS)
+        hovering.toggle()
+        refresh()
+      #endif
+      return
+    }
+    preview()
+  }
+  @objc private func preview() {
+    if let url = attachment.bookmark?.url {
+      #if os(macOS)
+        NSWorkspace.shared.open(url)
+      #else
+        UIApplication.shared.open(url)
+      #endif
+    } else { video?.player?.pause(); attachment.onPreview?() }
+  }
+  private func mainAction() {
+    if let ref = entity {
+      let snap = EntityEmbedStore.shared.snapshot(for: ref)
+      if ref.domain == .tasks, !snap.trashed, !snap.unavailable, !snap.locked {
+        EntityEmbedStore.shared.toggleTask(ref.id)
+      } else { activate() }
+    } else if attachment.kindRaw == "audio" && !unavailable {
+      audio.toggle(data: loadedBytes)
+    } else { preview() }
+  }
+  private func refreshAudio() {
+    main.show(audio.playing ? "Pause audio" : "Play audio", symbol: audio.playing ? "pause.circle.fill" : "play.circle.fill")
+    slider.isHidden = audio.duration <= 0
+    guard audio.duration > 0 else { return }
+    detail.display(formatTime(audio.currentTime) + " / " + formatTime(audio.duration))
+    #if os(macOS)
+      slider.maxValue = audio.duration
+      slider.doubleValue = audio.currentTime
+    #else
+      slider.maximumValue = Float(audio.duration)
+      if !slider.isTracking { slider.value = Float(audio.currentTime) }
+    #endif
+  }
+  @objc private func seek() {
+    #if os(macOS)
+      audio.seek(slider.doubleValue)
+    #else
+      audio.seek(Double(slider.value))
+    #endif
+  }
+  private func fetchPreview() {
+    guard var bookmark = attachment.bookmark else { return }
+    fetch.isEnabled = false
+    Task { [weak self] in
+      do { try await bookmark.loadPreview(); self?.attachment.bookmark = bookmark }
+      catch { self?.fetchFailed = true }
+      self?.fetch.isEnabled = true
+      self?.refresh()
+    }
+  }
+  private func expandAction() {
+    guard attachment.kindRaw == "pdf" || attachment.kindRaw == "bookmark" else { preview(); return }
+    attachment.expanded.toggle()
+    attachment.onReflow?()
+    refresh()
+    updateReader()
+  }
+  private func updateReader() {
+    #if os(macOS)
+      guard attachment.expanded else {
+        if let web = reader as? WKWebView { web.stopLoading(); web.pauseAllMediaPlayback() }
+        reader?.removeFromSuperview()
+        reader = nil
+        return
+      }
+      guard reader == nil else { return }
+      if let url = attachment.bookmark?.readerURL {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: .zero, configuration: config)
+        var request = URLRequest(url: url)
+        if url.host == "www.youtube-nocookie.com", let id = Bundle.main.bundleIdentifier {
+          request.setValue("https://\(id.lowercased())/", forHTTPHeaderField: "Referer")
+        }
+        web.load(request)
+        reader = web
+        addSubview(web)
+      } else if attachment.kindRaw == "pdf" {
+        let pdf = PDFView()
+        reader = pdf
+        addSubview(pdf)
+        Task { [weak self, weak pdf] in
+          guard let data = await self?.fetchBytes(), let pdf, self?.reader === pdf else { return }
+          pdf.displayMode = .singlePageContinuous
+          pdf.document = PDFDocument(data: data)
+          pdf.autoScales = true
+        }
+      }
+      needsLayout = true
+    #endif
+  }
+
+  fileprivate func resize(_ side: CGFloat, translation: CGFloat) {
+    guard presentation.editable, let container else { finishResize(cancel: true); return }
+    if originalFraction == nil {
+      #if os(macOS)
+        guard let window, window.interaction.permits(.beginDrag, self) else { return }
+        presentation.capture = window.interaction
+        window.interaction.capture(self) { [weak self] in self?.finishResize(cancel: true) }
+      #endif
+      originalFraction = attachment.displayFraction
+      resizeWidth = container.metrics.width
+      attachment.resizing = true
+      attachment.onResizeBegin?()
+      selectAttachment()
+      refresh()
+    }
+    let available = container.metrics.available
+    let width = min(available, max(136, resizeWidth + side * 2 * translation))
+    guard width != container.metrics.width else { return }
+    attachment.displayFraction = width / available
+    container.placeCard()
+    attachment.onReflow?()
+  }
+  fileprivate func finishResize(cancel: Bool) {
+    guard let initial = originalFraction else { return }
+    originalFraction = nil
+    attachment.resizing = false
+    #if os(macOS)
+      presentation.capture?.releasePress(self)
+    #endif
+    if cancel || !presentation.editable {
+      attachment.displayFraction = initial
+      container?.placeCard()
+      attachment.onReflow?()
+    } else if attachment.displayFraction != initial { attachment.onResize?(attachment.displayFraction) }
+    refresh()
+  }
+  fileprivate func adjust(_ delta: CGFloat) {
+    guard presentation.editable else { return }
+    attachment.onResizeBegin?()
+    attachment.displayFraction = min(1, max(0.1, attachment.displayFraction + delta))
+    container?.placeCard()
+    attachment.onResize?(attachment.displayFraction)
+    attachment.onReflow?()
+  }
+
+  private var actions: [(String, () -> Void)] {
+    let file = attachment
+    var items = [(String, () -> Void)]()
+    if let ref = entity {
+      let snap = EntityEmbedStore.shared.snapshot(for: ref)
+      if snap.locked || !snap.unavailable {
+        items.append((snap.locked ? "Unlock Journal" : "Open in Haru " + ref.domain.rawValue, { [weak self] in self?.activate() }))
+      }
+      items.append(("Remove", { file.onRemoveEmbed?() }))
+      return items
+    }
+    if file.kindRaw == "image" {
+      items.append(("Copy image", { file.onCopy?() }))
+      if presentation.editable, let crop = file.onCrop { items.append(("Crop image…", crop)) }
+    }
+    if let link = file.bookmark, let restore = file.restoreLink {
+      items.append(("Show as link", { restore(link.url, link.title) }))
+      items.append(("Show full URL", { restore(link.url, link.url.absoluteString) }))
+      if let title = link.metadata?.title, !title.isEmpty {
+        items.append(("Use page title", { restore(link.url, title) }))
+      }
+    }
+    items.append((file.kindRaw == "sealed" ? "Unlock private text…" : "Preview", { file.onPreview?() }))
+    items.append(("Save a copy…", { file.onSaveCopy?() }))
+    if presentation.editable { items.append(("Delete", { [weak self] in
+      if self?.presentation.editable == true { file.onDeleteAttachment?() }
+    })) }
+    return items
+  }
+  #if os(macOS)
+    override func menu(for event: NSEvent) -> NSMenu? {
+      let menu = NSMenu()
+      for (name, action) in actions {
+        let item = NSMenuItem(title: name, action: #selector(invoke(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = action
+        menu.addItem(item)
+      }
+      return menu
+    }
+    @objc private func invoke(_ item: NSMenuItem) { (item.representedObject as? () -> Void)?() }
+  #endif
+  private func fetchBytes() async -> Data? {
+    if let asyncLoader = attachment.loadDataAsync {
+      return await asyncLoader()
+    }
+    return attachment.loadData?()
+  }
+
+  private func loadMedia() async {
+    unavailable = false
+    #if HARU_BENCH
+    MediaLoadProbe.event?(attachment.title, "loadMedia.\(attachment.kindRaw)")
+    #endif
+    switch attachment.kindRaw {
+    case "image":
+      if image != nil { return }
+      if let hit = HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey) {
+        image = hit
+        #if HARU_BENCH
+        MediaLoadProbe.prepared?(attachment.title)
+        #endif
+        return
+      }
+      let thumb = await HaruMediaPresentationCache.shared.loadImage(key: attachment.imageCacheKey) {
+        await self.fetchBytes()
+      }
+      if !Task.isCancelled {
+        image = thumb
+        #if HARU_BENCH
+        if thumb != nil { MediaLoadProbe.prepared?(attachment.title) }
+        #endif
+        if thumb == nil { unavailable = true }
+      }
+    case "pdf":
+      if pdfThumb != nil { return }
+      if let hit = HaruMediaPresentationCache.shared.cachedPDF(for: attachment.pdfCacheKey) {
+        pdfThumb = hit.0
+        pdfPages = hit.1
+        return
+      }
+      let result = await HaruMediaPresentationCache.shared.loadPDF(key: attachment.pdfCacheKey) {
+        await self.fetchBytes()
+      }
+      if !Task.isCancelled {
+        pdfThumb = result.0
+        pdfPages = result.1
+        if result.0 == nil && result.1 == nil { unavailable = true }
+      }
+    case "audio":
+      guard loadedBytes == nil else { return }
+      guard let bytes = await fetchBytes() else {
+        unavailable = true
+        #if HARU_BENCH
+        MediaLoadProbe.event?(attachment.title, "audio.noBytes")
+        #endif
+        return
+      }
+      #if HARU_BENCH
+      MediaLoadProbe.event?(attachment.title, "audio.bytes.\(bytes.count)")
+      #endif
+      loadedBytes = bytes
+      unavailable = !audio.prepare(bytes)
+      #if HARU_BENCH
+      MediaLoadProbe.event?(attachment.title, unavailable ? "audio.decodeFailed" : "audio.prepared")
+      if !unavailable { MediaLoadProbe.prepared?(attachment.title) }
+      #endif
+    default:
+      break
+    }
+  }
+
+  private func formatTime(_ t: TimeInterval) -> String {
+    let total = max(0, Int(t.rounded()))
+    return String(format: "%d:%02d", total / 60, total % 60)
+  }
+}
+
+#if os(iOS)
+extension InlineMediaView: UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    touch.view === self
+  }
+  func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+    configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+    UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+      UIMenu(children: (self?.actions ?? []).map { name, action in
+        UIAction(title: name, attributes: ["Delete", "Remove"].contains(name) ? .destructive : []) { _ in action() }
+      })
+    }
+  }
+}
+#endif
+
+private final class ResizeGrip: PlatformView {
+  weak var card: InlineMediaView?
+  var side: CGFloat = 1
+  private let bar = CALayer()
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    bar.backgroundColor = PlatformColor.systemBlue.cgColor
+    bar.cornerRadius = 3.5
+    bar.frame = CGRect(x: 3.5, y: 6, width: 7, height: 38)
+    #if os(macOS)
+      wantsLayer = true
+      layer?.addSublayer(bar)
+      setAccessibilityElement(true)
+      setAccessibilityRole(.slider)
+      setAccessibilityLabel("Resize media")
+    #else
+      layer.addSublayer(bar)
+      addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
+      isAccessibilityElement = true
+      accessibilityTraits = .adjustable
+      accessibilityLabel = "Resize media"
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+  #if os(macOS)
+    private var start: CGFloat?
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+    override func mouseDown(with event: NSEvent) { start = event.locationInWindow.x }
+    override func mouseDragged(with event: NSEvent) {
+      if let start { card?.resize(side, translation: event.locationInWindow.x - start) }
+    }
+    override func mouseUp(with event: NSEvent) { start = nil; card?.finishResize(cancel: false) }
+    override func accessibilityPerformIncrement() -> Bool { card?.adjust(0.1); return true }
+    override func accessibilityPerformDecrement() -> Bool { card?.adjust(-0.1); return true }
+  #else
+    @objc private func pan(_ gesture: UIPanGestureRecognizer) {
+      switch gesture.state {
+      case .changed: card?.resize(side, translation: gesture.translation(in: window).x)
+      case .ended: card?.finishResize(cancel: false)
+      case .failed, .cancelled: card?.finishResize(cancel: true)
+      default: break
+      }
+    }
+    override func accessibilityIncrement() { card?.adjust(0.1) }
+    override func accessibilityDecrement() { card?.adjust(-0.1) }
+  #endif
 }
 
 struct InlineAttachmentCard: View {

@@ -858,6 +858,7 @@ struct WritingObject: Equatable {
   }
 }
 
+#if os(iOS)
 struct WritingObjectEditor: View {
   let object: WritingObject
   let expand: (String) -> Void
@@ -928,8 +929,6 @@ struct WritingObjectEditor: View {
           .buttonStyle(.borderedProminent)
       }
     }.padding()
-    #if os(macOS)
-      .frame(width: object.isDate ? 320 : 460, height: object.isDate ? nil : 390)
-    #endif
   }
 }
+#endif

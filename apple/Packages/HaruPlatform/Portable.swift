@@ -1,6 +1,4 @@
 import Foundation
-import SwiftUI
-import UniformTypeIdentifiers
 
 struct TextCapture: Encodable {
   let richInput = true
@@ -207,21 +205,14 @@ struct TextCapture: Encodable {
     }
   }
 }
-struct MarkdownBundle: FileDocument {
+struct MarkdownBundle {
   struct Page: Decodable {
     let name, text: String
     let date: Date?
   }
-  static var readableContentTypes: [UTType] { [.folder] }
   let pages: [Page]
   let media: [String: Data]
   let journal: Bool
-  init(pages: [Page], media: [String: Data], journal: Bool) {
-    self.pages = pages
-    self.media = media
-    self.journal = journal
-  }
-  init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
   func folder() -> FileWrapper {
     var files = [String: FileWrapper]()
     for page in pages {
@@ -235,7 +226,6 @@ struct MarkdownBundle: FileDocument {
     }
     return FileWrapper(directoryWithFileWrappers: files)
   }
-  func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { folder() }
 }
 extension Library {
   func captureText(_ sources: [TextCapture], append: Record? = nil) throws -> Record {

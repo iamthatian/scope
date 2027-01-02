@@ -1,6 +1,24 @@
 import SwiftUI
 import UIKit
 
+/// A sheet and its tab content share this scene's UIKit window even when
+/// another iPad window is active alongside it.
+final class PhoneWindowSource {
+  weak var controller: UIViewController?
+  @MainActor var window: UIWindow? { controller?.viewIfLoaded?.window }
+}
+
+private enum PhoneWindowKey: EnvironmentKey {
+  static let defaultValue: PhoneWindowSource? = nil
+}
+
+extension EnvironmentValues {
+  var phoneWindowSource: PhoneWindowSource? {
+    get { self[PhoneWindowKey.self] }
+    set { self[PhoneWindowKey.self] = newValue }
+  }
+}
+
 struct PhoneTab<ID: Hashable> {
   let id: ID
   let title: String
@@ -23,6 +41,7 @@ struct PhoneTabs<ID: Hashable>: UIViewControllerRepresentable {
 
   func makeUIViewController(context: Context) -> UITabBarController {
     let controller = UITabBarController()
+    context.environment.phoneWindowSource?.controller = controller
     controller.delegate = context.coordinator
     return controller
   }

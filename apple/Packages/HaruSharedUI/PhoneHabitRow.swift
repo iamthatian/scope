@@ -3,7 +3,6 @@ import UIKit
 import SwiftUI
 
 /// The tracker, history and agenda share the same name, drag and check-in controls.
-/// Only the amount editor and contextual action panel need a presentation host.
 struct PhoneHabitRow: UIViewRepresentable {
   private enum Content {
     case tracker([HabitProgress?], goal: String?)
@@ -43,7 +42,7 @@ struct PhoneHabitRow: UIViewRepresentable {
 
   func makeUIView(context: Context) -> Row { Row() }
   func updateUIView(_ view: Row, context: Context) {
-    view.bind(self, environment: context.environment)
+    view.bind(self, enabled: context.environment.isEnabled)
   }
   static func dismantleUIView(_ view: Row, coordinator: ()) { view.detach() }
   func sizeThatFits(_ proposal: ProposedViewSize, uiView: Row, context: Context) -> CGSize? {
@@ -54,7 +53,7 @@ struct PhoneHabitRow: UIViewRepresentable {
     return CGSize(width: width, height: height)
   }
 
-  final class Row: UIView, UIDragInteractionDelegate {
+  final class Row: UIView, UIDragInteractionDelegate, UIEditMenuInteractionDelegate {
     private let name = UIButton(type: .custom)
     private let title = UILabel()
     private let pause = UIImageView(image: UIImage(systemName: "pause"))
@@ -62,10 +61,10 @@ struct PhoneHabitRow: UIViewRepresentable {
     private let time = UILabel()
     private let summary = UILabel()
     private var buttons = [UIButton]()
-    private let presenter = PhoneRowPresenter()
+    private lazy var actions = UIEditMenuInteraction(delegate: self)
+    private weak var amountEditor: UIViewController?
     private var value: PhoneHabitRow?
-    private var environment = EnvironmentValues()
-    private var rtl: Bool { environment.layoutDirection == .rightToLeft }
+    private var rtl: Bool { effectiveUserInterfaceLayoutDirection == .rightToLeft }
 
     override init(frame: CGRect) {
       super.init(frame: frame)
@@ -85,6 +84,7 @@ struct PhoneHabitRow: UIViewRepresentable {
       let drag = UIDragInteraction(delegate: self)
       drag.isEnabled = true
       name.addInteraction(drag)
+      name.addInteraction(actions)
       name.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(menu(_:))))
       let click = UITapGestureRecognizer(target: self, action: #selector(menu(_:)))
       click.buttonMaskRequired = .secondary
@@ -100,16 +100,17 @@ struct PhoneHabitRow: UIViewRepresentable {
     required init?(coder: NSCoder) { nil }
 
     func detach() {
-      presenter.dismiss()
+      actions.dismissMenu()
+      amountEditor?.dismiss(animated: false)
+      amountEditor = nil
       value = nil
       backgroundColor = .clear
     }
 
-    func bind(_ row: PhoneHabitRow, environment: EnvironmentValues) {
+    func bind(_ row: PhoneHabitRow, enabled: Bool) {
       if value?.identity != row.identity { detach() }
-      self.environment = environment
       value = row
-      isUserInteractionEnabled = environment.isEnabled
+      isUserInteractionEnabled = enabled
       title.text = row.record.name
       name.accessibilityLabel = row.record.name
       pause.isHidden = row.record.habit?.paused != true
@@ -252,9 +253,9 @@ struct PhoneHabitRow: UIViewRepresentable {
       if progress.binary {
         value.w.checkIn(progress, amount: progress.amount == 0 ? 1 : 0)
       } else {
-        presenter.show(from: button, rect: button.bounds, environment: environment, nativePopover: true) { shown in
-          AnyView(HabitAmountEditor(w: value.w, progress: progress, editing: shown))
-        }
+        let editor = PhoneHabitAmountEditor(w: value.w, progress: progress)
+        amountEditor = editor
+        present(editor, from: button)
       }
     }
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
@@ -268,14 +269,63 @@ struct PhoneHabitRow: UIViewRepresentable {
         _ = showMenu()
       }
     }
+    private func present(_ editor: UIViewController, from anchor: UIView) {
+      var next: UIResponder? = anchor
+      while let responder = next, !(responder is UIViewController) { next = responder.next }
+      guard let parent = next as? UIViewController, parent.presentedViewController == nil else { return }
+      editor.popoverPresentationController?.sourceView = anchor
+      editor.popoverPresentationController?.sourceRect = anchor.bounds
+      parent.present(editor, animated: true)
+    }
+
     private func showMenu() -> Bool {
       guard let value else { return false }
-      presenter.show(from: name, rect: name.bounds, environment: environment, allowNesting: true) { shown in
-        AnyView(HaruActionList(close: { shown.wrappedValue = false }) {
-          HabitMenu(w: value.w, record: value.record)
-        })
-      }
+      actions.presentEditMenu(with: .init(identifier: value.identity as NSString,
+        sourcePoint: CGPoint(x: name.bounds.midX, y: name.bounds.midY)))
       return true
+    }
+
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+      guard let value, configuration.identifier as? String == value.identity else { return nil }
+      let w = value.w, record = value.record
+      var items: [UIAction] = []
+      func add(_ title: String, _ symbol: String, action: @escaping () -> Void) {
+        items.append(UIAction(title: title, image: UIImage(systemName: symbol)) { _ in action() })
+      }
+      if w.selectedHabitID != record.id {
+        add(String(localized: "Open habit"), "repeat.circle") { w.openHabit(record) }
+      }
+      add(String(localized: "Properties"), "sidebar.right") {
+        if w.selectedHabitID != record.id { w.openHabit(record) }
+        w.habitPropertiesPresented = true
+      }
+      if let url = URL(string: "haru-tasks://habits/" + record.id) {
+        add(String(localized: "Share habit link"), "square.and.arrow.up") { [weak self] in
+          guard let self else { return }
+          present(UIActivityViewController(activityItems: [url], applicationActivities: nil), from: name)
+        }
+      }
+      if record.habit?.stopped != true {
+        let paused = record.habit?.paused == true
+        add(paused ? String(localized: "Resume") : String(localized: "Pause"), paused ? "play" : "pause") {
+          w.editHabit(record.id) { $0.paused.toggle() }
+        }
+        if let goal = record.habit?.goals.last, goal.unit == .count && goal.target == 1 {
+          add(String(localized: "Add routine step"), "checklist") {
+            if w.selectedHabitID != record.id { w.openHabit(record) }
+            w.addingHabitStep = record.id
+          }
+        }
+        add(String(localized: "Switch to recurring task"), "repeat") {
+          if let current = w.catalog.activeGroup(record.id) { w.stopTracking(current) }
+        }
+      }
+      items.append(UIAction(title: String(localized: "Move to Trash"), image: UIImage(systemName: "trash"),
+        attributes: .destructive) { _ in
+        if let latest = w.catalog.activeGroup(record.id), w.trashCollection(latest) { w.selectedHabitID = nil }
+      })
+      return UIMenu(children: items)
     }
 
     func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
@@ -289,6 +339,78 @@ struct PhoneHabitRow: UIViewRepresentable {
   private var identity: String {
     if case .agenda(let progress) = content { return progress.id }
     return record.id
+  }
+}
+
+private final class PhoneHabitAmountEditor: UIViewController, UIPopoverPresentationControllerDelegate {
+  private let w: TaskList
+  private let progress: HabitProgress
+  private let field = UITextField()
+  private let save = UIButton(type: .system)
+
+  init(w: TaskList, progress: HabitProgress) {
+    self.w = w
+    self.progress = progress
+    super.init(nibName: nil, bundle: nil)
+    modalPresentationStyle = .popover
+    popoverPresentationController?.delegate = self
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func adaptivePresentationStyle(for controller: UIPresentationController,
+                                 traitCollection: UITraitCollection) -> UIModalPresentationStyle { .none }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .systemBackground
+    let name = UILabel()
+    name.text = progress.record.name
+    name.font = .preferredFont(forTextStyle: .headline)
+    let date = UILabel()
+    date.text = progress.date.formatted(.dateTime.weekday().month().day())
+    let goal = UILabel()
+    goal.text = progress.goal.label
+    goal.textColor = .secondaryLabel
+    for label in [name, date, goal] { label.numberOfLines = 0 }
+    field.text = progress.amount.formatted(.number.grouping(.never))
+    field.placeholder = String(localized: "Amount")
+    field.keyboardType = .numberPad
+    field.borderStyle = .roundedRect
+    field.addTarget(self, action: #selector(validateAmount), for: .editingChanged)
+    field.addTarget(self, action: #selector(submit), for: .editingDidEndOnExit)
+    let clear = UIButton(type: .system)
+    clear.setTitle(String(localized: "Clear"), for: .normal)
+    clear.addAction(UIAction { [weak self] _ in self?.commit(0) }, for: .touchUpInside)
+    save.setTitle(String(localized: "Save"), for: .normal)
+    save.addTarget(self, action: #selector(submit), for: .touchUpInside)
+    let actions = UIStackView(arrangedSubviews: [clear, UIView(), save])
+    let stack = UIStackView(arrangedSubviews: [name, date, field, goal, actions])
+    stack.axis = .vertical
+    stack.spacing = 10
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 16),
+      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+    ])
+    let size = stack.systemLayoutSizeFitting(CGSize(width: 228, height: 0),
+      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+    preferredContentSize = CGSize(width: 260, height: size.height + 32)
+    validateAmount()
+  }
+
+  private var amount: Int? {
+    guard let value = try? Int(field.text ?? "", format: .number.grouping(.never), lenient: false),
+          (0...99999).contains(value) else { return nil }
+    return value
+  }
+
+  @objc private func validateAmount() { save.isEnabled = amount != nil }
+  @objc private func submit() { if let amount { commit(amount) } }
+  private func commit(_ amount: Int) {
+    if w.checkIn(progress, amount: amount) { dismiss(animated: true) }
   }
 }
 #endif

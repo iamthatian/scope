@@ -5,7 +5,12 @@ import UIKit
 /// checkpoint. Build the app-specific controls only for displayed cells.
 struct PhoneListViewport: UIViewRepresentable {
   enum ID: Hashable {
-    case heading, filters, titleEditor, controls, empty, continuation
+    case heading, empty, continuation
+    #if TASKS
+      case titleEditor, controls
+    #else
+      case filters
+    #endif
     case record(String, UUID)
     #if JOURNAL
       case month(Date, String)
@@ -17,7 +22,8 @@ struct PhoneListViewport: UIViewRepresentable {
 
   struct Item {
     let id: ID
-    let content: (() -> AnyView)?
+    var header: PhoneListHeader?
+    init(_ header: PhoneListHeader) { self.id = header.id; self.header = header }
     #if TASKS
       var group: PhoneTaskGroup?
       init(_ id: ID, group: PhoneTaskGroup) {
@@ -25,11 +31,7 @@ struct PhoneListViewport: UIViewRepresentable {
         self.group = group
       }
     #endif
-    init(_ id: ID) { self.id = id; self.content = nil }
-    init<Content: View>(_ id: ID, @ViewBuilder content: @escaping () -> Content) {
-      self.id = id
-      self.content = { AnyView(content()) }
-    }
+    init(_ id: ID) { self.id = id }
   }
 
   let library: AppModel
@@ -39,7 +41,7 @@ struct PhoneListViewport: UIViewRepresentable {
   let tail: [Item]
   let refresh: () async -> Void
   let open: (UUID) -> Void
-  let menu: (Row, Binding<Bool>) -> AnyView
+  let headingVisibility: (Bool) -> Void
 
   func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -50,7 +52,16 @@ struct PhoneListViewport: UIViewRepresentable {
     collection.alwaysBounceVertical = true
     collection.keyboardDismissMode = .interactive
     collection.allowsSelection = false
-    collection.register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "row")
+    collection.delegate = source
+    collection.selfSizingInvalidation = .enabledIncludingConstraints
+    collection.register(PhoneHeadingCell.self, forCellWithReuseIdentifier: "heading")
+    collection.register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "empty")
+    #if TASKS
+      collection.register(PhoneRenameCell.self, forCellWithReuseIdentifier: "rename")
+      collection.register(PhoneProjectCell.self, forCellWithReuseIdentifier: "project")
+    #else
+      collection.register(PhoneFilterCell.self, forCellWithReuseIdentifier: "filters")
+    #endif
     #if JOURNAL
     collection.register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "month")
     #endif
@@ -73,7 +84,14 @@ struct PhoneListViewport: UIViewRepresentable {
       #if TASKS
         case .header, .habit, .remainder: reuse = "supplement"
       #endif
-      default: reuse = "row"
+      case .heading: reuse = "heading"
+      case .empty: reuse = "empty"
+      #if TASKS
+        case .titleEditor: reuse = "rename"
+        case .controls: reuse = "project"
+      #else
+        case .filters: reuse = "filters"
+      #endif
       }
       let cell = collection.dequeueReusableCell(withReuseIdentifier: reuse, for: indexPath)
       cell.automaticallyUpdatesContentConfiguration = false
@@ -84,20 +102,36 @@ struct PhoneListViewport: UIViewRepresentable {
   }
 
   func updateUIView(_ collection: UICollectionView, context: Context) {
-    context.coordinator.update(collection, self, environment: context.environment)
+    context.coordinator.update(collection, self, enabled: context.environment.isEnabled,
+      tooltip: context.environment.haruTooltipCoordinator)
   }
 
-  @MainActor final class Coordinator: NSObject {
+  @MainActor final class Coordinator: NSObject, UICollectionViewDelegate {
     var data: UICollectionViewDiffableDataSource<Int, ID>!
     var gallery = false
     private var auxiliary: [ID: Item] = [:]
     private var identifiers: [[ID]] = []
-    private var environment = EnvironmentValues()
+    private var enabled = true
+    private weak var tooltip: TooltipCoordinator?
     private weak var library: AppModel?
     private var refreshAction: (() async -> Void)?
     private var visit: Int?
     private var open: ((UUID) -> Void)?
-    private var menu: ((Row, Binding<Bool>) -> AnyView)?
+    private var headingVisibility: ((Bool) -> Void)?
+
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+      if cell is PhoneHeadingCell { headingVisibility?(true) }
+      #if TASKS
+        (cell as? PhoneRenameCell)?.focus()
+      #endif
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+      if cell is PhoneHeadingCell { headingVisibility?(false) }
+      #if TASKS
+        (cell as? PhoneRenameCell)?.finish()
+      #endif
+    }
 
     @objc func refresh(_ control: UIRefreshControl) {
       Task { [weak control] in
@@ -161,6 +195,7 @@ struct PhoneListViewport: UIViewRepresentable {
 
     func configure(_ cell: UICollectionViewCell, id: ID, card: Bool) {
       guard let library else { return }
+      cell.contentView.isUserInteractionEnabled = enabled
       #if JOURNAL
       if case .month(_, let title) = id {
         var header = UIListContentConfiguration.groupedHeader()
@@ -177,33 +212,27 @@ struct PhoneListViewport: UIViewRepresentable {
       #endif
       if let cell = cell as? PhoneRecordCell, case .record(_, let uuid) = id,
         let row = library.item(uuid) {
-        cell.bind(library, row: row, card: card, environment: environment, open: open, menu: menu)
+        cell.bind(library, row: row, card: card, enabled: enabled, tooltip: tooltip, open: open)
       } else if let cell = cell as? PhoneSupplementCell {
         if id == .continuation { cell.continuation(library) }
         #if TASKS
-          if let group = auxiliary[id]?.group { cell.bind(group, library, environment) }
+          if let group = auxiliary[id]?.group { cell.bind(group, library, enabled: enabled, tooltip: tooltip) }
         #endif
-      } else if let content = auxiliary[id]?.content {
-        let root = content().id(id).environment(\.self, environment)
-        var vertical: CGFloat = 8
-        if #available(iOS 26, *) { vertical = 15 }
-        cell.backgroundConfiguration = .clear()
-        cell.contentConfiguration = UIHostingConfiguration { root.frame(maxWidth: .infinity, alignment: .leading) }
-          .margins(.horizontal, 16)
-          .margins(.vertical, vertical)
-          .minSize(height: 44)
+      } else if let header = auxiliary[id]?.header {
+        header.configure(cell, library)
       }
     }
 
-    func update(_ collection: UICollectionView, _ value: PhoneListViewport, environment: EnvironmentValues) {
+    func update(_ collection: UICollectionView, _ value: PhoneListViewport, enabled: Bool, tooltip: TooltipCoordinator?) {
       let w = value.library
       let restore = library !== w || visit != w.visitNumber || w.restoredOffset != nil
       library = w
       visit = w.visitNumber
       refreshAction = value.refresh
       open = value.open
-      menu = value.menu
-      self.environment = environment
+      headingVisibility = value.headingVisibility
+      self.enabled = enabled
+      self.tooltip = tooltip
       let sections = [value.top, value.rows, value.tail]
       // Only section controls and other non-record elements need closures.
       auxiliary.removeAll(keepingCapacity: true)

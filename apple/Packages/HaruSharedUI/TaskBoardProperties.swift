@@ -57,22 +57,12 @@
   }
 
   #if os(iOS)
-  struct TaskInlineProperties: View {
+  @MainActor struct TaskInlineProperties {
     let w: TaskList
     let row: Todo
     let properties: Set<TaskPropertyKey>
     var inList = false
     var columnStage: Stage?
-
-    // The plan still describes the source during a drop. Resolve a projected
-    // stage in the card's own project so custom stage names and colors survive.
-    private var displayedStage: Stage {
-      guard let columnStage, row.status == columnStage.id,
-        w.plan.stages?[row.id.uuidString] != columnStage.id else { return w.stage(row) }
-      return w.availableStages(for: row).first { $0.id == columnStage.id } ?? columnStage
-    }
-
-    @SwiftUI.State private var showEmpty = false
 
     var hasEmptyProperties: Bool {
       let missingDate = properties.contains(.date) && row.taskDate == nil
@@ -82,13 +72,6 @@
         || missingDate
         || (properties.contains(.estimate) && row.estimate == nil)
         || (properties.contains(.effort) && row.effort == nil)
-    }
-
-    var body: some View {
-      Group {
-          PhonePropertyStrip(source: self, expanded: $showEmpty)
-      }
-        .disabled(Privacy.shared.locked || (inList && w.selecting))
     }
 
     func propertyChips(showEmpty: Bool, properties: Set<TaskPropertyKey>) -> [PropertyControl] {
@@ -102,12 +85,7 @@
           tint: priority == 3 ? HaruColors.priorityHigh
             : priority == 2 ? HaruColors.priorityMedium
             : priority == 1 ? HaruColors.priorityLow : .secondary
-        ) { shown in
-          ComposerPriorityPopover(selected: row.priority) { level in
-            shown.wrappedValue = false
-            w.change([row], "priority", level.map(TaskValue.number))
-          }
-        }
+        )
         .rank(priority == 0 ? .secondary : .priority))
       }
       if properties.contains(.date) {
@@ -132,41 +110,15 @@
         values.append(PropertyControl(
           title: TaskPropertyKey.milestone.title, icon: "diamond",
           value: milestones.first { $0.id == row.milestoneID }?.name
-        ) { shown in
-          HaruSelectionList(
-            options: [HaruSelectionOption(id: "", title: "No milestone")]
-              + milestones.map { HaruSelectionOption(id: $0.id, title: $0.name) },
-            selectedIDs: [row.milestoneID ?? ""],
-            onSelect: { id in
-              shown.wrappedValue = false
-              w.change([row], "milestone", id.isEmpty ? nil : .project(id))
-            }, onDismiss: { shown.wrappedValue = false }
-          ).frame(width: HaruMetrics.Menu.width)
-        }
+        )
         .rank(.milestone))
       }
       if properties.contains(.estimate), showEmpty || row.estimate != nil {
-        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.estimate.map { formatTaskDuration($0) }) { shown in
-          ComposerDurationPopover(selected: row.estimate) { minutes in
-            shown.wrappedValue = false
-            w.binding(row, \.estimate).wrappedValue = minutes
-          }
-        }
+        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.estimate.map { formatTaskDuration($0) })
         .rank(.estimate))
       }
       if properties.contains(.effort), showEmpty || row.effort != nil {
-        values.append(PropertyControl(title: TaskPropertyKey.effort.title, icon: "chart.bar", value: row.effort.map { "\($0)pt" }) { shown in
-          let scale = w.effectiveScale(for: row) == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
-          HaruSelectionList(
-            options: [HaruSelectionOption(id: 0, title: "Clear effort")]
-              + scale.map { HaruSelectionOption(id: $0, title: "\($0) pt") },
-            selectedIDs: [row.effort ?? 0],
-            onSelect: { points in
-              shown.wrappedValue = false
-              w.binding(row, \.effort).wrappedValue = points == 0 ? nil : points
-            }, onDismiss: { shown.wrappedValue = false }
-          ).frame(width: HaruMetrics.Menu.compactWidth)
-        }
+        values.append(PropertyControl(title: TaskPropertyKey.effort.title, icon: "chart.bar", value: row.effort.map { "\($0)pt" })
         .rank(.effort))
       }
       return values
@@ -177,36 +129,21 @@
         $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
       }
       return PropertyControl(title: TaskPropertyKey.project.title,
-        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) } ?? String(localized: "Inbox"), tint: list?.listTintColor ?? .secondary) { shown in
-        HaruSelectionList(
-          options: w.destinationOptions(),
-          selectedIDs: [row.collectionID ?? "__inbox__"], searchable: true, searchPlaceholder: "Search projects…",
-          onSelect: { id in
-            shown.wrappedValue = false
-            if id != (row.collectionID ?? "__inbox__") { w.assign(row, to: id == "__inbox__" ? nil : id) }
-          }, onDismiss: { shown.wrappedValue = false }
-        ).frame(width: HaruMetrics.Menu.width)
-      }
+        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) } ?? String(localized: "Inbox"), tint: list?.listTintColor ?? .secondary)
     }
 
     private func labelsProperty(_ label: TaskLabelPresentation?, hidden: Int = 0) -> PropertyControl {
       return PropertyControl(
         title: TaskPropertyKey.labels.title, icon: label == nil ? (hidden > 0 ? "" : "tag") : "circle.fill",
         value: label?.name ?? (hidden > 0 ? "+\(hidden)" : nil), tint: label?.tint ?? .secondary
-      ) { _ in
-        TagPickerPopover(library: w, rows: [row])
-      }
+      )
     }
 
     private func dateProperty() -> PropertyControl {
       let overdue = row.completed == nil && row.canceled == nil && row.taskDate?.overdue() == true
       return PropertyControl(title: TaskPropertyKey.date.title, icon: "calendar",
         value: row.taskDate?.label, tint: overdue ? HaruColors.statusOverdue : .secondary
-      ) { shown in
-        TaskDateEditor(row.taskDate) { next in
-          if w.change([row], "schedule", next.map(TaskValue.taskDate)) { shown.wrappedValue = false }
-        }
-      }
+      )
     }
   }
 
@@ -225,20 +162,15 @@
     let iconOnlyWhenEmpty: Bool
     var priorityGlyph: TaskPriorityGlyph? = nil
     let tint: Color
-    // Keep the idle control independent of the editor's view hierarchy.
-    // The editor is constructed only after activation.
-    let content: (Binding<Bool>) -> AnyView
-
-    init<Panel: View>(title: String, icon: String, value: String?, iconOnlyWhenEmpty: Bool = false,
+    init(title: String, icon: String, value: String?, iconOnlyWhenEmpty: Bool = false,
       priorityGlyph: TaskPriorityGlyph? = nil,
-      tint: Color = .secondary, @ViewBuilder content: @escaping (Binding<Bool>) -> Panel) {
+      tint: Color = .secondary) {
       self.title = title
       self.icon = icon
       self.value = value
       self.iconOnlyWhenEmpty = iconOnlyWhenEmpty
       self.priorityGlyph = priorityGlyph
       self.tint = tint
-      self.content = { AnyView(content($0)) }
     }
   }
 

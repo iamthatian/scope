@@ -1,6 +1,9 @@
 import Combine
+import Foundation
 import ImageIO
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#endif
 import UniformTypeIdentifiers
 
 // Serialize user drops without running synchronous database or EventKit work
@@ -67,18 +70,6 @@ private actor SearchWorker {
   func run(_ request: Storage.Request) throws -> Storage.Reply<UUID> {
     try Task.checkCancellation()
     return try Storage.perform(request, as: UUID.self)
-  }
-}
-
-struct SearchContinuation<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-  var body: some View {
-    if library.searchLoading {
-      ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-    } else if library.hasMoreSearch {
-      HaruButton("Show more results") { library.loadMoreSearch() }
-        .frame(maxWidth: .infinity).padding(.vertical, 8)
-    }
   }
 }
 
@@ -869,20 +860,18 @@ struct SearchContinuation<Record: Entity>: View {
   }
   func assign(_ row: Record, to id: String?) {
     guard let current = item(row.id) else { return }
-    if current.revision == 0 { binding(current, \.collectionID).wrappedValue = id }
+    if current.revision == 0 { update(current.id) { $0.collectionID = id } }
     else { organize([current], "move", name: id) }
   }
-  func tags(for row: Record) -> Binding<[String]?> {
-    Binding(get: { self.item(row.id)?.tagIDs }, set: { next in
-      guard let current = self.item(row.id) else { return }
-      let old = Set(current.tagIDs ?? [])
-      let new = Set(next ?? [])
-      if current.revision == 0 {
-        self.binding(current, \.tagIDs).wrappedValue = next
-      } else if let tag = old.symmetricDifference(new).first {
-        self.organize([current], new.contains(tag) ? "tag" : "untag", name: tag)
-      }
-    })
+  func setTags(_ next: [String]?, for id: UUID) {
+    guard let current = item(id) else { return }
+    let old = Set(current.tagIDs ?? [])
+    let new = Set(next ?? [])
+    if current.revision == 0 {
+      update(id) { $0.tagIDs = next }
+    } else if let tag = old.symmetricDifference(new).first {
+      organize([current], new.contains(tag) ? "tag" : "untag", name: tag)
+    }
   }
   private var replacement: (Record, Record)?
   var items: [Record] {
@@ -1375,14 +1364,13 @@ struct SearchContinuation<Record: Entity>: View {
     return (hit.text, NSRange(range, in: hit.text))
   }
 
-  func excerpt(_ id: UUID) -> Text? {
+  func excerpt(_ id: UUID) -> AttributedString? {
     guard let (text, match) = searchPassage(id), let range = Range(match, in: text) else { return nil }
     var value = AttributedString(text)
     if let r = Range(range, in: value) {
-      value[r].font = .body.bold()
-      value[r].foregroundColor = .primary
+      value[r].inlinePresentationIntent = .stronglyEmphasized
     }
-    return Text(value)
+    return value
   }
 
   func loadMoreSearch() {
@@ -2113,7 +2101,7 @@ struct SearchContinuation<Record: Entity>: View {
 
   /// Persist a title edit and notify title-scoped observers. The surrounding
   /// detail view updates its breadcrumb in place instead of invalidating its
-  /// whole SwiftUI tree; split-pane/secondary views refresh on the next frame.
+  /// whole view tree; split-pane/secondary views refresh on the next frame.
   func prepareTitleEditing() {}
   func saveTitle(_ row: Record, notifySecondary: Bool = true) {
     if let sourceLibrary {
@@ -2176,7 +2164,7 @@ struct SearchContinuation<Record: Entity>: View {
 
   /// Refresh a pane whose list is visible alongside the edited detail, after
   /// the commit frame has passed. The editing detail does not need a full
-  /// SwiftUI invalidation because its field and breadcrumb already show the title.
+  /// view invalidation because its field and breadcrumb already show the title.
   private func scheduleSourceTitleRefresh() {
     guard !sourceTitleRefreshScheduled else { return }
     sourceTitleRefreshScheduled = true
@@ -2507,35 +2495,34 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   func retry() { for row in Array(drafts.values) { save(row) } }
-  func binding<T>(_ row: Record, _ key: WritableKeyPath<Record, T>) -> Binding<T> {
-    Binding(
-      get: { (self.item(row.id) ?? row)[keyPath: key] },
-      set: { value in
-        guard var current = self.item(row.id) else { return }
-        if key == \Record.body, let body = value as? String {
-          guard let change = Writing.commandChange(from: current.body, to: body) else { return }
-          let map = EditorPositionMap(removed: change.range, insertedLength: change.replacement.utf16.count)
-          // This binding carries plain text only. Object edits must supply their
-          // identities through the attributed editor publication.
-          guard !change.replacement.contains("\u{fffc}"),
-            !(current.body as NSString).substring(with: change.range).contains("\u{fffc}"),
-            let runs = RichDocument.spliceRuns(current.richRuns ?? [], replacing: change.range,
-              newLength: map.insertedLength, with: []) else {
-            self.error = "This change requires the rich editor."
-            return
-          }
-          current.embeds = current.embeds?.map {
-            DocumentEmbed(offset: map.map($0.offset, followInsertion: true), id: $0.id)
-          }
-          current.body = body
-          do { try current.setSemanticRuns(runs, edit: map) }
-          catch { self.error = error.localizedDescription; return }
-        } else {
-          current[keyPath: key] = value
-        }
-        self.save(current)
-      })
+
+  func update(_ id: UUID, _ change: (inout Record) -> Void) {
+    guard var current = item(id) else { return }
+    change(&current)
+    save(current)
   }
+
+  func replacePlainText(_ body: String, for id: UUID) {
+    guard var current = item(id) else { return }
+    guard let change = Writing.commandChange(from: current.body, to: body) else { return }
+    let map = EditorPositionMap(removed: change.range, insertedLength: change.replacement.utf16.count)
+    // Object edits must supply their identities through the attributed editor publication.
+    guard !change.replacement.contains("\u{fffc}"),
+      !(current.body as NSString).substring(with: change.range).contains("\u{fffc}"),
+      let runs = RichDocument.spliceRuns(current.richRuns ?? [], replacing: change.range,
+        newLength: map.insertedLength, with: []) else {
+      error = "This change requires the rich editor."
+      return
+    }
+    current.embeds = current.embeds?.map {
+      DocumentEmbed(offset: map.map($0.offset, followInsertion: true), id: $0.id)
+    }
+    current.body = body
+    do { try current.setSemanticRuns(runs, edit: map) }
+    catch { self.error = error.localizedDescription; return }
+    save(current)
+  }
+
   func archiveData(only subset: [Record]? = nil) throws -> Data {
     let items = subset ?? (self.items + Array((sourceLibrary ?? self).trackedSources.values))
     var groups = catalog.records

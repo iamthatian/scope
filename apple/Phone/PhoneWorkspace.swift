@@ -9,24 +9,31 @@ struct PhoneWorkspace<Collection: View>: View {
   var appendLinks = false
   @Environment(\.horizontalSizeClass) private var sizeClass
 
-  var habitID: Binding<String?> = .constant(nil)
-  var habitPage: ((String) -> AnyView)?
+  #if TASKS
+    var habitID: Binding<String?> = .constant(nil)
+  #endif
   @ViewBuilder var collection: () -> Collection
 
   private enum Route: Equatable {
     case record(UUID)
-    case habit(String)
+    #if TASKS
+      case habit(String)
+    #endif
   }
 
   private var routes: Binding<[Route]> {
     Binding(get: {
       var result = path.map(Route.record)
-      if let id = habitID.wrappedValue { result.append(.habit(id)) }
+      #if TASKS
+        if let id = habitID.wrappedValue { result.append(.habit(id)) }
+      #endif
       return result
     }, set: { value in
       // The UIKit back gesture can only shorten this stack.
-      if case .habit = value.last { return }
-      if habitID.wrappedValue != nil { habitID.wrappedValue = nil }
+      #if TASKS
+        if case .habit = value.last { return }
+        if habitID.wrappedValue != nil { habitID.wrappedValue = nil }
+      #endif
       if value.count < path.count { path.removeLast(path.count - value.count) }
     })
   }
@@ -48,13 +55,17 @@ struct PhoneWorkspace<Collection: View>: View {
             Button("Back") { path.removeAll() }
           }
         }
-      case .habit(let id):
-        habitPage?(id)
-          .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-              Button { habitID.wrappedValue = nil } label: { Label("Back", systemImage: "chevron.backward") }
-            }
+      #if TASKS
+        case .habit(let id):
+          if let habit = w.selectedHabit {
+            HabitPhonePage(w: w, record: habit).id(id)
+              .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                  Button { habitID.wrappedValue = nil } label: { Label("Back", systemImage: "chevron.backward") }
+                }
+              }
           }
+      #endif
       }
     }
   }
