@@ -301,7 +301,9 @@ pub fn validate(doc: &DocumentV3) -> Result<()> {
     if doc.nodes.is_empty() {
         return Err("Document must contain at least one node".into());
     }
-    let mut ids = HashSet::new();
+    // A structural splice checks the whole ID namespace on the editing path.
+    // The document owns these strings for the duration of validation.
+    let mut ids = HashSet::with_capacity(doc.nodes.len());
     for node in &doc.nodes {
         validate_node(node, ParentContext::Document, &mut ids, 0)?;
     }
@@ -316,10 +318,10 @@ enum ParentContext {
     Container,
 }
 
-fn validate_node(
-    node: &Node,
+fn validate_node<'a>(
+    node: &'a Node,
     parent: ParentContext,
-    ids: &mut HashSet<NodeId>,
+    ids: &mut HashSet<&'a str>,
     depth: usize,
 ) -> Result<()> {
     if depth >= 64 {
@@ -328,7 +330,7 @@ fn validate_node(
     if let Some(content) = node.text_content() {
         for mark in &content.marks {
             if let MarkKind::Object { id, .. } = &mark.kind {
-                if !ids.insert(NodeId::new(id)) {
+                if !ids.insert(id.as_str()) {
                     return Err("Duplicate inline object id".into());
                 }
             }
@@ -340,7 +342,7 @@ fn validate_node(
         }
         for line in &native.lines {
             if line.id.is_empty()
-                || (line.id != node.id.0 && !ids.insert(NodeId::new(&line.id)))
+                || (line.id != node.id.0 && !ids.insert(line.id.as_str()))
                 || line.prefix.contains('\n')
                 || line
                     .terminator
@@ -356,7 +358,7 @@ fn validate_node(
             }
         }
     }
-    if node.id.is_empty() || !ids.insert(node.id.clone()) {
+    if node.id.is_empty() || !ids.insert(node.id.as_str()) {
         return Err("Duplicate or empty NodeId".into());
     }
     match &node.kind {
@@ -430,7 +432,7 @@ fn validate_node(
                 return Err("Table must have at least one column".into());
             }
             for col in columns {
-                if col.id.is_empty() || !ids.insert(col.id.clone()) {
+                if col.id.is_empty() || !ids.insert(col.id.as_str()) {
                     return Err("Duplicate or empty TableColumn id".into());
                 }
                 if let Some(w) = col.width {
@@ -440,14 +442,14 @@ fn validate_node(
                 }
             }
             for row in std::iter::once(header).chain(rows.iter()) {
-                if row.id.is_empty() || !ids.insert(row.id.clone()) {
+                if row.id.is_empty() || !ids.insert(row.id.as_str()) {
                     return Err("Duplicate or empty TableRow id".into());
                 }
                 if row.cells.len() != columns.len() {
                     return Err("TableRow cell count mismatch".into());
                 }
                 for cell in &row.cells {
-                    if cell.id.is_empty() || !ids.insert(cell.id.clone()) {
+                    if cell.id.is_empty() || !ids.insert(cell.id.as_str()) {
                         return Err("Duplicate or empty TableCell id".into());
                     }
                     validate_text_content(&cell.content)?;
