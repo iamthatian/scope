@@ -12,6 +12,7 @@ struct WorkspaceSmoke {
   @MainActor static func main() {
     NSApplication.shared.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
+    if !NSScreen.screens.isEmpty { checkDisplayPresentation() }
     for visible in [true, false] {
       let split = DesktopSplitController(width: .constant(246), limits: 194...290)
       let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1024, height: 720),
@@ -39,8 +40,10 @@ struct WorkspaceSmoke {
             let center = marker.convert(CGPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
             let root = window.contentView!
             precondition(root.hitTest(center) === marker, "Header control lost its click")
+            let sidebarView = split.splitViewItems[0].viewController.view
+            let blank = sidebarView.convert(sidebarView.bounds, to: nil).midX
             for depth in [10.0, 32.0, 42.0] {
-              let hit = root.hitTest(CGPoint(x: 148, y: window.frame.height - depth))
+              let hit = root.hitTest(CGPoint(x: blank, y: window.frame.height - depth))
               precondition(hit is WindowDragArea, "Blank header hit \(String(describing: hit)) at \(depth)")
             }
             let offset = window.frame.height - center.y

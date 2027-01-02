@@ -1,3 +1,44 @@
+#if os(macOS)
+import AppKit
+
+@MainActor final class DisplayAudit: NSObject {
+  private var previous: CFTimeInterval?
+  private var gaps: [Double] = []
+  private var cold: [Double] = []
+  private var warm: [Double] = []
+  private var visited = Set<TaskLayout>()
+  private var link: CADisplayLink?
+
+  func start(_ window: NSWindow, initial: TaskLayout) {
+    visited.insert(initial)
+    link = window.displayLink(target: self, selector: #selector(tick))
+    link?.add(to: .main, forMode: .common)
+  }
+
+  @objc private func tick() {
+    let now = CACurrentMediaTime()
+    if let previous { gaps.append((now - previous) * 1000) }
+    previous = now
+  }
+
+  func measure(from: TaskLayout, to: TaskLayout, _ work: () -> Void) {
+    let start = CACurrentMediaTime()
+    work()
+    guard from != to else { return }
+    let elapsed = (CACurrentMediaTime() - start) * 1000
+    if visited.insert(to).inserted { cold.append(elapsed) } else { warm.append(elapsed) }
+  }
+
+  func finish() {
+    link?.invalidate()
+    for (label, values) in [("first activation", cold), ("repeat activation", warm), ("display link gaps", gaps)] {
+      guard let peak = values.max() else { print("No samples for", label); continue }
+      print(String(format: "%@ n=%d max=%.2fms over8=%d over16=%d", label, values.count, peak,
+        values.filter { $0 > 1000 / 120.0 }.count, values.filter { $0 > 1000 / 60.0 }.count))
+    }
+  }
+}
+#else
 import UIKit
 
 /// A display-link gap is evidence of a late callback, not a GPU present time.
@@ -97,3 +138,5 @@ import UIKit
     return log
   }
 }
+
+#endif

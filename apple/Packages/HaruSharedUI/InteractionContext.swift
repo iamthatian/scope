@@ -63,6 +63,10 @@ struct InteractionRegion {
   func pressedPointer()
 }
 
+@MainActor protocol InteractionMenu: NSPanel {
+  var anchor: NSView? { get }
+}
+
 @MainActor final class InteractionContext: NSObject {
   static let interrupted = Notification.Name("HaruInteractionInterrupted")
   static let ownershipChanged = Notification.Name("HaruInteractionOwnershipChanged")
@@ -103,6 +107,10 @@ struct InteractionRegion {
   @objc private func began(_ note: Notification) {
     guard let window, window.isKeyWindow || window === NSApp.keyWindow?.parent,
       let object = note.object as? NSObject else { return }
+    beginTracking(object)
+  }
+
+  func beginTracking(_ object: NSObject) {
     tracking.removeAll { $0.object == nil }
     guard !tracking.contains(where: { $0.object === object }) else { return }
     tracking.append(Tracking(object: object))
@@ -110,8 +118,11 @@ struct InteractionRegion {
   }
 
   @objc private func ended(_ note: Notification) {
-    guard let object = note.object as? NSObject,
-      let index = tracking.firstIndex(where: { $0.object === object }) else { return }
+    if let object = note.object as? NSObject { endTracking(object) }
+  }
+
+  func endTracking(_ object: NSObject) {
+    guard let index = tracking.firstIndex(where: { $0.object === object }) else { return }
     tracking.remove(at: index)
     dismissalEvent = NSApp.currentEvent
     revision &+= 1
@@ -232,12 +243,28 @@ struct InteractionRegion {
       && !(window?.firstResponder is NSTextView)
   }
 
+  // A click in the parent closes its child menu. Consume only an anchor
+  // click so it cannot immediately reopen the same menu.
+  func dismissOutsideMenu(_ event: NSEvent) -> Bool {
+    guard event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown,
+      let menu = tracking.last(where: { $0.object != nil })?.object as? any InteractionMenu else { return false }
+    let toggled = menu.anchor.map { $0.bounds.contains($0.convert(event.locationInWindow, from: nil)) } ?? false
+    menu.close()
+    return toggled
+  }
+
   func consumeEscape(_ event: NSEvent) -> Bool {
     guard event.type == .keyDown, event.keyCode == 53, window?.attachedSheet == nil,
       (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
     // Non-key popovers leave Escape with the owning workspace. Let AppKit
     // handle menus and any popover with its own key responder.
     if let top = tracking.last(where: { $0.object != nil })?.object {
+      if let menu = top as? any InteractionMenu {
+        if !event.isARepeat && event !== dismissalEvent {
+          if !menu.interaction.consumeEscape(event) { menu.close() }
+        }
+        return true
+      }
       guard let popover = top as? NSPopover, popover.isShown,
         let window, NSApp.keyWindow === window,
         (popover.contentViewController?.view.window?.firstResponder as? NSTextView)?.hasMarkedText() != true
@@ -246,6 +273,10 @@ struct InteractionRegion {
       return true
     }
     if event.isARepeat || event === dismissalEvent { return true }
+    if let menu = window as? any InteractionMenu {
+      menu.close()
+      return true
+    }
     return help?.cancelHelp() == true
   }
 }

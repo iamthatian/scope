@@ -1,20 +1,30 @@
 import AppKit
 import Combine
 import Observation
+import os
 
-@MainActor final class TaskDisplayPresenter: NSObject, NSPopoverDelegate {
+enum DisplayTiming {
+  private static let log = OSSignposter(subsystem: "Haru.Tasks", category: "Display")
+  static func measure<T>(_ name: StaticString, _ work: () -> T) -> T {
+    let state = log.beginInterval(name)
+    defer { log.endInterval(name, state) }
+    return work()
+  }
+}
+
+@MainActor final class TaskDisplayPresenter {
   enum DismissReason {
-    case anchorToggle, competingPresentation, paneClosed, destinationChanged, anchorUnavailable, windowClosed, privacyLocked
+    case escape, anchorToggle, competingPresentation, paneClosed, destinationChanged, anchorUnavailable, windowClosed, privacyLocked
   }
 
   private weak var model: TaskList?
   private(set) weak var anchor: NSView?
-  private(set) var popover: NSPopover?
+  private(set) var popover: HaruMenuPanel?
   private(set) var controller: TaskDisplayController?
   private let changed: () -> Void
   private var observers = Set<AnyCancellable>()
   private var tracking = false
-  var isPresented: Bool { popover?.isShown == true }
+  var isPresented: Bool { popover?.isVisible == true }
 
   init(model: TaskList, changed: @escaping () -> Void) {
     self.model = model
@@ -23,7 +33,7 @@ import Observation
 
   func toggle(from anchor: NSView) {
     if popover != nil { dismiss(.anchorToggle); return }
-    guard let window = anchor.window, let model, !Privacy.shared.locked, !model.displayLayouts.isEmpty else { return }
+    guard anchor.window != nil, let model, !Privacy.shared.locked, !model.displayLayouts.isEmpty else { return }
     anchor.haruDismissTooltips()
     self.anchor = anchor
     let controller = TaskDisplayController { [weak self] action in
@@ -31,15 +41,12 @@ import Observation
       self.model?.applyDisplay(action)
       self.update()
     }
+    controller.onEscape = { [weak self] in self?.dismiss(.escape) }
     self.controller = controller
-    let pop = NSPopover()
+    let pop = HaruMenuPanel(controller: controller)
     popover = pop
-    pop.contentViewController = controller
-    pop.behavior = .transient
-    pop.delegate = self
+    pop.didClose = { [weak self] in self?.clear() }
     let center = NotificationCenter.default
-    center.publisher(for: NSWindow.willCloseNotification, object: window)
-      .sink { [weak self] _ in self?.dismiss(.windowClosed) }.store(in: &observers)
     Privacy.shared.$locked.filter { $0 }.sink { [weak self] _ in self?.dismiss(.privacyLocked) }.store(in: &observers)
     for name in [NSLocale.currentLocaleDidChangeNotification, UserDefaults.didChangeNotification,
                  NSWindow.didChangeScreenNotification] {
@@ -50,9 +57,8 @@ import Observation
     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
       .sink { [weak self] _ in self?.update(force: true) }.store(in: &observers)
     update()
-    controller.view.setFrameSize(pop.contentSize)
-    pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
-    if !pop.isShown { clear() }
+    guard self.popover === pop, pop.isVisible else { clear(); return }
+    controller.focusLayout()
     changed()
   }
 
@@ -81,30 +87,25 @@ import Observation
     }
     guard !next.layouts.isEmpty else { dismiss(.destinationChanged); return }
     let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    popover.animates = motion
-    controller.apply(next, animated: motion && isPresented, force: force)
+    DisplayTiming.measure("Reconcile settings") {
+      controller.apply(next, animated: motion && isPresented, force: force)
+    }
     let rect = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
     let available = window.screen.map { max(rect.minY - $0.visibleFrame.minY, $0.visibleFrame.maxY - rect.maxY) - 40 } ?? 600
-    let size = controller.measure(maxHeight: available)
-    if popover.contentSize != size { popover.contentSize = size }
-    if isPresented && popover.positioningRect != anchor.bounds { popover.positioningRect = anchor.bounds }
+    let size = DisplayTiming.measure("Measure popover") { controller.measure(maxHeight: available) }
+    DisplayTiming.measure("Resize menu") {
+      if popover.anchor != nil { popover.position(size: size, animated: motion) }
+      else { popover.show(from: anchor, size: size) }
+    }
   }
 
   func dismiss(_ reason: DismissReason) {
-    guard let popover else { return }
-    if reason != .anchorToggle { popover.animates = false }
-    popover.close()
-    if self.popover === popover { clear() }
-  }
-
-  func popoverDidClose(_ notification: Notification) {
-    if notification.object as? NSPopover === popover { clear() }
+    popover?.close()
   }
 
   private func clear() {
     observers.removeAll()
     tracking = false
-    popover?.delegate = nil
     popover?.contentViewController = nil
     popover = nil
     controller = nil

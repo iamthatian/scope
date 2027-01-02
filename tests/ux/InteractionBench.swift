@@ -446,11 +446,10 @@ import SwiftUI
                 .first { !$0.isHidden && $0.accessibilityLabel() == name }!
             }
             if check == "surfaceActions" {
+              window.makeKeyAndOrderFront(nil)
+              pump(0.15)
+              visibleButton("Display").performClick(nil)
               for mode in [TaskLayout.list, .matrix, .board, .matrix, .list, .board] {
-                window.makeKeyAndOrderFront(nil)
-                pump(0.15)
-                visibleButton("Display").performClick(nil)
-                pressPopoverControl("Layout")
                 pressPopoverControl(mode.rawValue)
                 pump(0.4)
                 precondition(w.layout == mode)
@@ -459,8 +458,6 @@ import SwiftUI
               }
               w.layout = .list
               pump(0.2)
-              window.makeKeyAndOrderFront(nil)
-              visibleButton("Display").performClick(nil)
               let original = w.listProperties
               pressPopoverControl(TaskPropertyKey.priority.title)
               pump(0.15)
@@ -555,11 +552,11 @@ import SwiftUI
             exit(0)
           }
           if check == "settings" {
-            let settings = BoardSettings()
-            settings.configure(w)
-            let items = views(settings).compactMap { $0 as? NSButton }
+            let settings = TaskDisplayController(send: w.applyDisplay)
+            settings.apply(TaskDisplayConfiguration(w), animated: false)
+            let items = views(settings.view).compactMap { $0 as? NSButton }
             let key = TaskPropertyKey.created
-            let button = items.first { $0.title == key.title }!
+            let button = items.first { $0.accessibilityLabel() == key.title }!
             let original = w.boardProperties
             button.performClick(nil)
             precondition(original.symmetricDifference(w.boardProperties) == [key])
@@ -809,7 +806,7 @@ import SwiftUI
       if let scroll = face.enclosingScrollView {
         for rate: Float in [60,120] { ListDisplayAudit().run(scroll, window, hz: rate) }
       }
-      let editor = ListTextView(usingTextLayoutManager: true)
+      let editor = NativeTextSystem.makeEditor()
       editor.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
       editor.baseFont = NSFont.systemFont(ofSize: 16)
       editor.isRichText = true

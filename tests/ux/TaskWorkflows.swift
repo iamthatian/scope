@@ -36,7 +36,7 @@ import SwiftUI
       let start = ProcessInfo.processInfo.systemUptime
       if env["HARU_COLD_CONTROL"] == "1" { InlineRenderer.shared.prepareForEditing() }
       print(String(format:"startup=%.1fms",(ProcessInfo.processInfo.systemUptime-start)*1000))
-      let editor = ListTextView(usingTextLayoutManager:true)
+      let editor = NativeTextSystem.makeEditor()
       editor.baseFont = NSFont.systemFont(ofSize:16)
       editor.isRichText = true
       editor.allowsUndo = true
@@ -637,7 +637,7 @@ import SwiftUI
       try await renderBoard(fresh, width: 1050, height: 580, name: "board")
       let listProperties = fresh.listProperties
       fresh.listProperties = [.priority, .date, .estimate, .project, .subtasks]
-      try await renderNative(ListSettings(fresh), width: 310, height: 480, name: "list-display", dark: true)
+      try await renderDisplay(fresh, layout: .list, name: "list-display")
       let previewSection = TaskSection(day: nil, rows: Array(fresh.visible.prefix(6)))
       for width: CGFloat in [420, 960] {
         let list = TaskListTable(w: fresh)
@@ -648,7 +648,7 @@ import SwiftUI
       fresh.listProperties = listProperties
       let originalProperties = fresh.boardProperties
       fresh.boardProperties = [.priority, .project, .subtasks]
-      try await renderBoard(fresh, settings: true, width: 310, height: 400, name: "board-display", dark: true)
+      try await renderDisplay(fresh, layout: .board, name: "board-display")
       try await renderBoard(fresh, width: 1050, height: 480, name: "board-properties", dark: true)
       fresh.boardProperties = originalProperties
       let previousHidden = fresh.hiddenBoardColumnIDs
@@ -2383,21 +2383,23 @@ import SwiftUI
       !GitHubReference.Result(title: "Test", state: "closed", merged: false, state_reason: nil)
         .resolved)
   }
-  @MainActor static func renderBoard(_ w: TaskList, settings: Bool = false, width: CGFloat,
+  @MainActor static func renderDisplay(_ w: TaskList, layout: TaskLayout, name: String) async throws {
+    let original = w.layout
+    defer { w.layout = original }
+    w.layout = layout
+    let controller = TaskDisplayController(send: w.applyDisplay)
+    controller.apply(TaskDisplayConfiguration(w), animated: false)
+    let size = controller.measure(maxHeight: 800)
+    try await renderNative(controller.view, width: size.width, height: size.height, name: name, dark: true)
+  }
+
+  @MainActor static func renderBoard(_ w: TaskList, width: CGFloat,
     height: CGFloat, name: String, dark: Bool = false) async throws {
-    let host: NSView
-    if settings {
-      let controls = BoardSettings()
-      controls.configure(w)
-      host = controls
-    } else {
-      let board = BoardRoot(w: w, open: { _ in })
-      board.setFrameSize(CGSize(width: width, height: height))
-      board.update(open: { _ in }, active: true,
-        style: BoardStyle(dark: dark, paper: boardColor(HaruColors.surfaceBase)))
-      host = board
-    }
-    try await renderNative(host, width: width, height: height, name: name, dark: dark)
+    let board = BoardRoot(w: w, open: { _ in })
+    board.setFrameSize(CGSize(width: width, height: height))
+    board.update(open: { _ in }, active: true,
+      style: BoardStyle(dark: dark, paper: boardColor(HaruColors.surfaceBase)))
+    try await renderNative(board, width: width, height: height, name: name, dark: dark)
   }
 
   @MainActor static func render<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String, dark: Bool? = nil)
@@ -2642,7 +2644,7 @@ import SwiftUI
 
 @MainActor private func checkDocumentEditing() async throws {
   let base = NSFont.systemFont(ofSize: 16)
-  let view = ListTextView(usingTextLayoutManager: true)
+  let view = NativeTextSystem.makeEditor()
   view.baseFont = base
   for (text, expected) in [
     ("- [x] emacs is awesome", 1), ("- [ ] a\n  - [X] b", 2),
@@ -2717,7 +2719,7 @@ import SwiftUI
     let outerDoc = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 900))
     let innerScroll = WritingScrollView(frame: NSRect(x: 0, y: 500, width: 560, height: 220))
     innerScroll.hasVerticalScroller = false
-    let nestedEditor = ListTextView(usingTextLayoutManager: true)
+    let nestedEditor = NativeTextSystem.makeEditor()
     nestedEditor.baseFont = view.baseFont
     nestedEditor.isRichText = true
     nestedEditor.isEditable = true
@@ -2761,7 +2763,7 @@ import SwiftUI
     nestedWindow.orderOut(nil)
   }
   print("PASS stable selection and checklist formatting boundaries")
-  let editor = ListTextView(usingTextLayoutManager: true)
+  let editor = NativeTextSystem.makeEditor()
   editor.baseFont = view.baseFont
   editor.isRichText = true
   editor.allowsUndo = true

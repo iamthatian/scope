@@ -3,6 +3,8 @@ import SwiftUI
 /// SF Pro typography tokens shared across macOS and iOS.
 /// iOS tokens use semantic text styles so they scale automatically with Dynamic Type.
 enum HaruTypography {
+  static let compactControlSize: CGFloat = 12.5
+
   static var pageTitle: Font {
     #if os(macOS)
       .system(size: 25, weight: .semibold)
@@ -14,7 +16,7 @@ enum HaruTypography {
   /// Compact control text (12-13 pt on macOS, ~15 pt Dynamic Type on iOS).
   static var compactControl: Font {
     #if os(macOS)
-      .system(size: 12.5, weight: .regular)
+      .system(size: compactControlSize, weight: .regular)
     #else
       .subheadline
     #endif
@@ -23,7 +25,7 @@ enum HaruTypography {
   /// Compact control text with medium emphasis (active segments, compact buttons).
   static var compactControlMedium: Font {
     #if os(macOS)
-      .system(size: 12.5, weight: .medium)
+      .system(size: compactControlSize, weight: .medium)
     #else
       .subheadline.weight(.medium)
     #endif

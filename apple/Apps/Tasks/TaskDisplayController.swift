@@ -5,6 +5,7 @@ private typealias Metrics = HaruMetrics.Display
 /// One layer moves between native radio buttons. The layer's model position
 /// is always the accepted selection, even while its presentation is in flight.
 private final class LayoutSelector: NSView {
+  override var acceptsFirstResponder: Bool { true }
   private let indicator = CALayer()
   private var buttons: [TaskLayout: BoardButton] = [:]
   private var layouts: [TaskLayout] = []
@@ -14,8 +15,15 @@ private final class LayoutSelector: NSView {
   override init(frame: NSRect) {
     super.init(frame: frame)
     wantsLayer = true
-    layer?.cornerRadius = 9
-    indicator.cornerRadius = 6
+    layer?.cornerRadius = HaruMetrics.cornerRadius + 2
+    layer?.cornerCurve = .continuous
+    layer?.borderWidth = 0.75
+    indicator.cornerRadius = HaruMetrics.cornerRadius
+    indicator.cornerCurve = .continuous
+    indicator.borderWidth = 0.75
+    indicator.shadowOpacity = 0.08
+    indicator.shadowOffset = CGSize(width: 0, height: -1)
+    indicator.shadowRadius = 2
     layer?.addSublayer(indicator)
     setAccessibilityElement(true)
     setAccessibilityRole(.radioGroup)
@@ -31,12 +39,16 @@ private final class LayoutSelector: NSView {
 
   private func updateColors() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
-      indicator.backgroundColor = NSColor.controlBackgroundColor.cgColor
+      let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      layer?.backgroundColor = boardColor(HaruColors.surfaceInput).cgColor
+      layer?.borderColor = boardColor(HaruColors.borderSubtle).cgColor
+      indicator.backgroundColor = boardColor(HaruColors.surfaceBase).cgColor
+      indicator.borderColor = boardColor(contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
     }
   }
 
   func apply(_ configuration: TaskDisplayConfiguration, animated: Bool) {
+    updateColors()
     let options = configuration.layouts
     for (layout, button) in buttons where !options.contains(layout) {
       button.removeFromSuperview()
@@ -49,6 +61,8 @@ private final class LayoutSelector: NSView {
       if buttons[layout] == nil {
         buttons[layout] = button
         button.wantsLayer = true
+        // The sliding indicator supplies the whole selected background.
+        button.focusRingType = .none
         button.setAccessibilityRole(.radioButton)
         button.alignment = .center
         addSubview(button)
@@ -61,7 +75,9 @@ private final class LayoutSelector: NSView {
       let active = layout == configuration.layout
       button.state = active ? .on : .off
       button.setAccessibilityValue(active ? 1 : 0)
-      let color = active ? NSColor.controlAccentColor : .secondaryLabelColor
+      button.showsHoverBackground = !active
+      let color = boardColor(active ? Kind.tasks.tint : HaruColors.textSecondary)
+      button.symbolConfiguration = .init(pointSize: HaruMetrics.iconSize - 1, weight: active ? .semibold : .medium)
       if animated && selected != configuration.layout && (active || layout == selected), let layer = button.layer {
         let fade = CATransition()
         fade.duration = 0.12
@@ -101,8 +117,12 @@ final class TaskDisplayController: NSViewController {
   private let selector = LayoutSelector()
   private let scroll = NSScrollView()
   private var configuration: TaskDisplayConfiguration?
+  // At most three measured stacks per session. Only the current stack is
+  // attached to the clip view or participates in focus and accessibility.
+  private var bodies: [TaskLayout: TaskDisplaySettingsView] = [:]
   private var body: TaskDisplaySettingsView?
   private var measuredHeight: CGFloat = 0
+  private var fontSize = NSFont.smallSystemFontSize
   private let send: (TaskDisplayConfiguration.Action) -> Void
   private let header = Metrics.padding * 2 + 32
 
@@ -111,6 +131,16 @@ final class TaskDisplayController: NSViewController {
     super.init(nibName: nil, bundle: nil)
   }
   required init?(coder: NSCoder) { fatalError() }
+
+  func focusLayout() {
+    view.window?.makeFirstResponder(selector)
+  }
+
+  var onEscape: (() -> Void)?
+
+  override func cancelOperation(_ sender: Any?) {
+    onEscape?()
+  }
 
   override func loadView() {
     let root = BoardPanelSurface()
@@ -128,6 +158,8 @@ final class TaskDisplayController: NSViewController {
   }
 
   func apply(_ next: TaskDisplayConfiguration, animated: Bool, force: Bool = false) {
+    let force = force || fontSize != NSFont.smallSystemFontSize
+    fontSize = NSFont.smallSystemFontSize
     guard configuration != next || force else { return }
     _ = view
     let previous = configuration
@@ -146,12 +178,19 @@ final class TaskDisplayController: NSViewController {
         fade.duration = 0.135
         scroll.layer?.add(fade, forKey: "settings")
       }
-      body = next.rows.isEmpty ? nil : TaskDisplaySettingsView(width: selector.frame.width, send: send)
+      if force { bodies.removeAll() }
+      if next.rows.isEmpty {
+        body = nil
+      } else {
+        let settings = bodies[next.layout] ?? TaskDisplaySettingsView(width: selector.frame.width, send: send)
+        bodies[next.layout] = settings
+        body = settings
+      }
       scroll.documentView = body
     }
     body?.apply(next, animated: animated && !replace)
     if replace || previous?.rows.map(\.id) != next.rows.map(\.id) {
-      measuredHeight = body?.measure() ?? 0
+      measuredHeight = DisplayTiming.measure("Measure settings") { body?.measure() ?? 0 }
     }
     if replace { scroll.contentView.scroll(to: .zero) }
   }
@@ -159,8 +198,10 @@ final class TaskDisplayController: NSViewController {
   func measure(maxHeight: CGFloat) -> CGSize {
     let gap = measuredHeight > 0 ? Metrics.sectionSpacing : 0
     let height = min(measuredHeight, max(0, maxHeight - header - gap))
-    scroll.hasVerticalScroller = height < measuredHeight
-    scroll.frame = CGRect(x: Metrics.padding, y: selector.frame.maxY + gap, width: selector.frame.width, height: height)
+    let clipped = height < measuredHeight
+    if scroll.hasVerticalScroller != clipped { scroll.hasVerticalScroller = clipped }
+    let frame = CGRect(x: Metrics.padding, y: selector.frame.maxY + gap, width: selector.frame.width, height: height)
+    if scroll.frame != frame { scroll.frame = frame }
     return CGSize(width: Metrics.width, height: header + gap + height)
   }
 }

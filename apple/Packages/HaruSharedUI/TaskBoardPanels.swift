@@ -199,17 +199,18 @@ private final class BoardMenuItem: NSButton {
       }
       x += HaruMetrics.Menu.iconColumn
     }
+    let rtl = userInterfaceLayoutDirection == .rightToLeft && window is HaruMenuPanel
     let arrowSpace: CGFloat = showsSubmenuArrow || showsSelection ? HaruMetrics.Menu.iconColumn : 0
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
-    paragraph.alignment = .left
+    paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
       .font: font ?? NSFont.systemFont(ofSize: HaruMetrics.Menu.textSize),
       .foregroundColor: enabled ? NSColor(HaruColors.textPrimary) : NSColor(HaruColors.textPrimary).withAlphaComponent(0.42),
       .paragraphStyle: paragraph,
     ]
     let textHeight = ceil((title as NSString).size(withAttributes: attrs).height)
-    let textRect = CGRect(x: x, y: round((bounds.height - textHeight) / 2),
+    let textRect = CGRect(x: rtl ? inset + arrowSpace : x, y: round((bounds.height - textHeight) / 2),
       width: max(0, bounds.width - x - inset - arrowSpace), height: textHeight)
     (title as NSString).draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
       attributes: attrs)
@@ -231,7 +232,7 @@ private final class BoardMenuItem: NSButton {
           .applying(.init(paletteColors: [NSColor(Kind.tasks.tint)]))) {
       let size = check.size
       check.draw(
-        in: CGRect(x: bounds.width - inset - (side + size.width) / 2, y: (bounds.height - size.height) / 2,
+        in: CGRect(x: rtl ? inset + (side - size.width) / 2 : bounds.width - inset - (side + size.width) / 2, y: (bounds.height - size.height) / 2,
           width: size.width, height: size.height),
         from: .zero, operation: .sourceOver, fraction: enabled ? 1 : 0.35,
         respectFlipped: true, hints: nil)
@@ -377,26 +378,27 @@ final class HaruBoardPopup: NSView {
     let chevronSize: CGFloat = 10
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
-    paragraph.alignment = .left
+    let rtl = userInterfaceLayoutDirection == .rightToLeft
+    paragraph.alignment = rtl ? .right : .left
     let attrs: [NSAttributedString.Key: Any] = [
       .font: NSFont.systemFont(ofSize: 13),
-      .foregroundColor: NSColor.labelColor,
+      .foregroundColor: NSColor(HaruColors.textPrimary),
       .paragraphStyle: paragraph,
     ]
     let value = accessibilitySelected
     let height = ceil((value as NSString).size(withAttributes: attrs).height)
     (value as NSString).draw(
-      with: CGRect(x: 9, y: round((bounds.height - height) / 2),
+      with: CGRect(x: rtl ? chevronSize + 16 : 9, y: round((bounds.height - height) / 2),
         width: max(0, bounds.width - 9 - chevronSize - 16), height: height),
       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
     if let raw = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil),
       let chevron = raw.withSymbolConfiguration(
         NSImage.SymbolConfiguration(pointSize: chevronSize, weight: .semibold)
-          .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
+          .applying(.init(paletteColors: [NSColor(HaruColors.textSecondary)]))
           .applying(.preferringMonochrome())) {
       let size = chevron.size
       chevron.draw(
-        in: CGRect(x: bounds.width - 9 - size.width, y: round((bounds.height - size.height) / 2),
+        in: CGRect(x: rtl ? 9 : bounds.width - 9 - size.width, y: round((bounds.height - size.height) / 2),
           width: size.width, height: size.height),
         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
@@ -423,7 +425,7 @@ final class HaruBoardPopup: NSView {
     let widest = options.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
     let panelWidth = min(320, max(bounds.width, ceil(widest) + 56))
     let actions = options.enumerated().map { index, title in
-      BoardAction(title, index == selection ? "checkmark" : nil) { [weak self] in
+      BoardAction(title, selected: index == selection) { [weak self] in
         self?.choose(index)
       }
     }
@@ -448,7 +450,8 @@ final class HaruBoardPopup: NSView {
 }
 
 @MainActor final class BoardPanel: NSObject, NSPopoverDelegate {
-  private let popup = NSPopover()
+  private lazy var popup = NSPopover()
+  private var menuPanel: HaruMenuPanel?
   private let root = BoardPanelSurface()
   private let list = NSScrollView()
   private let document = BoardFlipped()
@@ -786,6 +789,17 @@ final class HaruBoardPopup: NSView {
     guard let window = view.window else { return }
     anchorWindow = window
     previousFocus = InteractionFocus(window.firstResponder)
+    if view is HaruBoardPopup {
+      let size = root.frame.size
+      let controller = NSViewController()
+      controller.view = root
+      let menu = HaruMenuPanel(controller: controller)
+      menuPanel = menu
+      menu.didClose = { [weak self] in self?.finishClosing() }
+      menu.show(from: view, size: size)
+      menu.makeFirstResponder(root)
+      return
+    }
     if let dateController {
       dateController.view.appearance = view.effectiveAppearance
       popup.contentViewController = dateController
@@ -809,8 +823,13 @@ final class HaruBoardPopup: NSView {
   }
   func popoverDidClose(_ notification: Notification) { close() }
   func close() {
+    if let menuPanel { menuPanel.close(); return }
     popup.delegate = nil
     if popup.isShown { popup.close() }
+    finishClosing()
+  }
+  private func finishClosing() {
+    menuPanel = nil
     if let window = anchorWindow, window.isKeyWindow {
       _ = previousFocus?.restore(in: window)
     }

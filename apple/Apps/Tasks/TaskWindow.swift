@@ -61,8 +61,9 @@ final class TaskWindowContent: NSView {
         } catch { return }
       }
     }
-    var current: NSView? {
-      switch mode {
+    var current: NSView? { renderer(mode) }
+    func renderer(_ layout: TaskLayout?) -> NSView? {
+      switch layout {
       case .board: board
       case .list: list
       case .matrix: matrix
@@ -183,7 +184,14 @@ final class TaskWindowContent: NSView {
     let layout: TaskLayout = w.isHistory || w.scope == .trash ? .list : w.layout
     let native = show && !w.isHabitScope && w.scope != .sessionHistory
       && (w.scope != .trash || !w.group.isEmpty) && [.list, .board, .matrix].contains(layout)
-    refreshRenderer(pane, w, next: native ? layout : nil)
+    let next = native ? layout : nil
+    if next != nil && next != pane.mode {
+      DisplayTiming.measure(pane.renderer(next) != nil ? "Activate cached renderer" : "Activate cold renderer") {
+        refreshRenderer(pane, w, next: next)
+      }
+    } else {
+      refreshRenderer(pane, w, next: next)
+    }
   }
 
   private func refreshChrome(_ pane: Pane, _ w: TaskList, header: CGRect, visible: Bool) {

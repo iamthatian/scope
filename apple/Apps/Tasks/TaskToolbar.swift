@@ -110,7 +110,6 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
 
   private func placeSeparator(at x: CGFloat) -> CGFloat {
     let img: NSImageView
-    display.update()
     if usedSeparators < separators.count {
       img = separators[usedSeparators]
     } else {
@@ -415,7 +414,9 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
     let key = event.charactersIgnoringModifiers?.lowercased()
     if key == "i" && flags == [.command, .control] { w.accessoryVisible.toggle(); return true }
-    guard key == "f", !w.isHistory, flags.isEmpty || flags == .shift, let b = buttons["filter"] else { return false }
+    guard key == "f", !w.isHistory, flags.isEmpty || flags == .shift, let b = buttons["filter"],
+      !b.isHidden, w.paletteMode == nil, !w.composer.isPresented, !w.inlineSubtaskComposer.isPresented
+    else { return false }
     w.pendingChord = nil
     if flags == .shift { w.clearFilterCriteria() } else { filters(b) }
     return true
@@ -712,92 +713,5 @@ private final class HeaderPillButton: NSButton {
         drawSymbol(x, "chevron.down", Self.chevronConfig, chevronColor)
       }
     }
-  }
-}
-
-final class ListSettings: NSView {
-  private let w: TaskList
-  private let sorts = ["", "priority", "date", "effort", "duration", "modified"]
-  private let groups = ["", "Tag", "Status", "Priority", "Project", "Section", "Milestone"]
-  override var isFlipped: Bool { true }
-  init(_ w: TaskList) {
-    self.w = w
-    super.init(frame: .zero)
-    var y: CGFloat = 12
-    func label(_ name: String) {
-      let field = NSTextField(labelWithString: name)
-      field.frame = CGRect(x: 12, y: y + 4, width: 180, height: 20)
-      field.textColor = .secondaryLabelColor
-      field.font = .systemFont(ofSize: 12)
-      addSubview(field)
-    }
-    func choice(_ tag: Int, _ title: String, _ options: [String], _ current: Int) {
-      label(title)
-      let menu = HaruBoardPopup(frame: CGRect(x: 90, y: y + 1, width: 208, height: 26))
-      menu.options = options
-      menu.selection = max(0, min(options.count - 1, current))
-      menu.tip = title
-      menu.onChange = { [weak self] index in self?.selectOption(tag, index) }
-      addSubview(menu)
-      y += 34
-    }
-    if w.currentListHasChildren { choice(0, "Scope", ["Include sublists", "This list only"], w.includeSublists ? 0 : 1) }
-    if w.scope == .all && w.group.isEmpty { choice(3, "Subtasks", ["Nested", "Flat"], w.nestSubtasksInList ? 0 : 1) }
-    choice(1, "Sort by", ["Default", "Priority", "Due date", "Effort", "Duration", "Modified"],
-      sorts.firstIndex(of: w.filter.sort ?? "") ?? 0)
-    choice(2, "Group by", ["Default"] + groups.dropFirst().map { Kind.tasks.groupingDisplayName($0) },
-      groups.firstIndex(of: w.filter.grouping ?? "") ?? 0)
-    let separator = NSBox(frame: CGRect(x: 12, y: y, width: 286, height: 1))
-    separator.boxType = .separator
-    addSubview(separator)
-    y += 10
-    func toggle(_ tag: Int, _ name: String, _ on: Bool) {
-      label(name)
-      let control = NSSwitch(frame: CGRect(x: 263, y: y, width: 35, height: 20))
-      control.controlSize = .mini
-      control.tag = tag
-      control.setAccessibilityLabel(name)
-      control.target = self
-      control.action = #selector(change)
-      control.state = on ? .on : .off
-      addSubview(control)
-      y += 28
-    }
-    let habits = w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty
-    if habits { toggle(0, "Show habits", w.showHabits) }
-    if !w.group.isEmpty || w.scope == .today || (habits && w.showHabits) { toggle(1, "Show completed", w.showCompletedInList) }
-    var index = 0
-    for group in TaskPropertyKey.listGroups {
-      label(group.title)
-      y += 25
-      for (i, key) in group.keys.enumerated() {
-        let button = NSButton(checkboxWithTitle: key.title, target: self, action: #selector(property))
-        button.tag = index
-        index += 1
-        button.font = .systemFont(ofSize: 12)
-        button.frame = CGRect(x: CGFloat(12 + i % 2 * 146), y: y + CGFloat(i / 2 * 22), width: 142, height: 19)
-        button.state = w.listProperties.contains(key) ? .on : .off
-        addSubview(button)
-      }
-      y += CGFloat((group.keys.count + 1) / 2 * 22) + 4
-    }
-    frame.size = CGSize(width: 310, height: y + 8)
-  }
-  required init?(coder: NSCoder) { fatalError() }
-  private func selectOption(_ tag: Int, _ i: Int) {
-    switch tag {
-    case 0: w.includeSublists = i == 0
-    case 1: w.setSort(i == 0 ? nil : sorts[i])
-    case 3: w.nestSubtasksInList = i == 0
-    default: w.setGrouping(i == 0 ? nil : groups[i])
-    }
-  }
-  @objc private func change(_ sender: NSSwitch) {
-    if sender.tag == 0 { w.showHabits = sender.state == .on }
-    else { w.showCompletedInList = sender.state == .on }
-  }
-  @objc private func property(_ sender: NSButton) {
-    let key = TaskPropertyKey.listKeys[sender.tag]
-    if sender.state == .on { w.listProperties.insert(key) } else { w.listProperties.remove(key) }
   }
 }

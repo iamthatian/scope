@@ -2,7 +2,7 @@
 
 Proposed work at `c85e72c` for the [master plan](EDITOR_REFACTOR_PLAN.md). The supplied Proton comparison informs native hosting. The ProseMirror and Tiptap comparison informs command and extension boundaries. Keep TextKit 2, Rust V3, Loro and existing specialized renderers. These are source findings and planned tests.
 
-**Implementation update.** [ReplayStep.prepare](../../apple/Packages/HaruDocument/EditorHistory.swift) now checks placement identity, uniqueness and prior attachment state for the entire group before mutation. AppKit table and image replay use the prepared targets. UIKit refuses a table replay when it cannot establish identity. See the [current verification record](EDITOR_REFACTOR_PLAN.md#implementation-status). The following analysis describes the original baseline.
+**Implementation update.** [ReplayStep.prepare](../../apple/Packages/HaruDocument/EditorHistory.swift) now checks placement identity, uniqueness and prior attachment state for the entire group before mutation. AppKit table and image replay use the prepared targets. UIKit refuses a table replay when it cannot establish identity. The editor now selects media, entity and table providers per host. Bound table changes and width edits verify host acceptance before appending history. A repeated attachment ID with one shared width cannot be resized independently. See the [current verification record](EDITOR_REFACTOR_PLAN.md#implementation-status). The following analysis describes the original baseline.
 
 ## Phase 0 · Protect replay
 

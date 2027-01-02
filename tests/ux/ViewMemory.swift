@@ -11,12 +11,18 @@ import AppKit
       w.views.write(TaskList.ListPresentation(layout: "Timeline"), to: "scope.Today")
       w.browse(.today)
       precondition(w.layout == .list)
-      w.setSort("date")
+      precondition(!TaskDisplayConfiguration(w).layouts.contains(.timeline))
+      w.applyDisplay(.layout(.timeline))
+      precondition(w.layout == .list)
+      w.applyDisplay(.sort("date"))
       let stored: TaskList.ListPresentation? = w.views.read("scope.Today")
       precondition(stored?.layout == "Timeline")
       w.browse(group: "parent")
-      w.layout = .board
-      w.boardGrouping = "Priority"
+      w.applyDisplay(.layout(.board))
+      w.applyDisplay(.columns("Priority"))
+      let before = w.boardProperties
+      w.applyDisplay(.property(.board, .date, !before.contains(.date)))
+      precondition(w.boardProperties.symmetricDifference(before) == [.date])
       w.listProperties = [.date, .labels, .estimate]
       w.boardProperties = [.date, .subtasks]
       w.includeSublists = false

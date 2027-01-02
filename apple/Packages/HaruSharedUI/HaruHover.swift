@@ -61,7 +61,7 @@ extension HoverBarrier {
 /// compatibility monitor below, never both paths for the same event.
 class HaruPointerWindow: NSWindow {
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, interaction.consumeEscape(event) { return }
+    if interaction.dismissOutsideMenu(event) || interaction.consumeEscape(event) { return }
     WindowPointerRouter.observe(event, in: self)
     if handleWorkspaceEvent(event) { return }
     super.sendEvent(event)

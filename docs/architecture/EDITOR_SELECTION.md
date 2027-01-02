@@ -2,7 +2,7 @@
 
 Proposed supplement to the [refactor plan](EDITOR_REFACTOR_PLAN.md) at `c85e72c`. Applies to Tasks, Notes and Journal. This maps the supplied selection guide to the repo. The checklist records requirements, not passing tests.
 
-**Implementation update.** [EditorSelectionCoordinator](../../apple/Packages/HaruEditor/EditorSelectionCoordinator.swift) now snapshots native tracking, focus and endpoint state per view. [SelectionProjection](../../apple/Packages/HaruDocument/SelectionProjection.swift) maps anchor and head independently after a peer command. Native ranges alone still cannot identify direction in every case. See the [current verification record](EDITOR_REFACTOR_PLAN.md#implementation-status). The following analysis describes the original baseline.
+**Implementation update.** [EditorSelectionCoordinator](../../apple/Packages/HaruEditor/EditorSelectionCoordinator.swift) now snapshots native tracking, focus and endpoint state per view. [SelectionProjection](../../apple/Packages/HaruDocument/SelectionProjection.swift) maps anchor and head independently after a peer command. AppKit preserves the known stationary endpoint during keyboard extension, Shift-click, single-click tracking and replay. A sorted range received without a gesture or bookmark cannot identify direction. See the [current verification record](EDITOR_REFACTOR_PLAN.md#implementation-status). The following analysis describes the original baseline.
 
 ## Coverage review
 
