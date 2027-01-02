@@ -255,18 +255,51 @@
       }
     }
 
+    private var changingMarkedText = false
+
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-      (delegate as? WritingSession)?.beginComposition(in: self, markedText: markedText)
+      if markedText != nil, markedTextRange == nil, let session = delegate as? WritingSession, !session.applying {
+        if !session.source, !ListProjection.permitsNativeEdit(self.selectedRange, in: textStorage) { return }
+        session.pendingNativeEdit = nil
+        projection.beginComposition(in: textStorage, range: self.selectedRange,
+          selection: SelectionBookmark(range: self.selectedRange))
+      }
       removeTrailingSentinelIfTouchingEOF(self.selectedRange)
+      let nested = changingMarkedText
+      changingMarkedText = true
       super.setMarkedText(markedText, selectedRange: selectedRange)
+      changingMarkedText = nested
+      settleComposition()
+    }
+
+    override func insertText(_ text: String) {
+      guard projection.session.composition.isComposing else { return super.insertText(text) }
+      let nested = changingMarkedText
+      changingMarkedText = true
+      super.insertText(text)
+      changingMarkedText = nested
+      settleComposition()
     }
 
     override func unmarkText() {
+      let nested = changingMarkedText
+      changingMarkedText = true
       super.unmarkText()
-      if let session = delegate as? WritingSession {
-        session.endComposition(in: self)
-        reconcileTrailingSentinel(source: session.source)
+      changingMarkedText = nested
+      settleComposition()
+    }
+
+    fileprivate func settleComposition() {
+      guard !changingMarkedText, projection.session.composition.isComposing,
+        let session = delegate as? WritingSession else { return }
+      if let marked = markedTextRange {
+        projection.updateComposition(in: textStorage, marked: NSRange(
+          location: offset(from: beginningOfDocument, to: marked.start),
+          length: offset(from: marked.start, to: marked.end)))
+        return
       }
+      session.endComposition(in: self)
+      reconcileTrailingSentinel(source: session.source)
     }
 
     override func deleteBackward() {
@@ -346,6 +379,15 @@
         textStorage, base: writingFont, caret: focused ? selectedRange.location : nil, force: force)
       setNeedsDisplay()
     }
+    var visibleStorageRange: NSRange? {
+      guard let layout = textLayoutManager, let manager = layout.textContentManager,
+        let viewport = layout.textViewportLayoutController.viewportRange else { return nil }
+      let start = manager.offset(from: manager.documentRange.location, to: viewport.location)
+      let length = manager.offset(from: viewport.location, to: viewport.endLocation)
+      guard start >= 0, length > 0, start <= textStorage.length - length else { return nil }
+      return NSRange(location: start, length: length)
+    }
+
     override func draw(_ rect: CGRect) {
       super.draw(rect)
       guard let base = writingFont, textStorage.length > 0,
@@ -353,14 +395,7 @@
       else { return }
       let config = UIImage.SymbolConfiguration(pointSize: base.pointSize * 0.75, weight: .medium)
       let inset = textContainerInset
-      var visible = NSRange(location: 0, length: textStorage.length)
-      if let viewport = layout.textViewportLayoutController.viewportRange {
-        let start = manager.offset(from: manager.documentRange.location, to: viewport.location)
-        let length = manager.offset(from: viewport.location, to: viewport.endLocation)
-        if start >= 0, length > 0, start <= textStorage.length - length {
-          visible = NSRange(location: start, length: length)
-        }
-      }
+      let visible = visibleStorageRange ?? NSRange(location: 0, length: textStorage.length)
       Formatting.dividerRects(in: textStorage, visible: visible, layout: layout,
         origin: CGPoint(x: inset.left, y: inset.top), width: bounds.width - inset.left - inset.right) { rect, _ in
         UIColor.separator.setFill()
@@ -529,7 +564,7 @@
       let base = preferred.withSize(preferred.pointSize * CGFloat(scale))
       let range = writingFont == base ? changed : nil
       writingFont = base
-      Formatting.paint(textStorage, base: base, changed: range)
+      Formatting.paint(textStorage, base: base, changed: range, extensions: projection.session.extensions)
       InlineObjects.install(textStorage, session: renders, visible: { [weak self] i in
         guard let self, window != nil, let start = position(from:beginningOfDocument,offset:i),
           let end = position(from:start,offset:1), let range = textRange(from:start,to:end)
@@ -753,7 +788,7 @@
       let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
       let gap = BlockDropResolver.resolveDropGap(
         at: point.y, sourceBlock: source.moveRange, in: view.textStorage,
-        logicalLength: logicalLength,
+        logicalLength: logicalLength, visibleRange: view.visibleStorageRange,
         rectForRange: { [weak self, weak view] range in
           guard let self, let view else { return nil }
           return self.structuralRangeRect(range, in: view)
@@ -792,7 +827,7 @@
       let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
       let gap = BlockDropResolver.resolveDropGap(
         at: point.y, sourceBlock: source.moveRange, in: view.textStorage,
-        logicalLength: logicalLength,
+        logicalLength: logicalLength, visibleRange: view.visibleStorageRange,
         rectForRange: { [weak self, weak view] range in
           guard let self, let view else { return nil }
           return self.structuralRangeRect(range, in: view)
@@ -996,7 +1031,6 @@
       let storageLengthBefore: Int
     }
     var pendingNativeEdit: PendingNativeEdit?
-    var compositionOrigin: (range: NSRange, removed: NSAttributedString, selectionBefore: SelectionBookmark)?
     var activeNativeDeleteIntent: EditIntent?
     var activePasteIntent = false
     var activeCutIntent = false
@@ -1011,7 +1045,6 @@
       editorHistory.reset()
       transactions.reset()
       pendingNativeEdit = nil
-      compositionOrigin = nil
       changed = nil
     }
 
@@ -1415,49 +1448,24 @@
       return (.userKeyboard, .typing, .coalesce)
     }
 
-    fileprivate func beginComposition(in view: UITextView, markedText: String?) {
-      guard markedText != nil, compositionOrigin == nil, view.markedTextRange == nil,
-        !applying, allowsHistoryRecording else { return }
-      pendingNativeEdit = nil
-      let range = view.selectedRange
-      guard range.location != NSNotFound, NSMaxRange(range) <= view.textStorage.length else { return }
-      compositionOrigin = (
-        range: range,
-        removed: view.textStorage.attributedSubstring(from: range),
-        selectionBefore: SelectionBookmark(range: range)
-      )
-      transactions.begin(
-        range, owner: .native, origin: .userKeyboard, intent: .composition, policy: .coalesce)
-    }
-
     fileprivate func finishCompositionForHandoff(in view: UITextView) {
       guard self.view === view, view.markedTextRange != nil else { return }
-      let generation = transactions.generation
       view.unmarkText()
-      if view.markedTextRange == nil, transactions.generation == generation {
-        textViewDidChange(view)
-      }
     }
 
-    fileprivate func endComposition(in view: UITextView) {
-      guard let origin = compositionOrigin else { return }
-      compositionOrigin = nil
-      guard !applying, allowsHistoryRecording else { return }
-      let storage = view.textStorage
-      let start = min(origin.range.location, storage.length)
-      let end = min(storage.length, max(start, view.selectedRange.location))
-      let inserted = storage.attributedSubstring(from: NSRange(location: start, length: end - start))
-      guard origin.removed.length > 0 || inserted.length > 0 else { return }
-      lastEditSelectionAfter = view.selectedRange
-      editorHistory.record(
-        origin: .userKeyboard,
-        intent: .composition,
-        policy: .coalesce,
-        operation: .replaceText(TextReplacementOp(
-          range: origin.range, removed: origin.removed, inserted: inserted)),
-        selectionBefore: origin.selectionBefore,
-        selectionAfter: SelectionBookmark(range: view.selectedRange)
-      )
+    fileprivate func endComposition(in view: BodyTextView) {
+      guard self.view === view else { return }
+      view.projection.finishComposition(in: view.textStorage) { operation, selection in
+        transactions.begin(operation.range, owner: .native, origin: .userKeyboard, intent: .composition, policy: .isolate)
+        if allowsHistoryRecording, !view.projection.compositionConflicted {
+          lastEditSelectionAfter = view.selectedRange
+          editorHistory.record(origin: .userKeyboard, intent: .composition, policy: .isolate,
+            operation: .replaceText(operation), selectionBefore: selection,
+            selectionAfter: SelectionBookmark(range: view.selectedRange))
+        }
+        changed = operation.insertedRange
+        textViewDidChange(view)
+      }
     }
 
     private func commitPendingNativeHistory(in view: UITextView) {
@@ -1537,6 +1545,11 @@
         transactions.replayChanged()
         return
       }
+      if let body = textView as? BodyTextView, !body.projection.session.composition.shouldPublishNativeEdit {
+        suggestions.dismiss()
+        body.settleComposition()
+        return
+      }
       guard textView.markedTextRange == nil else {
         pendingNativeEdit = nil
         suggestions.dismiss()
@@ -1580,6 +1593,7 @@
     var embedRange: NSRange?
     var embedInitialQuery = ""
     func textViewDidChangeSelection(_ textView: UITextView) {
+      if let body = textView as? BodyTextView, !body.projection.session.composition.shouldReconcileSelection { return }
       var clamped = HaruBlockSentinel.clampRange(textView.selectedRange, in: textView.textStorage)
       if !source, !applying, textView.markedTextRange == nil, pendingNativeEdit == nil {
         clamped = ListProjection.protectedSelection(clamped, previous: lastKnownSelection ?? clamped,
@@ -1623,14 +1637,15 @@
       _ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
     ) -> Bool {
       guard !applying, replay == nil else { return true }
-      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+      if let body = view as? BodyTextView, !body.projection.session.composition.shouldTriggerInputRules { return true }
+      if !source, view.isEditable, view.markedTextRange == nil,
         text.isEmpty, range.length > 0, NSMaxRange(range) == view.selectedRange.location,
         let patch = transactions.takeInlineReversal(at: view.selectedRange),
         range == view.textStorage.mutableString.rangeOfComposedCharacterSequence(at: range.location) {
         applyReplacement(view, patch, origin: .inputRule, intent: .inputRule)
         return false
       }
-      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+      if !source, view.isEditable, view.markedTextRange == nil,
         text.isEmpty, range.length == 1, range.location == view.selectedRange.location,
         let body = view as? BodyTextView,
         let patch = ListProjection.joinForward(in: view.textStorage, selection: view.selectedRange, projection: body.projection) {
@@ -1638,7 +1653,7 @@
         sanitizeTypingAttributes(in: view)
         return false
       }
-      if !source, view.markedTextRange == nil, compositionOrigin == nil,
+      if !source, view.markedTextRange == nil,
         !ListProjection.permitsNativeEdit(range, in: view.textStorage) {
         if text.isEmpty, range.length == 1, NSMaxRange(range) == view.selectedRange.location,
           let body = view as? BodyTextView,
@@ -1648,7 +1663,7 @@
         }
         return false
       }
-      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+      if !source, view.isEditable, view.markedTextRange == nil,
         text.isEmpty, range.length > 0, range == view.selectedRange, let body = view as? BodyTextView,
         let patch = ListProjection.deletion(in: view.textStorage, selection: range, projection: body.projection) {
         applyReplacement(view, patch)
@@ -1656,7 +1671,7 @@
         return false
       }
       changed = NSRange(location: range.location, length: text.utf16.count)
-      if allowsHistoryRecording, view.markedTextRange == nil, compositionOrigin == nil,
+      if allowsHistoryRecording, view.markedTextRange == nil,
         range.location != NSNotFound, NSMaxRange(range) <= view.textStorage.length
       {
         (view as? BodyTextView)?.removeTrailingSentinelIfTouchingEOF(range)
@@ -2013,10 +2028,13 @@
     }
     func updateUIView(_ view: UITextView, context: Context) {
       guard !session.applying else { return }
-      if view.markedTextRange != nil {
-        guard let body = view as? BodyTextView, body.projection.recordID != record else { return }
+      if let body = view as? BodyTextView, view.markedTextRange != nil || body.projection.session.composition.isComposing {
+        guard body.projection.recordID != record else {
+          body.projection.deferCompositionRefresh()
+          return
+        }
         (view.delegate as? WritingSession)?.finishCompositionForHandoff(in: view)
-        guard view.markedTextRange == nil else { return }
+        guard view.markedTextRange == nil, !body.projection.session.composition.isComposing else { return }
       }
       let direction: UISemanticContentAttribute = context.environment.layoutDirection == .rightToLeft
         ? .forceRightToLeft : .forceLeftToRight
@@ -2610,11 +2628,17 @@
     do {
       let (view, session) = make("Start ", runs: [])
       view.selectedRange = NSRange(location: 6, length: 0)
+      var saves: [String] = []
+      session.onSave = { saves.append($0.body) }
       view.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0))
       precondition(view.markedTextRange != nil)
+      precondition(view.projection.session.composition.active?.provisionalText == "ㅎ")
+      view.setMarkedText("하", selectedRange: NSRange(location: 1, length: 0))
+      precondition(view.projection.session.composition.active?.provisionalText == "하" && saves.isEmpty)
       precondition(!session.performSemanticUndo(), "UIKit undo must not run during composition")
       view.insertText("한")
       view.unmarkText()
+      precondition(!view.projection.session.composition.isComposing && saves == ["Start 한"])
       precondition(logical(view) == "Start 한", "got \(logical(view).debugDescription)")
       precondition(session.editorHistory.undoDepth == 1,
         "UIKit composition must be one event, got \(session.editorHistory.undoDepth)")

@@ -143,6 +143,14 @@ struct SearchContinuation<Record: Entity>: View {
   // record. Retain the local draft across view destruction in this library.
   private var refusedEdits: [UUID: (revision: Int, snapshot: EditorProjection.Publication)] = [:]
 
+  // Conflicting input stays recoverable separately from drafts eligible for
+  // automatic restoration. Never replace a newer record with this snapshot.
+  private var compositionConflicts: [UUID: [EditorProjection.Publication]] = [:]
+
+  func conflictingEditorDrafts(for id: UUID) -> [EditorProjection.Publication] {
+    sourceLibrary?.conflictingEditorDrafts(for: id) ?? compositionConflicts[id] ?? []
+  }
+
   func pendingEditorDraft(for id: UUID) -> EditorProjection.Publication? {
     if let sourceLibrary { return sourceLibrary.pendingEditorDraft(for: id) }
     guard let pending = refusedEdits[id], let row = item(id), !row.trashed,
@@ -152,6 +160,14 @@ struct SearchContinuation<Record: Entity>: View {
 
   func acceptEditorPublication(_ snapshot: EditorProjection.Publication, for id: UUID) -> Bool {
     if let sourceLibrary { return sourceLibrary.acceptEditorPublication(snapshot, for: id) }
+    if let base = snapshot.compositionBase {
+      guard base.record == id else { return false }
+      guard let current = item(id), !current.trashed, base.matches(EditorProjection.CompositionBase(current)) else {
+        compositionConflicts[id, default: []].append(snapshot)
+        error = "This document changed during text input. Your edit was kept separately in this session."
+        return false
+      }
+    }
     guard let row = item(id), !row.trashed else { return false }
     guard updateBodyAndEmbeds(snapshot.body, embeds: snapshot.embeds, for: id, runs: snapshot.runs,
       edit: snapshot.edit, typed: snapshot.typed, nativeBlocks: snapshot.nativeBlocks, requireTyped: true)

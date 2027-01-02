@@ -428,9 +428,7 @@ final class HaruTableAttachment: NSTextAttachment {
 
   var onCommit: ((HaruTableBlock) -> Void)?
   var onDeleteTable: (() -> Void)?
-  var onExitTable: ((Bool) -> Void)? // true = exit below, false = exit above
-  var onUndo: (() -> Void)?
-  var onRedo: (() -> Void)?
+  var onHandoff: ((TableFocusHandoff) -> Void)?
   var onReflow: (() -> Void)?
 
   weak var hostView: HaruTableView?
@@ -612,8 +610,13 @@ private enum TableClipboard {
   }
 }
 
+/// The app menu can dispatch before AppKit offers the focused view a key equivalent.
+@MainActor protocol TableHistoryResponder: AnyObject {
+  func performTableHistory(redo: Bool)
+}
+
 /// Single reusable cell text editor — never allocated per cell.
-private final class HaruTableCellEditor: NSTextView {
+private final class HaruTableCellEditor: NSTextView, TableHistoryResponder {
   var placeholderText: String?
   var onTab: ((Bool) -> Void)?            // shift
   var onReturn: ((Bool, Bool) -> Void)?   // (shift, command)
@@ -621,8 +624,7 @@ private final class HaruTableCellEditor: NSTextView {
   var onArrowCross: ((Int, Int) -> Bool)? // (dRow, dCol)
   var onEscape: (() -> Void)?
   var onSelectAllTable: (() -> Void)?
-  var onUndoRequest: (() -> Void)?
-  var onRedoRequest: (() -> Void)?
+  var onHistory: ((Bool) -> Void)?
   var onRectangularPaste: (([[HaruTableCell]]) -> Bool)?
 
   override func draw(_ dirtyRect: NSRect) {
@@ -763,21 +765,24 @@ private final class HaruTableCellEditor: NSTextView {
     didChangeText()
   }
 
+  func performTableHistory(redo: Bool) {
+    guard window?.firstResponder === self, !hasMarkedText() else { return }
+    onHistory?(redo)
+  }
+
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    // AppKit walks the entire view tree when looking for a key equivalent.
+    guard window?.firstResponder === self else { return false }
     if event.type == .keyDown, !hasMarkedText() {
       let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
       if (event.keyCode == 36 || event.keyCode == 76), mods == .command {
-        onReturn?(false, true)
+        if !event.isARepeat { onReturn?(false, true) }
         return true
       }
       if mods.contains(.command) {
         let key = event.charactersIgnoringModifiers?.lowercased()
-        if key == "z" {
-          if mods.contains(.shift) {
-            onRedoRequest?()
-          } else {
-            onUndoRequest?()
-          }
+        if key == "z", mods == .command || mods == [.command, .shift] {
+          performTableHistory(redo: mods.contains(.shift))
           return true
         }
         if mods == .command {
@@ -799,7 +804,7 @@ private final class HaruTableCellEditor: NSTextView {
 /// Uses lightweight custom drawing for all cells + a single reusable `NSTextView` for the active cell,
 /// with quiet perimeter controls positioned strictly outside cell content.
 @MainActor
-final class HaruTableView: NSView, NSTextViewDelegate {
+final class HaruTableView: NSView, NSTextViewDelegate, TableHistoryResponder {
   let attachment: HaruTableAttachment
   let presentation = AttachmentPresentation()
   private let outline = CALayer()
@@ -967,14 +972,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     tv.onArrowCross = { [weak self] dr, dc in self?.navigateArrow(dRow: dr, dCol: dc) ?? false }
     tv.onEscape = { [weak self] in self?.exitCellEditingToSelection() }
     tv.onSelectAllTable = { [weak self] in self?.selectWholeTable() }
-    tv.onUndoRequest = { [weak self] in
-      self?.commitCellIfNeeded()
-      self?.attachment.onUndo?()
-    }
-    tv.onRedoRequest = { [weak self] in
-      self?.commitCellIfNeeded()
-      self?.attachment.onRedo?()
-    }
+    tv.onHistory = { [weak self] in self?.performTableHistory(redo: $0) }
     tv.onRectangularPaste = { [weak self] grid in
       self?.pasteCells(grid) ?? false
     }
@@ -1374,7 +1372,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       } else if pos.row > 0 {
         beginEditing(cell: HaruTableCellPos(row: pos.row - 1, col: cols - 1))
       } else {
-        exitTable(below: false)
+        exitTable(.above)
       }
     } else {
       if pos.col + 1 < cols {
@@ -1393,7 +1391,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   private func handleReturn(shift: Bool, command: Bool) {
     if command {
       commitCellIfNeeded()
-      exitTable(below: true)
+      exitTable(.below)
       return
     }
     if shift {
@@ -1405,17 +1403,17 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     if pos.row + 1 < attachment.table.totalRowCount {
       beginEditing(cell: HaruTableCellPos(row: pos.row + 1, col: pos.col))
     } else {
-      exitTable(below: true)
+      exitTable(.below)
     }
   }
 
-  private func exitTable(below: Bool) {
+  private func exitTable(_ destination: TableFocusHandoff) {
     isEditingCell = false
     cellEditor.isHidden = true
     activeCell = nil
     cellSelection = nil
     refreshLayout()
-    attachment.onExitTable?(below)
+    attachment.onHandoff?(destination)
   }
 
   private func navigateArrow(dRow: Int, dCol: Int) -> Bool {
@@ -1425,7 +1423,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     guard (0..<attachment.table.columnCount).contains(nextCol) else { return false }
     if !(0..<attachment.table.totalRowCount).contains(nextRow) {
       commitCellIfNeeded()
-      exitTable(below: nextRow >= attachment.table.totalRowCount)
+      exitTable(nextRow >= attachment.table.totalRowCount ? .below : .above)
     } else {
       beginEditing(cell: HaruTableCellPos(row: nextRow, col: nextCol))
     }
@@ -1490,11 +1488,11 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       if attachment.isEditable {
         commitTableMutation(attachment.table.clearing(sel))
       }
-    case 53: // Escape -> exit table below
-      exitTable(below: true)
+    case 53: // Escape never creates a paragraph.
+      exitTable(.escape)
     case 36, 76: // Return -> edit focused cell (or Cmd+Return to exit below)
       if cmd {
-        exitTable(below: true)
+        exitTable(.below)
       } else {
         beginEditing(cell: sel.focus)
       }
@@ -1507,11 +1505,11 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       let nextRow = sel.focus.row + dr
       let nextCol = sel.focus.col + dc
       if !shift && nextRow < 0 {
-        exitTable(below: false)
+        exitTable(.above)
         return
       }
       if !shift && nextRow >= attachment.table.totalRowCount {
-        exitTable(below: true)
+        exitTable(.below)
         return
       }
       let clamped = HaruTableCellPos(
@@ -1534,15 +1532,28 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     }
   }
 
+  func performTableHistory(redo: Bool) {
+    guard attachment.isEditable, let responder = window?.firstResponder,
+      responder === self || (isEditingCell && responder === cellEditor && !cellEditor.hasMarkedText())
+    else { return }
+    // Retiring the cell before replay prevents a later end-edit notification
+    // from writing the old draft back over the restored table payload.
+    commitCellIfNeeded()
+    exitTable(redo ? .redo : .undo)
+  }
+
+  @objc func undo(_ sender: Any?) { performTableHistory(redo: false) }
+  @objc func redo(_ sender: Any?) { performTableHistory(redo: true) }
+
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if window?.firstResponder === self, event.type == .keyDown, event.modifierFlags.contains(.command) {
-      let key = event.charactersIgnoringModifiers?.lowercased()
-      if key == "z" {
-        if event.modifierFlags.contains(.shift) {
-          attachment.onRedo?()
-        } else {
-          attachment.onUndo?()
-        }
+    if window?.firstResponder === self, event.type == .keyDown {
+      let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+      if mods == .command, event.keyCode == 36 || event.keyCode == 76 {
+        if !event.isARepeat { exitTable(.below) }
+        return true
+      }
+      if event.charactersIgnoringModifiers?.lowercased() == "z", mods == .command || mods == [.command, .shift] {
+        performTableHistory(redo: mods.contains(.shift))
         return true
       }
     }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - In-Place Contextual Read-Only Notice
+// MARK: - Document Recovery Notices
 
 /// Compact contextual notice displayed inside an affected Task, Note, or Journal detail view.
 /// Preserves the document's normal appearance while surfacing a direct path to Library Recovery.
@@ -11,6 +11,9 @@ struct DocumentRecoveryNotice<Record: Entity>: View {
 
   var body: some View {
     let status = library.recoveryStatus(for: id)
+    // Secondary editors share conflicts with the library that accepted the input.
+    EditorDraftNotice(library: library.sourceLibrary ?? library, id: id)
+      .id(id)
     if status.isReadOnly {
       HStack(spacing: 10) {
         Image(systemName: "exclamationmark.triangle")
@@ -42,6 +45,73 @@ struct DocumentRecoveryNotice<Record: Entity>: View {
           .stroke(HaruSemantic.divider, lineWidth: 1)
       )
     }
+  }
+}
+
+private struct EditorDraftNotice<Record: Entity>: View {
+  @ObservedObject var library: Library<Record>
+  let id: UUID
+  @SwiftUI.State private var reviewing = false
+
+  var body: some View {
+    let drafts = library.conflictingEditorDrafts(for: id)
+    if !drafts.isEmpty {
+      HStack(spacing: 10) {
+        Text("Unsaved edits are available only for this session.")
+          .font(.callout)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        HaruButton("Review drafts…") { reviewing = true }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 9)
+      .background(ToastStyle.noticeBackground, in: RoundedRectangle(cornerRadius: 10))
+      .sheet(isPresented: $reviewing) {
+        EditorDraftReview(drafts: drafts)
+      }
+    }
+  }
+}
+
+private struct EditorDraftReview: View {
+  let drafts: [EditorProjection.Publication]
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    VStack(spacing: 16) {
+      HStack {
+        Text("Unsaved drafts").font(.headline).accessibilityAddTraits(.isHeader)
+        Spacer()
+        HaruButton("Done") { dismiss() }
+          .keyboardShortcut(.defaultAction)
+      }
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 12) {
+          Text("This document changed while you were typing. Select and copy any text you want to keep before this session ends. Reviewing drafts leaves the document unchanged.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+          ForEach(drafts.indices.reversed(), id: \.self) { index in
+            Divider()
+            Text("Draft \(index + 1)")
+              .font(.subheadline.weight(.semibold))
+              .accessibilityAddTraits(.isHeader)
+            if drafts[index].body.isEmpty {
+              Text("No body text.").foregroundStyle(.secondary)
+            } else {
+              Text(verbatim: drafts[index].body)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+      }
+    }
+    .padding(20)
+    #if os(macOS)
+      .frame(minWidth: 380, idealWidth: 520, minHeight: 300, idealHeight: 440)
+    #endif
   }
 }
 

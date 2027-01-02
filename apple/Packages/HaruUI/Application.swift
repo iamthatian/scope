@@ -497,6 +497,10 @@ struct Application: App {
   private func undo(redo: Bool) {
     // Keep typing on the active editor’s undo stack, including field editors.
     let window = NSApp.keyWindow
+    if let target = window?.firstResponder as? TableHistoryResponder {
+      target.performTableHistory(redo: redo)
+      return
+    }
     let manager = window?.firstResponder?.undoManager ?? window?.undoManager
     let typing = window?.firstResponder is NSTextView
     let library = delegate.workspace

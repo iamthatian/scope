@@ -7,6 +7,22 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
     case null, bool(Bool), integer(Int64), unsigned(UInt64), number(Double), string(String)
     case array([Value]), object([String: Value])
 
+    // Canonically equivalent strings can occupy different native ranges.
+    // Offsets must be invalidated even for a normalization-only edit.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      switch (lhs, rhs) {
+      case (.null, .null): return true
+      case let (.bool(a), .bool(b)): return a == b
+      case let (.integer(a), .integer(b)): return a == b
+      case let (.unsigned(a), .unsigned(b)): return a == b
+      case let (.number(a), .number(b)): return a == b
+      case let (.string(a), .string(b)): return a.utf8.elementsEqual(b.utf8)
+      case let (.array(a), .array(b)): return a == b
+      case let (.object(a), .object(b)): return a == b
+      default: return false
+      }
+    }
+
     init(from decoder: Decoder) throws {
       let c = try decoder.singleValueContainer()
       if c.decodeNil() { self = .null }

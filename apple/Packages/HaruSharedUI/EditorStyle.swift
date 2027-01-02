@@ -875,6 +875,7 @@ extension Formatting {
     base: EditorFont,
     changed: NSRange? = nil,
     containerWidth: CGFloat = 680,
+    extensions: ExtensionRegistry = .haruDefaults(),
     tokenProvider: ((_ language: String, _ source: String, _ range: NSRange, _ slot: Int) -> [HaruCodeHighlightCache.Token]?)? = nil
   ) {
     let trace = HaruEditorTrace.begin("Formatting.paint")
@@ -1455,7 +1456,11 @@ extension Formatting {
       // Apply Tree-sitter semantic foreground colors (never modifying font, geometry, or RichRuns).
       // Cached tokens are diffed against the previously painted tokens for this block;
       // only changed spans and lines cleared by this paint receive attributes.
-      if editingSource { continue }
+      guard !editingSource, extensions.codeRenderer == .treeSitter else {
+        storage.removeAttribute(codeTokenRecord, range: blockRange)
+        storage.removeAttribute(codeBlockSlot, range: blockRange)
+        continue
+      }
       let source = text.substring(with: blockRange)
       let tokens: [HaruCodeHighlightCache.Token]?
       if let tokenProvider {
@@ -1740,7 +1745,7 @@ extension Formatting {
     }
     if value == "\n" {
       let separator = match?.commandName == "importSeparator"
-      guard separator || match?.commandName == "importBlock" else { return false }
+      guard registry.markdownInput != nil, separator || match?.commandName == "importBlock" else { return false }
       let definition = match?.payload == "definition"
       let table = match?.payload == "table"
       if line.location > 0 && (separator || definition || table) {
@@ -1782,9 +1787,13 @@ extension Formatting {
     } else {
       guard match?.commandName == "importInline" else { return false }
     }
-    guard !input.contains("\u{fffc}") else { return false }
-    let doc = RichDocument(body: input, runs: nil, embeds: [], renderObjects: false)
-    guard doc.body != input else { return false }
+    guard let codec = registry.markdownInput, !input.contains("\u{fffc}") else { return false }
+    let old = storage.attributedSubstring(from: prefix)
+    let previous = RichDocument.runs(in: old)
+    let points = previous.flatMap { [UInt64($0.start), UInt64(NSMaxRange($0.range))] }
+    guard let imported = codec(input, points), imported.body != input,
+      imported.offsets.count == points.count else { return false }
+    let doc = RichDocument(body: imported.body, runs: imported.richRuns, embeds: [], renderObjects: false)
     if value == "\n" {
       guard doc.runs.contains(where: { ["heading","rule","tableHeader","definition","footnote"].contains($0.kind) }) else { return false }
     } else if value != ";" && !(value == ">" && (input.contains("</") || input.hasSuffix("<br>"))) && !doc.runs.contains(where: { NSMaxRange($0.range) == doc.body.utf16.count }) {
@@ -1792,17 +1801,10 @@ extension Formatting {
     }
     // Keep all existing marks on earlier text and nested content.
     let part = doc.attributed()
-    let old = storage.attributedSubstring(from: prefix)
-    let previous = RichDocument.runs(in: old)
-    if !previous.isEmpty {
-      struct Mapping: Decodable { let offsets: [Int] }
-      let points = previous.flatMap { [UInt64($0.start), UInt64(NSMaxRange($0.range))] }
-      let json = haruImportRich(body: input, offsets: points)
-      guard let map = try? JSONDecoder().decode(Mapping.self, from: Data(json.utf8)) else { return false }
-      for (i, run) in previous.enumerated() {
-        let a = map.offsets[2*i], b = map.offsets[2*i+1]
-        if b > a { run.apply(to: part, in: NSRange(location: a, length: b-a)) }
-      }
+    for (i, run) in previous.enumerated() {
+      let a = imported.offsets[2*i], b = imported.offsets[2*i+1]
+      guard a >= 0, a <= b, b <= part.length else { return false }
+      if b > a { run.apply(to: part, in: NSRange(location: a, length: b-a)) }
     }
     if value == "\n", !part.string.hasSuffix("\n") { part.append(NSAttributedString(string: "\n")) }
     let projected = RichDocument(body: part.string, runs: RichDocument.runs(in: part), embeds: [])

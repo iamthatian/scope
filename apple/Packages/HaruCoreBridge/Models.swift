@@ -1191,17 +1191,23 @@ struct RichDocument: Equatable {
     self.runs = runs ?? []
     defer { if renderObjects { collapseObjects() } }
     guard runs == nil, !body.isEmpty else { return }
-    struct Imported: Decodable {
-      let body: String
-      let richRuns: [RichRun]
-      let offsets: [Int]
-    }
-    let json = haruImportRich(body: body, offsets: embeds.map { UInt64(clamping: $0.offset) })
-    guard let doc = try? JSONDecoder().decode(Imported.self, from: Data(json.utf8)),
-      doc.offsets.count == embeds.count else { return }
+    guard let doc = Self.importMarkdown(body, offsets: embeds.map { UInt64(clamping: $0.offset) }) else { return }
     self.body = doc.body
     self.runs = doc.richRuns
     for i in embeds.indices { self.embeds[i].offset = doc.offsets[i] }
+  }
+
+  struct Imported: Decodable, Sendable {
+    let body: String
+    let richRuns: [RichRun]
+    let offsets: [Int]
+  }
+
+  static func importMarkdown(_ body: String, offsets: [UInt64]) -> Imported? {
+    let json = haruImportRich(body: body, offsets: offsets)
+    guard let doc = try? JSONDecoder().decode(Imported.self, from: Data(json.utf8)),
+      doc.offsets.count == offsets.count else { return nil }
+    return doc
   }
 
   // Use normal fence runs so older clients and Markdown export keep the source.

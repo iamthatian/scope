@@ -75,14 +75,28 @@ import Foundation
 
   /// Partitions `0..<logicalLength` into canonical visual blocks, grouping contiguous
   /// multi-line `quote` (callout) and `fence` (code) blocks into single units.
-  static func visualBlocks(in storage: NSAttributedString, logicalLength: Int) -> [VisualBlock] {
+  static func visualBlocks(in storage: NSAttributedString, logicalLength: Int,
+    visibleRange: NSRange? = nil) -> [VisualBlock] {
     guard logicalLength > 0 else { return [] }
     let text = (storage as? NSTextStorage)?.mutableString ?? (storage.string as NSString)
     let limit = min(logicalLength, text.length)
     var lines: [VisualBlock] = []
     var previousCard: Card?
     var cursor = 0
-    while cursor < limit {
+    var stop = limit
+    if let visibleRange {
+      guard visibleRange.location >= 0, visibleRange.location < limit, visibleRange.length > 0 else { return [] }
+      // Anchor the viewport to complete structural units, including cards
+      // whose first or last paragraph lives outside the laid-out band.
+      func unit(at offset: Int) -> NSRange {
+        cardRange(at: offset, in: storage, logicalLength: limit, includingSeparator: true)
+          ?? logicalLineRange(at: offset, in: text, logicalLength: limit)
+      }
+      cursor = unit(at: visibleRange.location).location
+      let count = min(visibleRange.length, limit - visibleRange.location)
+      stop = NSMaxRange(unit(at: visibleRange.location + count - 1))
+    }
+    while cursor < stop {
       let rawLine = text.paragraphRange(for: NSRange(location: cursor, length: 0))
       let clampedEnd = min(NSMaxRange(rawLine), limit)
       let line = NSRange(location: rawLine.location, length: max(0, clampedEnd - rawLine.location))
@@ -125,9 +139,10 @@ import Foundation
     sourceBlock: NSRange,
     in storage: NSAttributedString,
     logicalLength: Int,
+    visibleRange: NSRange? = nil,
     rectForRange: (NSRange) -> CGRect?
   ) -> DropGap? {
-    let all = visualBlocks(in: storage, logicalLength: logicalLength)
+    let all = visualBlocks(in: storage, logicalLength: logicalLength, visibleRange: visibleRange)
     guard !all.isEmpty else { return nil }
 
     var rects: [(block: VisualBlock, rect: CGRect)] = []

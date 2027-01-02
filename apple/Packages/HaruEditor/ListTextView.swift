@@ -528,7 +528,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   /// Selection produced by the edit that was just recorded; a selection set to
   /// this exact range is part of the edit, not an explicit movement boundary.
   private var lastEditSelectionAfter: NSRange?
-  private var compositionOrigin: (range: NSRange, removed: NSAttributedString, selectionBefore: SelectionBookmark)?
+  private var changingMarkedText = false
   private var activeNativeDeleteIntent: EditIntent?
   private var activePasteIntent = false
   private var activeCutIntent = false
@@ -632,15 +632,17 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     case .replaceText(let targetRange, let replacement, let move):
       projection.stageIdentity(move, at: targetRange.location, in: storage)
       removeTrailingSentinelIfTouchingEOF(targetRange)
-      let end = NSMaxRange(targetRange)
-      if replacement.length == 0, targetRange.length > 0, end < storage.length,
-        storage.mutableString.character(at: end) == 10 {
-        // Keep the paragraph terminator in the edited range. A zero-length
-        // invalidation immediately before it can orphan a TextKit 2 fragment.
-        projection.deleteBeforeNewline(targetRange, in: storage)
-      } else {
-        storage.replaceCharacters(in: targetRange, with: replacement)
+      // Coalesced undo can delete adjacent characters before TextKit settles
+      // the previous edit. Resolve just the fragment at the deletion boundary
+      // so the next invalidation cannot encounter a detached fragment.
+      if replacement.length == 0, targetRange.length > 0,
+        let layout = textLayoutManager, let content = layout.textContentManager,
+        let start = content.location(content.documentRange.location, offsetBy: targetRange.location),
+        let end = content.location(start, offsetBy: 1),
+        let boundary = NSTextRange(location: start, end: end) {
+        layout.ensureLayout(for: boundary)
       }
+      storage.replaceCharacters(in: targetRange, with: replacement)
       let newRange = NSRange(location: targetRange.location, length: replacement.length)
       // The storage observer records the character edit (and replay span)
       // once; recording it again here would double-count the inserted length
@@ -908,65 +910,62 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
     pendingNativeEdit = nil
     if !hasMarkedText(), let storage = textStorage {
-      let sel = self.selectedRange()
-      let target = replacementRange.location != NSNotFound ? replacementRange : sel
-      let clampedLoc = min(max(0, target.location), storage.length)
-      let clampedLen = min(max(0, target.length), storage.length - clampedLoc)
-      let clamped = NSRange(location: clampedLoc, length: clampedLen)
-      compositionOrigin = (
-        range: clamped,
-        removed: storage.attributedSubstring(from: clamped),
-        selectionBefore: SelectionBookmark(range: sel)
-      )
-      if replay == nil {
-        transactions.begin(
-          clamped, owner: .native, origin: .userKeyboard, intent: .composition, policy: .coalesce)
-      }
+      let range = replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange
+      let clamped = HaruBlockSentinel.clampRange(range, in: storage)
+      if richEditing, !sourceMode, !ListProjection.permitsNativeEdit(clamped, in: storage) { return }
+      projection.beginComposition(in: storage, range: clamped, selection: historyBookmark())
     }
     removeTrailingSentinelIfTouchingEOF(replacementRange)
+    let nested = changingMarkedText
+    changingMarkedText = true
     super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-    reconcileSelection()
+    changingMarkedText = nested
+    settleComposition()
     hoveredMoveTarget = nil
     hideUnifiedGutter(animated: false)
   }
 
   func finishCompositionForHandoff() {
-    guard hasMarkedText() else { return }
-    let generation = documentRevision
-    unmarkText()
-    // AppKit may finish marking without delivering a final change notification.
-    if !hasMarkedText(), documentRevision == generation { didChangeText() }
+    if hasMarkedText() { unmarkText() }
   }
 
   override func unmarkText() {
-    defer { reconcileSelection(); refreshUnifiedGutter() }
-    let origin = compositionOrigin
-    let marked = markedRange()
+    let nested = changingMarkedText
+    changingMarkedText = true
     super.unmarkText()
-    if let origin, let storage = textStorage, marked.location != NSNotFound {
-      compositionOrigin = nil
-      let start = origin.range.location
-      let end = min(storage.length, max(start, NSMaxRange(marked)))
-      let inserted = storage.attributedSubstring(from: NSRange(location: start, length: end - start))
-      if allowsUndo && (origin.removed.length > 0 || inserted.length > 0) {
-        editorHistory.record(
-          origin: .userKeyboard,
-          intent: .composition,
-          policy: .coalesce,
-          operation: .replaceText(TextReplacementOp(range: origin.range, removed: origin.removed, inserted: inserted)),
-          selectionBefore: origin.selectionBefore,
-          selectionAfter: historyBookmark()
-        )
+    changingMarkedText = nested
+    settleComposition()
+  }
+
+  // AppKit can unmark inside insertText, with or without didChangeText.
+  // Publish only when the outermost native call has settled.
+  private func settleComposition() {
+    guard !changingMarkedText, projection.session.composition.isComposing, let storage = textStorage else { return }
+    if hasMarkedText() {
+      projection.updateComposition(in: storage, marked: markedRange())
+      return
+    }
+    projection.finishComposition(in: storage) { operation, selection in
+      transactions.begin(operation.range, owner: .native, origin: .userKeyboard, intent: .composition, policy: .isolate)
+      if allowsUndo, !projection.compositionConflicted {
+        editorHistory.record(origin: .userKeyboard, intent: .composition, policy: .isolate,
+          operation: .replaceText(operation), selectionBefore: selection, selectionAfter: historyBookmark())
       }
-    } else {
-      compositionOrigin = nil
+      editedSpan = operation.insertedRange
+      didChangeText()
     }
     reconcileTrailingSentinel()
+    reconcileSelection()
+    refreshUnifiedGutter()
   }
 
   override func setSelectedRanges(
     _ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool
   ) {
+    guard projection.session.composition.shouldReconcileSelection else {
+      super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+      return
+    }
     let prior = selectedRange()
     var clamped = textStorage.map { HaruBlockSentinel.clampRanges(ranges, in: $0) } ?? ranges
     if richEditing, !sourceMode, !applying, !hasMarkedText(), pendingNativeEdit == nil,
@@ -1587,7 +1586,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let (image, rect) = structuralPreview(for: range) else { return }
     // Keep the snapshot in window coordinates so AppKit cannot resize, shadow
     // or animate it. Scrolling moves the document underneath the pointer.
-    let preview = BlockPreview(frame: convert(rect, to: host))
+    let preview = BlockPreview(frame: geometry.coordinates.convert(rect, to: host))
     preview.imageScaling = .scaleNone
     preview.image = image
     let start = host.convert(press, from: nil)
@@ -1639,7 +1638,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func updateMovePointer(at point: NSPoint) {
     NSCursor.closedHand.set()
     positionBlockPreview(at: point)
-    updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: convert(point, from: nil))
+    updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: geometry.coordinates.local(fromWindow: point))
   }
 
   private func finishMoveDrag(windowPoint: CGPoint) {
@@ -1648,7 +1647,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       endMoveDrag()
       return
     }
-    let point = convert(windowPoint, from: nil)
+    let point = geometry.coordinates.local(fromWindow: windowPoint)
     let sourceBlock = currentMoveSourceBlock()
     let gap = updateMoveGuide(sourceBlock: sourceBlock, at: point)
     let inBounds: Bool
@@ -1715,7 +1714,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   @discardableResult
   private func updateMoveGuide(sourceBlock: NSRange, at point: CGPoint) -> BlockDropResolver.DropGap? {
-    guard isEditable, !hasMarkedText(), let window, let storage = textStorage else {
+    guard isEditable, !hasMarkedText(), window != nil, let storage = textStorage else {
       insertionGuide?.isHidden = true
       return nil
     }
@@ -1723,25 +1722,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     // Resolve all visible midpoints against one layout pass. A later fragment
     // can otherwise shift when TextKit settles preceding paragraph spacing.
     let viewport = visibleRect.insetBy(dx: 0, dy: -160)
-    textLayoutManager?.ensureLayout(for: viewport.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y))
+    textLayoutManager?.ensureLayout(for: geometry.coordinates.containerRect(viewport))
     let visibleBand = visibleTextRange(for: viewport)
     let gap = BlockDropResolver.resolveDropGap(
       at: point.y,
       sourceBlock: sourceBlock,
       in: storage,
-      logicalLength: logicalLen,
-      rectForRange: { [weak self] range in
-        guard let self else { return nil }
-        if let box = self.blockBounds(for: range, ensureLayout: false) { return box }
-        if NSIntersectionRange(range, visibleBand).length > 0,
-          let box = self.blockBounds(for: range, ensureLayout: true)
-        {
-          return box
-        }
-        var actual = NSRange()
-        let screen = self.firstRect(forCharacterRange: NSRange(location: range.location, length: 0), actualRange: &actual)
-        guard screen.height > 0 else { return nil }
-        return self.convert(window.convertFromScreen(screen), from: nil)
+      logicalLength: logicalLen, visibleRange: visibleBand,
+      rectForRange: { [geometry] range in
+        guard NSIntersectionRange(range, visibleBand).length > 0 else { return nil }
+        return geometry.blockBounds(for: range, ensureLayout: false)
       }
     )
 
@@ -1943,8 +1933,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   /// spacing, and blank/whitespace-only ordinary paragraphs never receive a handle.
   func updateMoveHandle(at point: NSPoint) {
     guard unifiedGutterEnabled, isEditable, richEditing, !sourceMode, !hasMarkedText(), activeMoveSource == nil,
-      window?.interaction.permits(.hover, self) == true, let storage = textStorage, let layout = textLayoutManager,
-      let manager = layout.textContentManager
+      window?.interaction.permits(.hover, self) == true, let storage = textStorage
     else {
       hideMoveHandle()
       return
@@ -1958,19 +1947,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return
     }
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
-    guard logicalLen > 0 else {
+    guard logicalLen > 0, let offset = geometry.paragraphStart(atY: point.y) else {
       hideMoveHandle()
       return
     }
-    let local = NSPoint(x: bounds.midX - origin.x, y: point.y - origin.y)
-    guard let fragment = layout.textLayoutFragment(for: local),
-      local.y >= fragment.layoutFragmentFrame.minY - 1,
-      local.y <= fragment.layoutFragmentFrame.maxY + 1
-    else {
-      hideMoveHandle()
-      return
-    }
-    let offset = manager.offset(from: manager.documentRange.location, to: fragment.rangeInElement.location)
     guard let target = structuralMoveTarget(at: min(max(0, offset), logicalLen), in: storage) else {
       hideMoveHandle()
       return
@@ -2129,15 +2109,20 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       self.replaceRich(NSRange(location: offset, length: 1), with: NSAttributedString(string: ""))
       self.window?.makeFirstResponder(self)
     }
-    attachment.onExitTable = { [weak self, weak attachment] below in
+    attachment.onHandoff = { [weak self, weak attachment] destination in
       guard let self, let attachment, let offset = self.tableOffset(for: attachment),
-        let storage = self.textStorage
+        let storage = self.textStorage, !self.hasMarkedText(),
+        self.window?.makeFirstResponder(self) == true
       else { return }
-      self.window?.makeFirstResponder(self)
-      if below {
+      switch destination {
+      case .undo: self.performSemanticUndo(); return
+      case .redo: self.performSemanticRedo(); return
+      case .above:
+        self.setSelectedRange(NSRange(location: offset, length: 0))
+      case .below, .escape:
         let after = offset + 1
         if after >= storage.length {
-          if self.isEditable && attachment.isEditable {
+          if destination == .below && self.isEditable && attachment.isEditable {
             self.replaceRich(NSRange(location: storage.length, length: 0), with: NSAttributedString(string: "\n"))
           }
           self.setSelectedRange(NSRange(location: storage.length, length: 0))
@@ -2146,16 +2131,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           let next = ns.character(at: after) == 10 ? min(storage.length, after + 1) : after
           self.setSelectedRange(NSRange(location: next, length: 0))
         }
-      } else {
-        self.setSelectedRange(NSRange(location: max(0, offset), length: 0))
       }
       self.sanitizeTypingAttributes()
-    }
-    attachment.onUndo = { [weak self] in
-      self?.performSemanticUndo()
-    }
-    attachment.onRedo = { [weak self] in
-      self?.performSemanticRedo()
     }
     attachment.onReflow = { [weak self, weak attachment] in
       guard let attachment else { return }
@@ -2325,13 +2302,17 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     publishedRevision = revision
     acceptedRevision = max(acceptedRevision ?? revision, revision)
     if let durableRevision {
-      knownDurableRevision = durableRevision
+      knownDurableRevision = max(knownDurableRevision ?? durableRevision, durableRevision)
     }
   }
 
   /// Aligns tracked revision state down to the durable SQLite revision after a
   /// failed background write without rolling back live editor content.
-  func realignAfterWriteFailure(durableRevision: Int) {
+  func realignAfterWriteFailure(attemptedRevision: Int, durableRevision: Int) {
+    // A delayed failure cannot invalidate a later edit or a durable acknowledgement.
+    guard durableRevision < attemptedRevision,
+      (acceptedRevision ?? attemptedRevision) <= attemptedRevision,
+      (knownDurableRevision ?? durableRevision) <= durableRevision else { return }
     acceptedRevision = durableRevision
     publishedRevision = durableRevision
     knownDurableRevision = durableRevision
@@ -2482,7 +2463,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     _ source: String, runs: [RichRun]?, embeds: [DocumentEmbed],
     revision: Int? = nil, durableRevision: Int? = nil
   ) -> Bool {
-    guard !hasMarkedText(), let storage = textStorage else { return false }
+    guard projection.session.composition.shouldPublishNativeEdit, !hasMarkedText(), let storage = textStorage else { return false }
     // A fitted view can receive the same snapshot on every height update.
     // Compare native UTF-16 storage directly, avoiding Swift normalization
     // of the entire bridged document (including every Hangul syllable).
@@ -2511,7 +2492,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       acceptedRevision = max(acceptedRevision ?? revision, revision)
     }
     if let durableRevision {
-      knownDurableRevision = durableRevision
+      knownDurableRevision = max(knownDurableRevision ?? durableRevision, durableRevision)
     }
     observeSemanticEdits()
     richEditing = true
@@ -3113,8 +3094,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if richEditing {
       let width = bounds.width > 64 ? bounds.width : 680
       let storageID = ObjectIdentifier(storage)
+      let bindingID = projection.bindingID
       Formatting.paint(
-        storage, base: baseFont, changed: range, containerWidth: width,
+        storage, base: baseFont, changed: range, containerWidth: width, extensions: projection.session.extensions,
         tokenProvider: { [weak self, weak storage] language, source, blockRange, slot in
           guard let self, let storage, self.textStorage === storage else { return [] }
           return HaruCodeHighlightCache.requestTokens(
@@ -3122,6 +3104,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
             slot: slot
           ) { [weak self, weak storage] in
             guard let self, let storage, self.textStorage === storage,
+              self.projection.bindingID == bindingID, self.projection.session.extensions.codeRenderer == .treeSitter,
               !self.hasMarkedText(), blockRange.length > 0, NSMaxRange(blockRange) <= storage.length,
               storage.attribute(RichRun.key("fence"), at: blockRange.location, effectiveRange: nil) as? String == language,
               storage.attribute(Formatting.codeBlockSlot, at: blockRange.location, effectiveRange: nil) as? Int == slot,
@@ -3241,6 +3224,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   override func didChangeText() {
     hideCodeBlockOverlay()
     if replay != nil { return }
+    if projection.session.composition.isComposing {
+      settleComposition()
+      return
+    }
     let span = editedSpan
     let alreadyPainted = preformattedChange
     preformattedChange = false
@@ -3786,6 +3773,14 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   // Only committed single-space input triggers a shortcut. Pasting or loading
   // a document never runs the rules over its contents.
   override func insertText(_ input: Any, replacementRange range: NSRange) {
+    if projection.session.composition.isComposing {
+      let nested = changingMarkedText
+      changingMarkedText = true
+      super.insertText(input, replacementRange: range)
+      changingMarkedText = nested
+      settleComposition()
+      return
+    }
     let value = (input as? NSAttributedString)?.string ?? input as? String
     if !applying, input is String, value == "\t", range.location == NSNotFound || range == selectedRange(),
       handleTab(backwards: false) { return }
@@ -3916,6 +3911,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func shouldChangeText(in range: NSRange, replacementString value: String?) -> Bool {
+    if !projection.session.composition.shouldTriggerInputRules {
+      return super.shouldChangeText(in: range, replacementString: value)
+    }
     if richEditing, !sourceMode, !applying, !hasMarkedText(), replay == nil,
       !editorHistory.isReplaying, value != nil, let storage = textStorage,
       !ListProjection.permitsNativeEdit(range, in: storage) { return false }
@@ -3938,7 +3936,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     }
     guard super.shouldChangeText(in: range, replacementString: value) else { return false }
-    if replay == nil, !applying, !hasMarkedText(), compositionOrigin == nil, !editorHistory.isReplaying,
+    if replay == nil, !applying, !hasMarkedText(), !editorHistory.isReplaying,
       range.location != NSNotFound, NSMaxRange(range) <= (textStorage?.length ?? 0)
     {
       if richEditing, !sourceMode, isEditable, value == "", range.length > 0,

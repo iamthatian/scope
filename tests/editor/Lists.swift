@@ -11,6 +11,28 @@ struct Lists {
   @MainActor static func main() {
     _ = NSApplication.shared
     runAuditRegressions()
+    runStructuralClipboardTests()
+    do {
+      let view = NativeTextSystem.makeEditor()
+      view.notePublishedRevision(13, durableRevision: 12)
+      view.realignAfterWriteFailure(attemptedRevision: 12, durableRevision: 11)
+      precondition(view.acceptedRevision == 13)
+      view.notePublishedRevision(13, durableRevision: 11)
+      view.realignAfterWriteFailure(attemptedRevision: 13, durableRevision: 11)
+      precondition(view.acceptedRevision == 13 && view.knownDurableRevision == 12)
+      view.realignAfterWriteFailure(attemptedRevision: 13, durableRevision: 12)
+      precondition(view.acceptedRevision == 12)
+    }
+    do {
+      let text = NSMutableAttributedString(string: "a\nb\nc\nd\ne\nf")
+      text.addAttribute(RichRun.key("fence"), value: "swift", range: NSRange(location: 2, length: 5))
+      let blocks = BlockDropResolver.visualBlocks(in: text, logicalLength: text.length)
+      for pos in 0..<text.length {
+        let candidates = BlockDropResolver.visualBlocks(in: text, logicalLength: text.length,
+          visibleRange: NSRange(location: pos, length: 1))
+        precondition(candidates == blocks.filter { NSLocationInRange(pos, $0.range) })
+      }
+    }
     checkAttachmentLayout()
     let focusText = NSAttributedString(string: "body")
     precondition(EditorKeyboard.shouldTraverseFocus(in: NSAttributedString(string: ""),
@@ -1797,6 +1819,38 @@ struct Lists {
       precondition(editor.geometry.visualLine(at: boundary)?.range.location == boundary)
     }
 
+    // Local text geometry survives a scrolled host, nonzero inset and wrapping.
+    do {
+      let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 180, height: 90))
+      let window = NSWindow(contentRect: scroll.frame, styleMask: .borderless, backing: .buffered, defer: false)
+      window.contentView = scroll
+      let editor = NativeTextSystem.makeEditor()
+      editor.frame = NSRect(x: 0, y: 0, width: 180, height: 400)
+      editor.textContainerInset = NSSize(width: 14, height: 12)
+      scroll.documentView = editor
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+      editor.string = "First paragraph.\nA paragraph long enough to wrap across multiple visual rows."
+      let offset = (editor.string as NSString).range(of: "paragraph long").location
+      scroll.layoutSubtreeIfNeeded()
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: 10))
+      scroll.reflectScrolledClipView(scroll.contentView)
+      scroll.layoutSubtreeIfNeeded()
+      let geometry = editor.geometry
+      editor.textLayoutManager?.ensureLayout(for: geometry.coordinates.containerRect(editor.visibleRect))
+      guard let anchor = geometry.popoverAnchor(for: NSRange(location: offset, length: 1)),
+        let row = geometry.visualLine(at: offset),
+        let caret = geometry.caretSelectionRect(for: NSRange(location: offset, length: 0))
+      else { fatalError("Missing local insertion geometry") }
+      let converted = geometry.coordinates.convert(anchor, to: scroll)
+      let local = editor.convert(converted, from: scroll)
+      precondition(abs(local.minX - anchor.minX) < 0.01 && abs(local.minY - anchor.minY) < 0.01)
+      let hit = geometry.insertionOffset(at: NSPoint(x: caret.minX, y: caret.midY))
+      precondition(hit == offset, "Expected \(offset), got \(String(describing: hit)) for caret \(caret), row \(row.bounds), anchor \(anchor)")
+      precondition(geometry.paragraphStart(atY: row.bounds.midY) == ("First paragraph.\n" as NSString).length)
+      precondition(row.ascent > 0 && row.descent >= 0 && anchor.intersects(row.bounds))
+      precondition(geometry.popoverAnchor(for: NSRange(location: NSNotFound, length: 1)) == nil)
+    }
+
     // P0: Production-editor caret geometry, typography synchronization, block escape,
     // boundary navigation, and caret-jump instrumentation.
     do {
@@ -2273,6 +2327,26 @@ struct Lists {
         precondition(other.editorHistory.undoStack.last?.id == id && target.displayFraction == 0.5)
       }
 
+      // The first inverse would succeed, but a stale earlier character must
+      // refuse the entire group even when the length and ranges still match.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("", runs: [], embeds: [])
+        let insertion = NSRange(location: NSNotFound, length: 0)
+        editor.insertText("a", replacementRange: insertion)
+        editor.insertText("b", replacementRange: insertion)
+        let event = editor.editorHistory.undoStack.last!
+        precondition(event.operations.count == 2)
+        let first = NSRange(location: 0, length: 1)
+        editor.textStorage!.replaceCharacters(in: first, with: "x")
+        precondition(!editor.performSemanticUndo() && editor.string == "xb")
+        precondition(editor.editorHistory.undoStack.last?.id == event.id)
+        editor.textStorage!.replaceCharacters(in: first, with: "a")
+        precondition(editor.performSemanticUndo() && HaruBlockSentinel.logicalString(of: editor.textStorage!).isEmpty)
+        precondition(editor.performSemanticRedo() && editor.string == "ab")
+      }
+
       // A refused replay must leave the event available through the native undo bridge.
       do {
         let (win, editor) = makeEditor()
@@ -2650,7 +2724,7 @@ struct Lists {
         editor.undoManager?.undo()
         precondition(logical(editor) == "Alpha\nBeta" && editor.selectedRange() == NSRange(location: 5, length: 0))
         // The event replays three character operations. Its combined span
-        // must exclude the unchanged newline used for layout invalidation.
+        // must exclude the adjacent, unchanged newline.
         let change = editor.layoutChange(since: serial)
         precondition(change?.old == NSRange(location: 5, length: 3) && change?.new == NSRange(location: 5, length: 0),
           "Unexpected semantic deletion span \(String(describing: change))")

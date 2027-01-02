@@ -173,12 +173,9 @@ extension ListTextView {
 
   func presentLinkControls(range: NSRange, urlString: String) {
     linkPopover?.close()
-    guard let window, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
+    guard window != nil, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
     let label = (storage.string as NSString).substring(with: range)
-    let screenRect = firstRect(forCharacterRange: range, actualRange: nil)
-    var anchor = convert(window.convertFromScreen(screenRect), from: nil)
-    if anchor.width < 1 { anchor.size.width = 1 }
-    if anchor.height < 1 { anchor.size.height = 16 }
+    guard let anchor = geometry.popoverAnchor(for: range) else { return }
     let popover = NSPopover()
     popover.behavior = .transient
     let view = LinkControlsView(
@@ -230,18 +227,11 @@ extension ListTextView {
 
   func presentLinkPicker() {
     linkPopover?.close()
-    guard let window else { return }
+    guard window != nil else { return }
     let snapshotBody = string
     let snapshotSelection = selectedRange()
     scrollRangeToVisible(snapshotSelection)
-    let screenRect = firstRect(forCharacterRange: snapshotSelection, actualRange: nil)
-    var anchor = convert(window.convertFromScreen(screenRect), from: nil)
-    if anchor.width < 1 { anchor.size.width = 1 }
-    if anchor.height < 1 { anchor.size.height = 16 }
-    if !visibleRect.intersects(anchor) {
-      anchor = NSRect(x: visibleRect.midX, y: visibleRect.midY, width: 1, height: 16)
-    }
-
+    guard let anchor = geometry.popoverAnchor(for: snapshotSelection) else { return }
     let popover = NSPopover()
     popover.behavior = .transient
     let targets = linkTargets?() ?? []
@@ -286,18 +276,11 @@ extension ListTextView {
     initialQuery: String = ""
   ) {
     linkPopover?.close()
-    guard let window else { return }
+    guard window != nil else { return }
     let snapshotBody = string
     let targetRange = replacing ?? selectedRange()
     scrollRangeToVisible(targetRange)
-    let screenRect = firstRect(forCharacterRange: targetRange, actualRange: nil)
-    var anchor = convert(window.convertFromScreen(screenRect), from: nil)
-    if anchor.width < 1 { anchor.size.width = 1 }
-    if anchor.height < 1 { anchor.size.height = 16 }
-    if !visibleRect.intersects(anchor) {
-      anchor = NSRect(x: visibleRect.midX, y: visibleRect.midY, width: 1, height: 16)
-    }
-
+    guard let anchor = geometry.popoverAnchor(for: targetRange) else { return }
     let popover = NSPopover()
     popover.behavior = .transient
     let picker = EntityEmbedPicker(
@@ -620,13 +603,9 @@ final class WritingScrollView: NSScrollView {
 
   /// Keep one logical anchor while scrolling, including through ancestor clips.
   private func selectionGeometry(in editor: ListTextView) -> (firstLine: NSRect, bounds: NSRect)? {
-    let runs = editor.geometry.selection(in: editor.visibleRect).text
-    guard let anchor = anchorOffset ?? runs.first?.range.location,
-      let hit = runs.first(where: { NSLocationInRange(anchor, $0.range) }) else { return nil }
-    anchorOffset = anchor
-    let line = runs.filter { abs($0.rect.midY - hit.rect.midY) < 4 }
-      .reduce(NSRect.null) { $0.union($1.rect) }
-    let first = convert(line, from: editor)
+    guard let anchor = editor.geometry.selectionAnchor(at: anchorOffset, in: editor.visibleRect) else { return nil }
+    anchorOffset = anchor.offset
+    let first = editor.geometry.coordinates.convert(anchor.rect, to: self)
     return (first, first)
   }
 
@@ -1023,13 +1002,11 @@ private struct LinkControlsView: View {
 
 extension ListTextView {
   func presentWritingObject(at point: NSPoint, clicks: Int) -> Bool {
-    guard let storage = textStorage, let window else { return false }
-    let insertion = characterIndexForInsertion(at: point)
+    guard let storage = textStorage, window != nil, let insertion = geometry.insertionOffset(at: point) else { return false }
     for index in [insertion, insertion - 1] {
       guard let (object, range) = WritingObject.read(storage, at: index),
         !object.diagram || clicks == 1 else { continue }
-      let rect = firstRect(forCharacterRange: range, actualRange: nil)
-      guard convert(window.convertFromScreen(rect), from: nil).contains(point) else { continue }
+      guard geometry.popoverAnchor(for: range)?.contains(point) == true else { continue }
       editWritingObject(object, replacing: range)
       return true
     }
@@ -1042,8 +1019,7 @@ extension ListTextView {
     let original = string
     let previous = WritingObject.read(storage, at: range.location)?.0
     linkPopover?.close()
-    let rect = firstRect(forCharacterRange: range, actualRange: nil)
-    let anchor = convert(window.convertFromScreen(rect), from: nil)
+    guard let anchor = geometry.popoverAnchor(for: range) else { return }
     let popover = NSPopover()
     popover.behavior = .transient
     popover.contentViewController = NSHostingController(rootView:

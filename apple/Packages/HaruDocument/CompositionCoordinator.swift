@@ -98,7 +98,9 @@ public struct CompositionCoordinator: Equatable, Sendable {
     ) -> DeferredRemotePolicy {
         guard let current = active else { return .applyImmediately }
         if affectedNodeIDs.contains(current.nodeID) {
-            deferredRemoteRevisions.append(revision)
+            if deferredRemoteRevisions.last.map({ revision > $0 }) ?? true {
+                deferredRemoteRevisions.append(revision)
+            }
             return .deferUntilCommit
         }
         return .applyImmediately

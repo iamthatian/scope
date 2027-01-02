@@ -5,6 +5,11 @@ import Foundation
   import UIKit
 #endif
 
+/// A child relinquishes native focus before the document moves its caret or replays history.
+enum TableFocusHandoff {
+  case above, below, escape, undo, redo
+}
+
 extension HaruTableAlignment {
   var textAlignment: NSTextAlignment {
     switch self {

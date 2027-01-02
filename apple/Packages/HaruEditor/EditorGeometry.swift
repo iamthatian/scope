@@ -1,10 +1,78 @@
 import AppKit
 
+@MainActor
+struct EditorCoordinates {
+  let editor: ListTextView
+
+  func local(fromWindow point: NSPoint) -> NSPoint { editor.convert(point, from: nil) }
+  func convert(_ rect: NSRect, to host: NSView) -> NSRect { editor.convert(rect, to: host) }
+
+  func containerRect(_ rect: NSRect) -> NSRect {
+    let origin = editor.textContainerOrigin
+    return rect.offsetBy(dx: -origin.x, dy: -origin.y)
+  }
+}
+
 /// A short-lived query adapter. Read the current TextKit graph on every call.
 /// All returned rectangles use editor coordinates, including textContainerOrigin.
 @MainActor
 struct EditorGeometry {
   let editor: ListTextView
+
+  var coordinates: EditorCoordinates { EditorCoordinates(editor: editor) }
+
+  func insertionOffset(at point: NSPoint) -> Int? {
+    guard point.x.isFinite, point.y.isFinite, let storage = editor.textStorage else { return nil }
+    let offset = editor.characterIndexForInsertion(at: point)
+    return (0...storage.length).contains(offset) ? offset : nil
+  }
+
+  /// Hover uses the paragraph under the pointer, even on wrapped continuations.
+  /// Never ask insertion hit testing to typeset a missing paragraph here.
+  func paragraphStart(atY y: CGFloat) -> Int? {
+    guard let layout = editor.textLayoutManager, let manager = layout.textContentManager else { return nil }
+    let origin = editor.textContainerOrigin
+    let point = NSPoint(x: editor.bounds.midX - origin.x, y: y - origin.y)
+    guard let fragment = layout.textLayoutFragment(for: point), fragment.state == .layoutAvailable,
+      point.y >= fragment.layoutFragmentFrame.minY - 1, point.y <= fragment.layoutFragmentFrame.maxY + 1
+    else { return nil }
+    return manager.offset(from: manager.documentRange.location, to: fragment.rangeInElement.location)
+  }
+
+  /// Keep the same logical anchor during scrolling. Mixed fonts and bidi
+  /// segments can have different vertical centers on the same visual row.
+  func selectionAnchor(at offset: Int?, in clip: NSRect) -> (offset: Int, rect: NSRect)? {
+    let runs = selection(in: clip).text
+    guard let anchor = offset ?? runs.first?.range.location,
+      runs.contains(where: { NSLocationInRange(anchor, $0.range) }),
+      let row = visualLine(at: anchor) else { return nil }
+    let rect = runs.filter { NSIntersectionRange(row.range, $0.range).length > 0 }
+      .reduce(NSRect.null) { $0.union($1.rect) }
+    return rect.isEmpty ? nil : (anchor, rect)
+  }
+
+  /// Popovers follow the first native segment. Bound active layout to the
+  /// start of the range even when the selection spans the entire document.
+  func popoverAnchor(for range: NSRange) -> NSRect? {
+    guard let storage = editor.textStorage, (0...storage.length).contains(range.location),
+      (0...(storage.length - range.location)).contains(range.length),
+      var rect = caretSelectionRect(for: NSRange(location: range.location, length: 0)),
+      rect.height > 0 else { return nil }
+    if range.length > 0, let row = visualLine(at: range.location),
+      let layout = editor.textLayoutManager, let manager = layout.textContentManager,
+      let start = manager.location(manager.documentRange.location, offsetBy: range.location),
+      let end = manager.location(start, offsetBy: NSIntersectionRange(range, row.range).length),
+      let query = NSTextRange(location: start, end: end) {
+      let origin = editor.textContainerOrigin
+      layout.enumerateTextSegments(in: query, type: .standard, options: .rangeNotRequired) { _, box, _, _ in
+        guard !box.isEmpty else { return true }
+        rect = box.offsetBy(dx: origin.x, dy: origin.y)
+        return false
+      }
+    }
+    rect.size.width = max(1, rect.width)
+    return rect
+  }
 
   func caretSelectionRect(for range: NSRange) -> NSRect? {
     guard let layout = editor.textLayoutManager, let content = layout.textContentManager else {
@@ -79,8 +147,13 @@ struct EditorGeometry {
       bounds.minX + line.locationForCharacter(at: line.characterRange.location + offset - range.location).x
     }
 
-    var capCenter: CGFloat { baseline - font.capHeight / 2 }
-    var textCenter: CGFloat { baseline - (font.ascender + font.descender) / 2 }
+    var ascent: CGFloat { font.ascender }
+    var descent: CGFloat { abs(font.descender) }
+    var leading: CGFloat { font.leading }
+    var capHeight: CGFloat { font.capHeight }
+    var xHeight: CGFloat { font.xHeight }
+    var capCenter: CGFloat { baseline - capHeight / 2 }
+    var textCenter: CGFloat { baseline - (ascent - descent) / 2 }
 
     init(_ line: NSTextLineFragment, in fragment: NSTextLayoutFragment,
       origin: NSPoint, baseOffset: Int, font: NSFont) {

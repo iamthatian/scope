@@ -480,10 +480,13 @@ struct WritingView: NSViewRepresentable {
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     // The old record owns both the ongoing composition and its save callback.
     // Finish it before changing the binding, replica, revision or history.
-    if view.hasMarkedText() {
-      guard context.coordinator.record != record else { return }
+    if view.hasMarkedText() || view.projection.session.composition.isComposing {
+      guard context.coordinator.record != record else {
+        view.projection.deferCompositionRefresh()
+        return
+      }
       view.finishCompositionForHandoff()
-      guard !view.hasMarkedText() else { return }
+      guard !view.hasMarkedText(), !view.projection.session.composition.isComposing else { return }
     }
     _ = mediaRevision
     view.onMediaLayout = { [binding = $mediaRevision] in binding.wrappedValue &+= 1 }
@@ -544,7 +547,7 @@ struct WritingView: NSViewRepresentable {
       snap.revision == failure.durableRevision
     {
       context.coordinator.lastHandledWriteFailure = failure
-      view.realignAfterWriteFailure(durableRevision: failure.durableRevision)
+      view.realignAfterWriteFailure(attemptedRevision: failure.attemptedRevision, durableRevision: failure.durableRevision)
     }
     if !view.isEditable { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
@@ -629,7 +632,8 @@ struct WritingView: NSViewRepresentable {
       self.record = record
     }
     func textViewDidChangeSelection(_ notification: Notification) {
-      guard let view = notification.object as? ListTextView, view.window?.firstResponder === view
+      guard let view = notification.object as? ListTextView,
+        view.projection.session.composition.shouldReconcileSelection, view.window?.firstResponder === view
       else { return }
       view.reconcileSelection()
       view.updateMarkers(focused: true)

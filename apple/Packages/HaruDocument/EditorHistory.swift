@@ -250,7 +250,34 @@ enum EditorOperation {
       case .replaceText, .setAttributes: return false
       }
     }
-    // Coalesced typing needs only the evolving logical length.
+    // Replay can reach a remounted responder whose text has changed without
+    // changing length. Check exact UTF-16 content before mutating any range.
+    // For grouped typing, expand only the edited window. Outside that window
+    // the prefix is untouched and the suffix has moved by the cumulative delta.
+    let originalLength = length
+    var windowStart: Int?
+    let window = NSMutableString(capacity: 0)
+    func stageText(_ range: NSRange, expected: NSAttributedString, replacement: NSAttributedString) -> Bool {
+      let original = storage.mutableString
+      if event.operations.count == 1, case .replaceText = event.operations.first {
+        return original.compare(expected.string, options: .literal, range: range) == .orderedSame
+      }
+      var start = windowStart ?? range.location
+      if range.location < start {
+        window.insert(original.substring(with: NSRange(location: range.location, length: start - range.location)), at: 0)
+        start = range.location
+      }
+      windowStart = start
+      let end = start + window.length
+      if NSMaxRange(range) > end {
+        let suffix = NSRange(location: end + (originalLength - length), length: NSMaxRange(range) - end)
+        window.append(original.substring(with: suffix))
+      }
+      let local = NSRange(location: range.location - start, length: range.length)
+      guard window.compare(expected.string, options: .literal, range: local) == .orderedSame else { return false }
+      window.replaceCharacters(in: local, with: replacement.string)
+      return true
+    }
     let trackTargets = event.operations.contains(where: needsTargets)
     if trackTargets && !projection.canResolveOccurrences { return nil }
     func visit(_ operations: [EditorOperation]) -> Bool {
@@ -262,7 +289,9 @@ enum EditorOperation {
         case .replaceText(let op):
           let range = undo ? op.insertedRange : op.range
           let replacement = undo ? op.removed : op.inserted
-          guard valid(range) else { return false }
+          let expected = undo ? op.inserted : op.removed
+          guard valid(range), expected.length == range.length,
+            stageText(range, expected: expected, replacement: replacement) else { return false }
           if trackTargets {
             if scratch == nil { scratch = NSMutableAttributedString(attributedString: storage) }
             scratch?.replaceCharacters(in: range, with: replacement)

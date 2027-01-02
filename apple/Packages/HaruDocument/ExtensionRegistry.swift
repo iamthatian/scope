@@ -83,16 +83,25 @@ public struct DecorationProvider: Sendable {
 }
 
 public struct ExtensionRegistry: Sendable {
+    typealias MarkdownInputCodec = @Sendable (String, [UInt64]) -> RichDocument.Imported?
+    enum CodeRenderer: Sendable { case treeSitter }
+
     private struct Registration: Sendable {
         let id: String
         let rules: [InputRule]
         let providers: [DecorationProvider]
+        let markdownInput: MarkdownInputCodec?
+        let codeRenderer: CodeRenderer?
+        let priority: Int
     }
 
     private var registrations: [Registration] = []
     public private(set) var inputRules: [InputRule] = []
     public private(set) var decorationProviders: [DecorationProvider] = []
     public var registeredExtensions: [String] { registrations.map(\.id) }
+
+    private(set) var markdownInput: MarkdownInputCodec?
+    private(set) var codeRenderer: CodeRenderer?
 
     public init() {}
 
@@ -103,9 +112,25 @@ public struct ExtensionRegistry: Sendable {
         inputRules: [InputRule] = [],
         decorationProviders: [DecorationProvider] = []
     ) -> Bool {
+        register(extensionID: extensionID, priority: 0, inputRules: inputRules,
+                 decorationProviders: decorationProviders)
+    }
+
+    @discardableResult
+    mutating func register(
+        extensionID: String, priority: Int,
+        inputRules: [InputRule] = [], decorationProviders: [DecorationProvider] = [],
+        markdownInput: MarkdownInputCodec? = nil, codeRenderer: CodeRenderer? = nil
+    ) -> Bool {
         guard !registrations.contains(where: { $0.id == extensionID }) else { return false }
         let index = registrations.firstIndex { $0.id > extensionID } ?? registrations.endIndex
-        registrations.insert(Registration(id: extensionID, rules: inputRules, providers: decorationProviders), at: index)
+        registrations.insert(Registration(id: extensionID, rules: inputRules, providers: decorationProviders,
+                                          markdownInput: markdownInput, codeRenderer: codeRenderer,
+                                          priority: priority), at: index)
+
+        let ordered = registrations.sorted { $0.priority > $1.priority }
+        self.markdownInput = ordered.lazy.compactMap(\.markdownInput).first
+        self.codeRenderer = ordered.lazy.compactMap(\.codeRenderer).first
 
         // Stable priority sorting preserves extension ID order, then declaration order for ties.
         self.inputRules = registrations.flatMap(\.rules).sorted { $0.priority > $1.priority }
@@ -154,8 +179,15 @@ public struct ExtensionRegistry: Sendable {
     /// Match the proposed line including the character that completes the rule.
     /// The importer resolves ambiguous separators (divider vs Setext vs table)
     /// using the preceding paragraph. A quote shortcut creates a plain quote.
-    public static func haruDefaults() -> ExtensionRegistry {
+    public static func haruDefaults(markdownInput: Bool = true, syntaxHighlighting: Bool = true) -> ExtensionRegistry {
         var registry = ExtensionRegistry()
+        if markdownInput {
+            registry.register(extensionID: "haru.markdown.import", priority: 0,
+                              markdownInput: { RichDocument.importMarkdown($0, offsets: $1) })
+        }
+        if syntaxHighlighting {
+            registry.register(extensionID: "haru.code.highlight", priority: 0, codeRenderer: .treeSitter)
+        }
         registry.register(extensionID: "haru.markdown.inputRules", inputRules: [
             .line("heading", priority: 100, trigger: " ", command: "setHeading") { prefix in
                 guard (1...6).contains(prefix.utf16.count), prefix.allSatisfy({ $0 == "#" }) else { return nil }

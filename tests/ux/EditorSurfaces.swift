@@ -61,7 +61,7 @@ import UIKit
   let ns = list.string as NSString
   let second = ns.range(of: "  7. B").location
   let next = ns.range(of: "• Next").location
-  let a = BlockDropResolver.structuralBlock(at: 14, in: list, logicalLength: list.length)!
+  let a = BlockDropResolver.structuralBlock(at: 15, in: list, logicalLength: list.length)!
   let b = BlockDropResolver.structuralBlock(at: second, in: list, logicalLength: list.length)!
   func destination(_ item: BlockDropResolver.StructuralBlock, _ direction: Int) -> Int? {
     BlockDropResolver.adjacentMoveDestination(for: item, direction: direction, in: list, logicalLength: list.length)
@@ -168,6 +168,45 @@ import UIKit
     previous.revision += 1
     store.items = [previous]
     precondition(store.pendingEditorDraft(for: previous.id) == nil)
+
+    store.recoveryOnly = false
+    let other = Note(title: "Next record", body: "untouched")
+    let ime = NativeTextSystem.makeEditor()
+    ime.isRichText = true
+    ime.allowsUndo = true
+    ime.projection.bind(to: store, record: previous.id)
+    ime.loadRich(previous.body, runs: [], embeds: [], revision: previous.revision)
+    let owner = WritingView.Coordinator(.constant(""), record: previous.id)
+    var saves: [EditorProjection.Publication] = []
+    owner.documentChanged = { saves.append($0) }
+    ime.delegate = owner
+    let end = NSRange(location: previous.body.utf16.count, length: 0)
+    let marked = NSRange(location: NSNotFound, length: 0)
+    ime.setSelectedRange(end)
+    ime.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0), replacementRange: marked)
+    precondition(ime.projection.session.composition.active?.provisionalText == "ㅎ")
+    ime.setMarkedText("한글", selectedRange: NSRange(location: 1, length: 0), replacementRange: marked)
+    precondition(ime.projection.session.composition.active?.provisionalText == "한글" && saves.isEmpty)
+    previous.revision += 1
+    previous.body = "Remote replacement"
+    store.items = [previous, other]
+    ime.projection.deferCompositionRefresh()
+    ime.projection.deferCompositionRefresh()
+    precondition(ime.projection.session.composition.deferredRemoteRevisions == [UInt64(previous.revision)])
+    ime.finishCompositionForHandoff()
+    ime.finishCompositionForHandoff()
+    precondition(!ime.projection.session.composition.isComposing && saves.map(\.body) == ["previous한글"])
+    precondition(!saves[0].save(to: store, record: other.id))
+    precondition(!saves[0].save(to: store, record: previous.id))
+    precondition(store.item(previous.id)?.body == previous.body && store.item(other.id)?.body == other.body)
+    precondition(store.conflictingEditorDrafts(for: previous.id).map(\.body) == ["previous한글"])
+    precondition(store.conflictingEditorDrafts(for: other.id).isEmpty)
+    ime.projection.bind(to: store, record: other.id)
+    ime.resetDocumentRevisionTracking()
+    ime.loadRich(other.body, runs: [], embeds: [], revision: other.revision)
+    ime.finishCompositionForHandoff()
+    precondition(ime.string == "untouched" && saves.count == 1)
+    withExtendedLifetime(owner) {}
   }
   var note = Note(title: "Native V3 checklist", body: snapshot.body)
   note.revision = 1
@@ -200,6 +239,14 @@ import UIKit
 
 @MainActor private func checkEditorV3() {
   // 1. Live Rust UniFFI EditorV3 session: V2->V3 migration, outline, search & atomic replaceAll
+  do {
+    let plain = EditorSession(executor: { haruCommand(input: $0) })
+    try! plain.synchronizeRecord(id: "breaks", revision: 1, body: "a\u{2028}b\r\nc",
+      blocks: nil, typed: nil)
+    precondition(plain.projection.nodes.count == 2)
+    precondition(SemanticDocumentV3.Value.object(["text": .string("é")]) !=
+      .object(["text": .string("e\u{301}")]))
+  }
   let session = EditorSession(executor: { haruCommand(input: $0) })
   let v2Blocks: [[String: Any]] = [
     ["id": "h-arch", "kind": "heading", "text": "Architecture\n", "marks": [["kind": "heading", "start": 0, "length": 12, "value": "1"]], "objects": []],
@@ -597,6 +644,16 @@ import UIKit
   precondition(second.revision == session.revision && second.projectedRevision != session.revision)
   precondition((try? second.dispatchStructural(steps: [edit])) == nil)
   precondition((session.selection?["head"] as? [String: Any])?["offset"] as? Int == 6)
+  second.rebuildProjection()
+  try! second.adoptSelection(anchor: nativeOff + 1, head: nativeOff - 1)
+  try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
+  second.rebuildProjection()
+  precondition((second.selection?["anchor"] as? [String: Any])?["offset"] as? Int == 7 &&
+    (second.selection?["head"] as? [String: Any])?["offset"] as? Int == 5)
+  try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
+  try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
+  second.rebuildProjection()
+  precondition(second.selection == nil, "A partial map cannot restore a stale selection")
   try! sampleNote.setSemanticRuns([])
   precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 == reopened.richDocumentV3)
   sampleNote.body = "Edited"
@@ -648,6 +705,7 @@ import UIKit
     }
     let window = EditorTestWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
       styleMask: .borderless, backing: .buffered, defer: false)
+    checkTableFocus(window: window)
     let editor = NativeTextSystem.makeEditor()
     editor.frame = CGRect(x: 0, y: 0, width: 500, height: 180)
     editor.isRichText = true
@@ -704,6 +762,72 @@ import UIKit
     print("PASS AppKit Find, marked text, caret, regex validation, Replace All, undo and redo")
     await checkFindTargets()
     checkBlockModelInvariants(window: window)
+  }
+
+  @MainActor private static func checkTableFocus(window: NSWindow) {
+    let editor = NativeTextSystem.makeEditor()
+    editor.isRichText = true
+    editor.allowsUndo = true
+    editor.frame = window.contentView!.bounds
+    window.contentView!.addSubview(editor)
+    defer { window.makeFirstResponder(nil); editor.removeFromSuperview() }
+    var submissions = 0
+    editor.submitDraft = { submissions += 1 }
+    let table = HaruTableBlock(alignments: [.left], header: HaruTableRow(strings: ["Name"]),
+      rows: [HaruTableRow(strings: ["Last"])])
+    let payload = String(decoding: try! JSONEncoder().encode(table), as: UTF8.self)
+    editor.loadRich("\u{fffc}", runs: [
+      RichRun(kind: "tableHeader", start: 0, length: 1, value: table.alignmentCode),
+      RichRun(kind: "payload", start: 0, length: 1, value: payload)], embeds: [])
+    editor.syncTables()
+    let storage = editor.textStorage!
+    let attachment = storage.attribute(.attachment, at: 0, effectiveRange: nil) as! HaruTableAttachment
+    let grid = attachment.hostView ?? HaruTableView(attachment: attachment)
+    if grid.window == nil {
+      grid.frame = editor.bounds
+      editor.addSubview(grid)
+    }
+    grid.recomputeLayoutNow()
+    func key(_ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+      NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+        timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: text,
+        charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+    }
+    let first = HaruTableCellPos(row: 0, col: 0)
+    let last = HaruTableCellPos(row: 1, col: 0)
+    let before = editor.editorHistory.undoStack.count
+    grid.beginEditing(cell: first)
+    let cell = window.firstResponder as! NSTextView
+    cell.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    precondition(window.firstResponder === cell && cell.string == "Last")
+    cell.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    precondition(window.firstResponder === grid)
+    let exit = key(36, "\r", .command)
+    precondition(!cell.performKeyEquivalent(with: exit), "Inactive cell stole Command-Return")
+    grid.keyDown(with: key(53, "\u{1b}"))
+    precondition(window.firstResponder === editor && editor.selectedRange().location == 1)
+    precondition(storage.string == "\u{fffc}" && editor.editorHistory.undoStack.count == before)
+
+    grid.beginEditing(cell: last)
+    cell.insertText("!", replacementRange: cell.selectedRange())
+    precondition(cell.performKeyEquivalent(with: key(6, "z", .command)))
+    precondition(window.firstResponder === editor && attachment.table == table)
+    precondition(editor.editorHistory.undoStack.count == before)
+    grid.beginEditing(cell: last)
+    precondition(cell.string == "Last")
+    cell.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    precondition(grid.performKeyEquivalent(with: key(6, "z", [.command, .shift])))
+    precondition(window.firstResponder === editor && attachment.table.cell(row: 1, col: 0).text == "Last!")
+    precondition(editor.editorHistory.undoStack.count == before + 1)
+    grid.beginEditing(cell: last)
+    let menuTarget = window.firstResponder as! TableHistoryResponder
+    menuTarget.performTableHistory(redo: false)
+    precondition(window.firstResponder === editor && attachment.table == table)
+    grid.beginEditing(cell: first)
+    precondition(cell.performKeyEquivalent(with: exit))
+    precondition(window.firstResponder === editor && submissions == 0)
+    precondition(HaruBlockSentinel.logicalString(of: storage) == "\u{fffc}\n")
+    print("PASS AppKit table Return, Escape, focus handoff and document undo/redo")
   }
 
   @MainActor private static func checkNativeSelection() {
@@ -1136,11 +1260,21 @@ import UIKit
     // Hangul IME composition on trailing empty line: sentinel stripped during marked text, restored on cancel/delete, 0 pt shift.
     editor.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
     precondition(editor.hasMarkedText() && !HaruBlockSentinel.hasSentinel(in: storage))
+    precondition(editor.projection.session.composition.active?.provisionalText == "ㅎ")
+    let generationBeforeCommit = editor.documentRevision
     let imeHeight = WritingView.fullHeightMeasurement(layout: layout, textLength: storage.length, inset: editor.textContainerInset).height
     precondition(abs(imeHeight - emptyHeight) < 0.5,
       "Editor height shifted during Hangul IME: empty=\(emptyHeight) ime=\(imeHeight)")
     editor.insertText("한", replacementRange: NSRange(location: NSNotFound, length: 0))
     precondition(!editor.hasMarkedText() && editor.projection.publication(in: storage).body == baseText + "한")
+    editor.unmarkText()
+    precondition(!editor.projection.session.composition.isComposing && editor.documentRevision == generationBeforeCommit + 1)
+    let historyBeforeCancel = editor.editorHistory.undoDepth
+    editor.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+    editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+    editor.unmarkText()
+    precondition(!editor.projection.session.composition.isComposing && editor.documentRevision == generationBeforeCommit + 1)
+    precondition(editor.editorHistory.undoDepth == historyBeforeCancel && editor.string == baseText + "한")
 
     // Clipboard copy must never leak sentinel.
     editor.loadRich(baseText, runs: [], embeds: [])
@@ -1621,6 +1755,23 @@ import UIKit
       precondition(editor.string == "After\n" + codeText)
       precondition(editor.projection.publication(in: storage).nativeBlocks.blocks.map(\.id)
         == [codeIDs[3], codeIDs[0], codeIDs[1], codeIDs[2]])
+
+      // The handle, preview and committed insertion use the same card gap.
+      editor.loadRich("one\ntwo\nend", runs: [
+        RichRun(kind: "fence", start: 0, length: 8, value: "swift"),
+        RichRun(kind: "blockId", start: 0, length: 4, value: "a"),
+        RichRun(kind: "blockId", start: 4, length: 4, value: "b"),
+      ], embeds: [])
+      editor.refreshFormatting()
+      let secondCard = NSRange(location: 4, length: 4)
+      let cardPoint = gutterPoint(onLineAt: 4)!
+      editor.updateMoveHandle(at: cardPoint)
+      precondition(editor.contextualMoveRange == secondCard)
+      let cardPreview = editor.structuralPreview(for: secondCard)!
+      precondition(cardPreview.1.minY >= editor.blockBounds(for: secondCard)!.minY - 1)
+      editor.moveEmbeddedRange(NSRange(location: 8, length: 3), to: secondCard.location)
+      precondition(editor.string == "one\nend\ntwo")
+      precondition(storage.attribute(RichRun.key("blockId"), at: 8, effectiveRange: nil) as? String == "b")
 
       // Structural range move (list subtree) is one atomic isolated transaction.
       editor.loadRich("One\n• Parent\n  • Child\nTwo", runs: [], embeds: [])

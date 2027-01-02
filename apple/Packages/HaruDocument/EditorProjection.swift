@@ -10,13 +10,106 @@
 @MainActor final class EditorProjection {
   private(set) var bindingID = UUID()
   private(set) var session: EditorSession {
-    didSet { bindingID = UUID() }
+    didSet {
+      oldValue.composition.cancelComposition()
+      compositionOrigin = nil
+      bindingID = UUID()
+    }
   }
 
   init(extensions: ExtensionRegistry = .haruDefaults()) {
     session = EditorSession(extensions: extensions, executor: { haruCommand(input: $0) })
   }
   private(set) var recordID: UUID?
+  struct CompositionBase {
+    let record: UUID
+    let revision: Int
+    let body: String
+    let blocks: SemanticBlocks?
+    let embeds: [DocumentEmbed]
+    let typed: SemanticDocumentV3?
+
+    init<Record: Entity>(_ item: Record) {
+      record = item.id
+      revision = item.revision
+      body = item.body
+      blocks = item.richBlocks
+      embeds = item.embeds ?? []
+      typed = item.richDocumentV3
+    }
+
+    func matches(_ other: CompositionBase) -> Bool {
+      record == other.record && revision == other.revision && Writing.sameText(body, other.body)
+        && blocks == other.blocks && embeds == other.embeds && typed == other.typed
+    }
+  }
+
+  private var currentBase: (() -> CompositionBase?)?
+  private var refreshRecord: (() -> Void)?
+  private var compositionOrigin: (range: NSRange, removed: NSAttributedString, length: Int,
+    selection: SelectionBookmark, base: CompositionBase?)?
+  private var publishingBase: CompositionBase?
+  private(set) var compositionConflicted = false
+
+  func beginComposition(in storage: NSTextStorage, range: NSRange, selection: SelectionBookmark) {
+    let length = HaruBlockSentinel.logicalLength(of: storage)
+    guard compositionOrigin == nil, range.location >= 0, range.length >= 0,
+      range.location <= length, range.length <= length - range.location else { return }
+    let point = session.projection.semanticPoint(forNativeOffset: range.location)
+      ?? SemanticTextPoint(nodeID: bindingID.uuidString, utf16Offset: range.location)
+    compositionOrigin = (range, storage.attributedSubstring(from: range), length, selection, currentBase?())
+    session.composition.beginComposition(nodeID: point.nodeID, originSelection: point,
+      markedRange: range, provisionalText: "")
+  }
+
+  func updateComposition(in storage: NSTextStorage, marked: NSRange) {
+    guard marked.location >= 0, marked.location <= storage.length, marked.length >= 0,
+      marked.length <= storage.length - marked.location else { return }
+    session.composition.updateComposition(markedRange: marked,
+      provisionalText: storage.mutableString.substring(with: marked))
+  }
+
+  // A whole-record snapshot cannot safely patch around a marked range. Request
+  // a fresh render after unmark instead of retaining a potentially stale closure.
+  func deferCompositionRefresh() {
+    guard let active = session.composition.active, let base = compositionOrigin?.base,
+      let incoming = currentBase?(), incoming.record == base.record, incoming.revision >= base.revision else { return }
+    _ = session.composition.classifyRemoteUpdate(revision: UInt64(clamping: incoming.revision),
+      affectedNodeIDs: [active.nodeID])
+  }
+
+  func finishComposition(in storage: NSTextStorage, publish: (TextReplacementOp, SelectionBookmark) -> Void) {
+    guard let origin = compositionOrigin, let active = session.composition.active else { return }
+    compositionOrigin = nil
+    let deferred = !session.composition.deferredRemoteRevisions.isEmpty
+    defer {
+      publishingBase = nil
+      if deferred || compositionConflicted { refreshRecord?() }
+      compositionConflicted = false
+    }
+    // A candidate may commit with its caret in the middle of the marked run.
+    let length = HaruBlockSentinel.logicalLength(of: storage)
+    let count = length - origin.length + origin.range.length
+    guard count >= 0, origin.range.location <= length - count else {
+      session.composition.cancelComposition()
+      return
+    }
+    let inserted = storage.attributedSubstring(from: NSRange(location: origin.range.location, length: count))
+    guard !Writing.sameText(origin.removed.string, inserted.string) else {
+      session.composition.cancelComposition()
+      return
+    }
+    // Keep a conflicting draft out of the live document's shared undo ledger.
+    // Without a validated rebase, even a surviving node may have moved.
+    if let base = origin.base {
+      compositionConflicted = (currentBase?()).map { !base.matches($0) } ?? true
+    }
+    session.composition.commitComposition(finalText: inserted.string,
+      survivingNodeIDs: compositionConflicted ? [] : [active.nodeID])
+    publishingBase = origin.base
+    publish(TextReplacementOp(range: origin.range, removed: origin.removed, inserted: inserted), origin.selection)
+  }
+
   var sharedLedger: EditorHistory.Ledger? { recordID == nil ? nil : session.document.history }
   private let placements = NSMapTable<NSTextAttachment, Placement>(
     keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
@@ -37,6 +130,13 @@
   private(set) var failureReason: String?
 
   func bind<Record: Entity>(to library: Library<Record>, record: UUID?) {
+    currentBase = { [weak library] in
+      guard let record, let item = library?.item(record), !item.trashed else { return nil }
+      return CompositionBase(item)
+    }
+    refreshRecord = { [weak library] in
+      DispatchQueue.main.async { [weak library] in library?.objectWillChange.send() }
+    }
     guard let record else {
       supportsEditing = true
       failureReason = nil
@@ -214,19 +314,6 @@
   /// sentinel housekeeping never dirties projections, revisions, or edit maps.
   var suppressingSentinelChanges = false
 
-  #if os(macOS)
-  private var replayDeletion: NSRange?
-
-  /// TextKit needs a nonempty edited range at this boundary. Preserve the
-  /// terminator in the storage splice, but exclude it from semantic edits.
-  func deleteBeforeNewline(_ range: NSRange, in storage: NSTextStorage) {
-    let newline = storage.attributedSubstring(from: NSRange(location: NSMaxRange(range), length: 1))
-    replayDeletion = range
-    defer { replayDeletion = nil }
-    storage.replaceCharacters(in: NSRange(location: range.location, length: range.length + 1), with: newline)
-  }
-  #endif
-
   deinit {
     if let observer { NotificationCenter.default.removeObserver(observer) }
   }
@@ -245,13 +332,7 @@
         if storage.editedMask.contains(.editedCharacters) { self.publishedBody = nil }
         self.onStorageEdit?()
         guard storage.editedMask.contains(.editedCharacters) else { return }
-        var new = storage.editedRange
-        #if os(macOS)
-        if let deletion = self.replayDeletion, storage.changeInLength == -deletion.length,
-          new == NSRange(location: deletion.location, length: 1) {
-          new.length = 0
-        }
-        #endif
+        let new = storage.editedRange
         let old = NSRange(location: new.location, length: max(0, new.length - storage.changeInLength))
         if let combined = self.record(old, new), let notify = self.onCombinedCharacters {
           notify(combined.removed, combined.inserted, old, new)
@@ -409,6 +490,7 @@ extension EditorProjection {
     /// A failed conversion remains nil so persistence can reject the edit.
     let typed: SemanticDocumentV3?
     let nativeBlocks: SemanticBlocks
+    var compositionBase: CompositionBase? = nil
 
     @discardableResult @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) -> Bool {
       library?.acceptEditorPublication(self, for: record) ?? false
@@ -428,7 +510,7 @@ extension EditorProjection {
     } else {
       body = HaruBlockSentinel.logicalString(of: storage)
     }
-    sharedLedger?.projectedBody = body
+    if !compositionConflicted { sharedLedger?.projectedBody = body }
     let currentRuns = runs(in: storage)
     let currentEmbeds = embeds(in: storage)
     let currentEdit = takeEdit()
@@ -446,7 +528,7 @@ extension EditorProjection {
       committedProjection = (currentBlocks, typed)
     }
     let snapshot = Publication(body: body, embeds: currentEmbeds, runs: currentRuns,
-      edit: currentEdit, typed: typed, nativeBlocks: currentBlocks)
+      edit: currentEdit, typed: typed, nativeBlocks: currentBlocks, compositionBase: publishingBase)
     publishedBody = reusable ? body : nil
     return snapshot
   }
@@ -599,7 +681,8 @@ extension EditorReplacement {
 extension EditorProjection {
   // Keep promised large copies lazy. Objects still require the resource-aware importer.
   private func transferDraft(_ storage: NSTextStorage, _ range: NSRange) throws -> (EditorSession, SemanticBlocks) {
-    guard supportsEditing, storage.length < 32_768,
+    guard supportsEditing, storage.length < 32_768, range.location >= 0, range.length >= 0,
+      range.location <= storage.length - range.length,
       session.projectedRevision == nil || session.projectedRevision == session.revision
     else { throw CocoaError(.coderInvalidValue) }
     let body = HaruBlockSentinel.logicalString(of: storage)
@@ -607,7 +690,18 @@ extension EditorProjection {
     let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: [], previous: blocks, edit: nil)
     let draft = session.draftForNativeInput()
     draft.markerLengths = try transferMarkers(current, storage)
-    try draft.install(SemanticDocumentV3.converting(current).dictionary(), revision: session.revision)
+    let doc = try SemanticDocumentV3.converting(current).dictionary()
+    // Custom callout IDs and partial quote styles can collapse into ordinary
+    // quotes during migration. Keep the native fallback for those documents.
+    if current.runs.contains(where: { $0.kind == "quote" }) {
+      let result = try draft.callRust(op: "nativeProjection", payload: ["doc": doc])
+      guard let restored = transferBlocks(result), restored.runs.count == current.runs.count,
+        Set(restored.runs) == Set(current.runs),
+        restored.blocks.map(\.id) == current.blocks.map(\.id),
+        restored.blocks.map(\.text).joined().utf16.elementsEqual(body.utf16)
+      else { throw CocoaError(.coderInvalidValue) }
+    }
+    try draft.install(doc, revision: session.revision)
     guard draft.projection.totalUTF16Length == body.utf16.count else { throw CocoaError(.coderInvalidValue) }
     try draft.adoptSelection(anchor: range.location, head: NSMaxRange(range))
     return (draft, current)
@@ -617,7 +711,7 @@ extension EditorProjection {
     var markers: [String: Int] = [:]
     var offset = 0
     for block in current.blocks {
-      guard [.paragraph, .heading, .list].contains(block.kind), block.objects.isEmpty,
+      guard [.paragraph, .heading, .list, .quote].contains(block.kind), block.objects.isEmpty,
         !block.text.contains("\u{fffc}") else { throw CocoaError(.coderInvalidValue) }
       if block.kind == .list, let marker = ListProjection.at(offset, in: storage) {
         markers[block.id + ":p"] = marker.preamble.length
@@ -625,6 +719,35 @@ extension EditorProjection {
       offset += block.text.utf16.count
     }
     return markers
+  }
+
+  private func transferBlocks(_ result: [String: Any]) -> SemanticBlocks? {
+    guard let rows = result["blocks"] as? [[String: Any]],
+      let data = try? JSONSerialization.data(withJSONObject: rows) else { return nil }
+    return try? JSONDecoder().decode(SemanticBlocks.self, from: data)
+  }
+
+  // Native storage has one quote style per line. A heading inside a quote
+  // would flatten, and adjacent equal-style containers would reopen as one.
+  private func preservesQuotes(_ doc: [String: Any], in projected: SemanticBlocks) -> Bool {
+    guard projected.blocks.contains(where: { $0.kind == .quote }) else { return true }
+    guard let nodes = doc["nodes"] as? [[String: Any]] else { return false }
+    var containers: [String] = []
+    for node in nodes {
+      guard let kind = node["kind"] as? String, kind == "blockquote" || kind == "callout" else { continue }
+      guard let id = node["id"] as? String, let children = node["children"] as? [[String: Any]],
+        children.allSatisfy({ $0["kind"] as? String == "paragraph" }) else { return false }
+      containers.append(id)
+    }
+    var previous: String?
+    var starts: [String] = []
+    for block in projected.blocks {
+      guard block.kind == .quote else { previous = nil; continue }
+      guard let style = block.marks.first(where: { $0.kind == "quote" && $0.start == 0 }) else { return false }
+      if style.value != previous { starts.append(block.id) }
+      previous = style.value
+    }
+    return starts == containers
   }
 
   func copySlice(in storage: NSTextStorage, range: NSRange) -> Data? {
@@ -648,12 +771,10 @@ extension EditorProjection {
     // Preflight untrusted input and native representability before advancing the replica.
     let preview = fields.merging(["doc": doc, "selection": selection]) { current, _ in current }
     guard let result = try? draft.callRust(op: "replaceSlice", payload: preview),
-      let body = result["body"] as? String, let raw = result["blocks"] as? [[String: Any]],
-      let encoded = try? JSONSerialization.data(withJSONObject: raw),
-      let projected = try? JSONDecoder().decode(SemanticBlocks.self, from: encoded),
+      let body = result["body"] as? String, let projected = transferBlocks(result),
       let head = (result["selection"] as? [String: Any])?["head"] as? [String: Any],
       let id = head["node_id"] as? String, let offset = head["offset"] as? Int,
-      let next = result["doc"] as? [String: Any] else { return nil }
+      let next = result["doc"] as? [String: Any], preservesQuotes(next, in: projected) else { return nil }
     let content = RichDocument(body: body, runs: projected.runs, embeds: []).attributed()
     let index = session.draftForNativeInput()
     guard let markers = try? transferMarkers(projected, content) else { return nil }
@@ -676,9 +797,7 @@ extension EditorProjection {
       }
     }
     guard patch.valid(in: storage), let committed = try? draft.replaceSlice(fields),
-      let rows = committed["blocks"] as? [[String: Any]],
-      let bytes = try? JSONSerialization.data(withJSONObject: rows),
-      let actual = try? JSONDecoder().decode(SemanticBlocks.self, from: bytes),
+      let actual = transferBlocks(committed),
       let committedMarkers = try? transferMarkers(actual, content) else { return nil }
     draft.markerLengths = committedMarkers
     draft.rebuildProjection()

@@ -443,22 +443,6 @@ extension EditorReplacement {
     return atomicBlock(in: storage, at: index, rich: rich).map(BlockDeletion.select)
   }
 
-  // Exit before a native deletion can join the paragraph to a table or another block.
-  static func unwrapQuote(in storage: NSAttributedString, selection: NSRange, onReturn: Bool) -> EditorReplacement? {
-    guard selection.length == 0, selection.location < storage.length else { return nil }
-    let text = storage.string as NSString
-    let line = text.lineRange(for: selection)
-    let key = RichRun.key("quote")
-    guard line.location == selection.location,
-      !onReturn || (line.length == 1 && text.character(at: line.location) == 10),
-      storage.attribute(key, at: line.location, effectiveRange: nil) != nil,
-      storage.attribute(RichRun.key("tableHeader"), at: line.location, effectiveRange: nil) == nil,
-      storage.attribute(RichRun.key("tableRow"), at: line.location, effectiveRange: nil) == nil else { return nil }
-    let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: line))
-    part.removeAttribute(key, range: NSRange(location: 0, length: part.length))
-    return EditorReplacement(line, part, selection: selection)
-  }
-
   enum CodeReturnAction {
     case replace(EditorReplacement)
     case exitSource(block: NSRange, language: String, trimmedSource: String)
@@ -570,14 +554,6 @@ extension EditorReplacement {
       }
     }
     return .replace(EditorReplacement(selection, NSAttributedString(string: "\n" + indent, attributes: lineAttributes)))
-  }
-
-  static func codeReturn(in storage: NSAttributedString, selection: NSRange,
-    attributes: (String) -> [NSAttributedString.Key: Any]) -> EditorReplacement? {
-    guard case .replace(let patch) = codeReturnAction(
-      in: storage, selection: selection, allowExit: false, attributes: attributes)
-    else { return nil }
-    return patch
   }
 
   // A block mark can include its terminator or end just before it. Insert

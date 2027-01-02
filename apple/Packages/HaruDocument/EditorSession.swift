@@ -101,8 +101,8 @@ final class EditorSession {
         document.changeMap = draft.lastChangeMap
         document.outline = draft.outline
         markerLengths = draft.markerLengths
-        selection = result
         rebuildProjection()
+        selection = result
     }
 
     /// Calls the Rust `editorV3` engine over UniFFI (`action: "editorV3"`).
@@ -220,7 +220,9 @@ final class EditorSession {
             }
             return blocks
         }
-        let lines = body.components(separatedBy: .newlines)
+        // A line separator is an inline break. CRLF is one paragraph boundary.
+        let lines = body.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: CharacterSet(charactersIn: "\r\n\u{2029}"))
         var out: [[String: Any]] = []
         out.reserveCapacity(lines.count)
         for (i, line) in lines.enumerated() {
@@ -601,6 +603,13 @@ final class EditorSession {
             }
         }
         projection.rebuild(from: descriptors)
+        // A second window owns its endpoints. The editing window installs the
+        // accepted result after rebuilding. Never reuse a stale range across
+        // a reload or missing intermediate position maps.
+        if let previous = projectedRevision, previous != revision, let existing = selection {
+            selection = previous < revision && revision - previous == 1
+                ? lastChangeMap?.mapSelection(existing, in: projection) : nil
+        }
         projectedRevision = revision
     }
 

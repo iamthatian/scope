@@ -18,7 +18,7 @@ swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 4 -parse-a
   -module-cache-path build/modules -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
   build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-  apple/Apps/Tasks/*.swift tests/editor/Lists.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testLists
+  apple/Apps/Tasks/*.swift tests/editor/Lists.swift tests/editor/StructuralClipboardTests.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testLists
 (set -o pipefail; build/testLists 2>&1 | tee build/testLists.log)
 if grep -Fq 'NSTextLayoutManagerBreakOnNilContentManager' build/testLists.log; then
   echo 'FAIL TextKit invalidated layout without a content manager' >&2

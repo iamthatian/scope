@@ -49,6 +49,34 @@ struct SemanticChangeMap {
         structuralChanges = response["structuralChanges"] as? [[String: Any]] ?? []
     }
 
+    func mapSelection(_ selection: [String: Any], in index: ProjectionIndex) -> [String: Any]? {
+        func visible(_ id: String) -> Bool {
+            !removed.contains(id) && index.node(forID: id)?.isVisible == true
+        }
+        func endpoint(_ key: String) -> SemanticTextPoint? {
+            guard let point = selection[key] as? [String: Any],
+                  let id = point["node_id"] as? String, let offset = point["offset"] as? Int,
+                  let projected = map(SemanticTextPoint(nodeID: id, utf16Offset: offset,
+                    affinity: point["affinity"] as? String == "upstream" ? .upstream : .downstream)),
+                  let node = index.node(forID: projected.nodeID), node.isVisible,
+                  projected.utf16Offset <= node.textLength else { return nil }
+            return projected
+        }
+        switch selection["kind"] as? String {
+        case "text":
+            guard let a = endpoint("anchor"), let h = endpoint("head") else { return nil }
+            return EditorSession.textSelection(anchor: a, head: h)
+        case "object":
+            guard let id = selection["id"] as? String, visible(id) else { return nil }
+        case "boundary":
+            guard let position = selection["position"] as? [String: Any],
+                  let id = position["node_id"] as? String, visible(id) else { return nil }
+        case "all": break
+        default: return nil // Cell endpoint validity belongs to the refreshed grid.
+        }
+        return selection
+    }
+
     func map(_ point: SemanticTextPoint) -> SemanticTextPoint? {
         var id = point.nodeID, offset = point.utf16Offset
         for transform in transforms {
